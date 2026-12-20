@@ -491,6 +491,12 @@ pub(crate) enum N {
     Bytes,
     ByteViews,
     ByteViewsEvery,
+    /// Newly created raw heap SRVs at dword offsets 4/8/12 within a
+    /// 16-byte unit. Slot and unread are disjoint subsets of the total.
+    OffsetStaged,
+    OffsetHeld,
+    OffsetSlot,
+    OffsetUnread,
     /// Binds that found their table's list standing with nothing owed by
     /// the entries their stage reads, and of them those with no entry of
     /// the list owed (no entry read).
@@ -681,8 +687,15 @@ pub(crate) fn line(frames: f64) {
 /// since the last report, `frames` being the frames of that time.
 pub(crate) fn report(frames: f64) {
     static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
+    let v = since(&SEEN, frames);
     tracing::info!(
-        "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
-        text(&since(&SEEN, frames))
+        "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}. \
+         #6847 heap SRVs created at +4/+8/+12 bytes per frame: {:.1} staged, {:.1} held. \
+         Of these, {:.1} required a slot and {:.1} were unread at this bind",
+        text(&v),
+        v[N::OffsetStaged as usize],
+        v[N::OffsetHeld as usize],
+        v[N::OffsetSlot as usize],
+        v[N::OffsetUnread as usize],
     );
 }

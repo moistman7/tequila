@@ -13183,7 +13183,7 @@ impl State {
                         }
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
-                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, decoded)?,
+                    None => self.list_entry(list, title, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, decoded, Some((&reads, k)))?,
                 };
                 changed |= built.write_entry(i, layout, record, &entry);
                 built.note_owed(k, entry.owed, entry.lasts, &mut lasts_mask);
@@ -13244,7 +13244,7 @@ impl State {
                     own => Some((own, *word)),
                 };
                 let decoded = crate::descriptor::record_from_words(record_at(i));
-                let entry = self.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(*e), reads.has(k), kept, decoded)?;
+                let entry = self.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(*e), reads.has(k), kept, decoded, Some((&reads, k)))?;
                 changed |= entry.word != *word;
                 *word = entry.word;
                 *e = walked(*e, &entry);
@@ -13301,7 +13301,7 @@ impl State {
             if Own::of(e) == Own::Deferred {
                 // This entry still needs its descriptor. Reuse the other
                 // entries even if no single slots remain for a full rebuild.
-                let entry = state.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(e), true, None, decoded)?;
+                let entry = state.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(e), true, None, decoded, Some((&reads, k)))?;
                 changed |= built.resolve_deferred(i, k, &entry);
             } else if let Some(lasts) = state.read_entry(list, staged_here, built.words[k as usize], decoded, entry_kind(e)).ok()? {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
@@ -13380,7 +13380,7 @@ impl State {
             bytes_word(list, host, handle)
         } else {
             let decoded = title.and_then(|_| crate::descriptor::record_from_words(crate::descriptor::record_words(handle)));
-            self.list_entry(list, title, host, heap_key, staged_here, entry_kind(old), false, None, decoded)
+            self.list_entry(list, title, host, heap_key, staged_here, entry_kind(old), false, None, decoded, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -13677,6 +13677,7 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
         decoded: Option<DecodedRecord>,
+        probe: Option<(&Reads<'_>, u32)>,
     ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
@@ -13772,6 +13773,9 @@ impl State {
         let view = match (record, staged_here) {
             (Some(r), Some((base, slots))) => match stage::take(&r, &self.live) {
                 Got::Staged(taken) => {
+                    if taken.made && crate::cardzones::times() {
+                        count_offset_srv(probe, kind, read, &r, crate::tablefill::N::OffsetStaged);
+                    }
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
                     let why = taken.why();
@@ -13904,8 +13908,14 @@ impl State {
             Some(view) => {
                 let index = match kept_as(Own::View) {
                     Some(index) => index,
-                    None => match self.held_view(heap_key, host, &view) {
-                        Ok(index) => index?,
+                    None => match self.held_view_with_kind(heap_key, host, &view) {
+                        Ok(index) => {
+                            let (index, made) = index?;
+                            if made == HeldViewKind::Made && crate::cardzones::times() && let Some(r) = &record {
+                                count_offset_srv(probe, kind, read, r, crate::tablefill::N::OffsetHeld);
+                            }
+                            index
+                        }
                         Err(UploadUnavailable) => return Entry::unavailable(read, host.title_null()),
                     },
                 };
@@ -14028,9 +14038,19 @@ impl State {
     /// Ok(None) means no slot is free. An upload refusal leaves the
     /// unpublished slot available to the next entry in this same list.
     fn held_view(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap, view: &View) -> Lookup<u32> {
+        Ok(self.held_view_with_kind(heap_key, host, view)?.map(|(index, _)| index))
+    }
+
+    #[inline]
+    fn held_view_with_kind(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        view: &View,
+    ) -> Lookup<(u32, HeldViewKind)> {
         let Some(index) = self.single(heap_key, host) else { return Ok(None) };
-        self.finish_held_view(heap_key, index, host.make_held(index, view))?;
-        Ok(Some(index))
+        let kind = self.finish_held_view(heap_key, index, host.make_held(index, view))?;
+        Ok(Some((index, kind)))
     }
 
     /// Promoted and ordinary views publish their slot only on success.
@@ -15235,6 +15255,39 @@ fn entry_kind(entry: u32) -> ResourceType {
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
     bytes_word_from_record(list, host, &mut (0, 0), Some(&r))
+}
+
+// Larp #6847 would encode the low two dword bits only for SRVs. Count
+// actual new descriptors, excluding memo hits, retained slots and the
+// diagnostics-only replay. The stage may require a slot even after a port.
+#[cold]
+fn count_offset_srv(
+    probe: Option<(&Reads<'_>, u32)>,
+    kind: ResourceType,
+    read: bool,
+    record: &crate::descriptor::Record,
+    creation: crate::tablefill::N,
+) {
+    use crate::tablefill::{N, add};
+    let Some((reads, k)) = probe else { return };
+    let Some((at, len)) = crate::descriptor::stage::carried_bytes(record) else { return };
+    let Some(heap) = crate::heapfeed::copy_holding(at, u64::from(len)) else { return };
+    if !offset_srv(kind, heap.offset(at), len) {
+        return;
+    }
+    add(creation, 1);
+    if !read {
+        add(N::OffsetUnread, 1);
+    } else if reads.needs_byte_views(&[k]) {
+        add(N::OffsetSlot, 1);
+    }
+}
+
+fn offset_srv(kind: ResourceType, offset: u64, len: u32) -> bool {
+    kind == ResourceType::Srv
+        && matches!(offset % 16, 4 | 8 | 12)
+        && len != 0
+        && offset.saturating_add(u64::from(len)) <= larp_shader::emit::CONSTANTS_REACH
 }
 
 fn bytes_word_from_record(
@@ -17385,6 +17438,21 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    #[test]
+    fn offset_srv_candidates_use_heap_relative_dwords_within_reach() {
+        use ResourceType::{Cbv, Srv, Uav};
+        for offset in 0..32 {
+            assert_eq!(offset_srv(Srv, offset, 4), matches!(offset, 4 | 8 | 12 | 20 | 24 | 28));
+            assert!(!offset_srv(Cbv, offset, 4));
+            assert!(!offset_srv(Uav, offset, 4));
+        }
+        let last = larp_shader::emit::CONSTANTS_REACH - 4;
+        assert!(offset_srv(Srv, last, 4));
+        assert!(!offset_srv(Srv, last, 8));
+        assert!(!offset_srv(Srv, 4, 0));
+        assert!(!offset_srv(Srv, u64::MAX - 3, 8));
     }
 
     #[test]
