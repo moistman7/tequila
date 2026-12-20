@@ -857,6 +857,7 @@ struct Feed {
     pending_max_end: u64,
     /// `LARP_HEAP_DIRECT`: the stripes of `pending_small` ([`direct::Held`]).
     pending_stripes: direct::Held,
+    direct_stats: direct::Stats,
     coalesced_blocks: Vec<CoalescedBlock>,
     scratch: Vec<u8>,
     block_buf: Vec<u8>,
@@ -887,6 +888,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     pending_min_at: u64::MAX,
     pending_max_end: 0,
     pending_stripes: direct::Held::new(),
+    direct_stats: direct::Stats([0; 6]),
     coalesced_blocks: Vec::new(),
     scratch: Vec::new(),
     block_buf: Vec::new(),
@@ -1444,17 +1446,17 @@ impl Feed {
             // Gap bridging stays off on this path (`flush_pending`), so a
             // later flush never reads over bytes written in place here.
             if self.pending_stripes.holds(from - start, to - start) {
-                direct::held_back(from - start, to - start);
+                direct::held_back(&mut self.direct_stats, from - start, to - start);
                 return Ok(false);
             }
         } else {
             self.flush_pending(made)?;
         }
-        if !direct::may(from - start, to - start) {
+        if !direct::may(&mut self.direct_stats, from - start, to - start) {
             return Ok(false);
         }
         let dst = (self.direct + (from - start)) as *mut u8;
-        direct::wrote(from - start, to - start);
+        direct::wrote(&mut self.direct_stats, from - start, to - start);
         // With the check: take into the model first, then the card buffer
         // (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -2515,7 +2517,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
             direct::start(end - start);
             if filled {
                 direct::sent(std::iter::once((0, len)), 0);
-                direct::wrote(0, end - start);
+                direct::wrote(&mut feed.direct_stats, 0, end - start);
             }
             tracing::info!(
                 mapped_fill = filled,
@@ -3865,7 +3867,8 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
-    direct::line(frames);
+    let direct_stats = std::mem::take(&mut feed().direct_stats);
+    direct::line(frames, direct_stats);
     let recovered = RECOVERED.swap(0, Ordering::Relaxed);
     if recovered != 0 {
         tracing::info!(

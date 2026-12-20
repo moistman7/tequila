@@ -175,7 +175,10 @@ impl Marks {
     fn wrote(&self, from: usize, to: usize, cut: u64) {
         for s in stripes_of(from, to, SPAN) {
             if let Some(d) = self.direct.get(s) {
-                d.fetch_max(cut + 1, Relaxed);
+                // Many adjacent writes share a stripe. Marks only advance.
+                if d.load(Relaxed) < cut + 1 {
+                    d.fetch_max(cut + 1, Relaxed);
+                }
             }
         }
     }
@@ -266,9 +269,8 @@ impl Held {
 /// An in-place candidate `[from, to)` queued behind the feed's scratch
 /// ([`Held`]): counted as a pending copy into its stripe, as the flush's
 /// mark would have counted it.
-pub(super) fn held_back(from: usize, to: usize) {
-    COUNTS[2].fetch_add(1, Relaxed);
-    COUNTS[3].fetch_add((to - from) as u64, Relaxed);
+pub(super) fn held_back(stats: &mut Stats, from: usize, to: usize) {
+    stats.record(Verdict::CopyPending, to - from);
 }
 
 static MARKS: OnceLock<Marks> = OnceLock::new();
@@ -301,7 +303,21 @@ static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Writes in place and bytes; announcements queued instead because of a
 /// mark (copy pending, submission in flight) and bytes; since the last line.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// All writers already hold the feed lock, including the initial fill.
+#[derive(Default)]
+pub(super) struct Stats(pub(super) [u64; 6]);
+
+impl Stats {
+    fn record(&mut self, verdict: Verdict, bytes: usize) {
+        let i = match verdict {
+            Verdict::InPlace => 0,
+            Verdict::CopyPending => 2,
+            Verdict::InFlight => 4,
+        };
+        self.0[i] += 1;
+        self.0[i + 1] += bytes as u64;
+    }
+}
 
 /// Whether writes in place are in use (the heap is in card memory the CPU
 /// maps and was filled): one load.
@@ -323,36 +339,25 @@ pub(super) fn post_cut() -> bool {
 
 /// Heap offsets `[from, to)` (`from < to`): whether they may be written in
 /// place now. Under the feed's lock. Counted.
-pub(super) fn may(from: usize, to: usize) -> bool {
+pub(super) fn may(stats: &mut Stats, from: usize, to: usize) -> bool {
     let Some(m) = MARKS.get() else { return false };
     // P0: decided after a cut but before its execute, a write stamped
     // `CUT + 1` would land ahead of that submission's GPU reads.
     if post_cut() {
-        COUNTS[4].fetch_add(1, Relaxed);
-        COUNTS[5].fetch_add((to - from) as u64, Relaxed);
+        stats.record(Verdict::InFlight, to - from);
         return false;
     }
     let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
-    let bytes = (to - from) as u64;
-    match verdict {
-        Verdict::InPlace => {}
-        Verdict::CopyPending => {
-            COUNTS[2].fetch_add(1, Relaxed);
-            COUNTS[3].fetch_add(bytes, Relaxed);
-        }
-        Verdict::InFlight => {
-            COUNTS[4].fetch_add(1, Relaxed);
-            COUNTS[5].fetch_add(bytes, Relaxed);
-        }
+    if verdict != Verdict::InPlace {
+        stats.record(verdict, to - from);
     }
     verdict == Verdict::InPlace
 }
 
 /// Heap offsets `[from, to)` are to be written in place: marked, under the
 /// feed's lock.
-pub(super) fn wrote(from: usize, to: usize) {
-    COUNTS[0].fetch_add(1, Relaxed);
-    COUNTS[1].fetch_add((to - from) as u64, Relaxed);
+pub(super) fn wrote(stats: &mut Stats, from: usize, to: usize) {
+    stats.record(Verdict::InPlace, to - from);
     if let Some(m) = MARKS.get() {
         m.wrote(from, to, CUT.load(Relaxed));
     }
@@ -468,8 +473,7 @@ pub(super) fn wait_written(epoch: u64) {
 }
 
 /// The meter's line (`heapfeed::line`), when in use.
-pub(super) fn line(frames: f64) {
-    let c: [u64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+pub(super) fn line(frames: f64, Stats(c): Stats) {
     if MARKS.get().is_none() {
         return;
     }
@@ -491,6 +495,28 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{COPY_SPAN, Held, Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+
+    #[test]
+    fn stats_snapshot_counts_each_outcome_and_resets() {
+        let mut stats = super::Stats::default();
+        stats.record(Verdict::InPlace, 128);
+        super::held_back(&mut stats, 64, 96);
+        stats.record(Verdict::CopyPending, 32);
+        stats.record(Verdict::InFlight, 256);
+        assert_eq!(std::mem::take(&mut stats).0, [1, 128, 2, 64, 1, 256]);
+        assert_eq!(stats.0, [0; 6]);
+    }
+
+    #[test]
+    fn repeated_writes_keep_the_latest_viewer_across_stripes() {
+        let m = Marks::new(2 * SPAN);
+        m.wrote(0, SPAN, 5);
+        m.wrote(SPAN - 1, SPAN + 1, 5);
+        m.wrote(0, SPAN, 3);
+        m.wrote(SPAN, SPAN + 1, 6);
+        assert_eq!(m.direct[0].load(super::Relaxed), 6);
+        assert_eq!(m.direct[1].load(super::Relaxed), 7);
+    }
 
     #[test]
     fn held_stripes_cover_every_stripe_a_scratch_write_touches() {
