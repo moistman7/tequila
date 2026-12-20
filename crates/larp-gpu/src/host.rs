@@ -19334,6 +19334,7 @@ struct Meter {
     drawn: u64,
     logged: std::time::Instant,
     report_frames: u64,
+    present_bench: Option<crate::dlssfg::PresentBench>,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
     /// ([`Meter::intervals_line`]).
@@ -19396,6 +19397,7 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             report_frames: 0,
+            present_bench: crate::renderopt::enabled("LARP_FRAME_BENCH").then(Default::default),
             presented: None,
             intervals: Vec::new(),
             prep_copies: HitchCopies::default(),
@@ -19412,8 +19414,8 @@ impl Meter {
     /// so what shows as uneven motion is the change from
     /// one time to the next.
     fn intervals_line(&mut self) {
-        static REPORT_RT: OnceLock<bool> = OnceLock::new();
-        if *REPORT_RT.get_or_init(|| crate::renderopt::enabled("LARP_FRAME_BENCH")) {
+        if let Some(bench) = &mut self.present_bench {
+            bench.report(self.intervals.len());
             let (redirected_builds, paired_copies) = crate::rt::build_activity();
             tracing::info!(redirected_builds, paired_copies, "cumulative ray tracing activity since startup");
         }
@@ -19447,7 +19449,7 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, success: bool) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         #[cfg(feature = "diagnostics")]
@@ -19463,6 +19465,9 @@ impl Meter {
         } else {
             [[0; 2]; 2]
         };
+        if let Some(bench) = &mut self.present_bench {
+            bench.finish(self.presented.is_some(), success);
+        }
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
@@ -20098,11 +20103,16 @@ impl Host {
         crate::perf_flags::set_fg_active(xefg || crate::dlssfg::generated_each() != 0);
         crate::hudless::update_wanted();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let bench = p.meter.present_bench.as_mut().map(|b| {
+            b.begin();
+            b
+        });
+        let dlssfg_presented = !xefg
+            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, bench);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             crate::frame::hold_to_vblanks(None);
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, true);
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -20248,6 +20258,7 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            let success;
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
@@ -20265,7 +20276,9 @@ impl Host {
                 );
                 let sync_interval = vblanks::effective_sync(base_sync, held);
                 let present_t0 = std::time::Instant::now();
-                presented(p.swap_chain.Present(sync_interval, flags));
+                let result = p.swap_chain.Present(sync_interval, flags);
+                success = result.0 == 0;
+                presented(result);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
                     crate::xefg::after_present();
@@ -20275,7 +20288,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, success);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]

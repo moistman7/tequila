@@ -1392,12 +1392,12 @@ impl Show {
     }
 }
 
-fn focused_window(swap_chain: &IDXGISwapChain3) -> bool {
+fn window_focus(swap_chain: &IDXGISwapChain3) -> Option<bool> {
     // SAFETY: query the live chain and compare window handles without taking focus.
     unsafe {
-        swap_chain.GetHwnd().ok().is_none_or(|hwnd| {
+        swap_chain.GetHwnd().ok().and_then(|hwnd| {
             let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-            fg.0.is_null() || fg == hwnd
+            (!fg.0.is_null()).then_some(fg == hwnd)
         })
     }
 }
@@ -2037,6 +2037,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    bench: Option<&mut PresentBench>,
 ) -> bool {
     let arrival = Instant::now();
     crate::framewarp::finish_direct(host);
@@ -2071,7 +2072,7 @@ pub(crate) fn present(
     }
     trim_running_copies();
     if target.0 == Generator::Dlss {
-        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
+        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1, bench);
     }
     let mut presenting = held(&PRESENTING);
     tracing::trace!(?arrival, acquired = ?Instant::now(), "FSR title presenter lock");
@@ -2097,7 +2098,7 @@ pub(crate) fn present(
     }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    let step = p.cadence.arrive(arrival, focused_window(swap_chain));
+    let step = p.cadence.arrive(arrival, window_focus(swap_chain).unwrap_or(true));
     let inputs = take_submitted();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
@@ -2426,6 +2427,69 @@ fn recent_presents(previous: u64, continuous: bool, state: Option<(u32, u32, u32
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Observation {
+    #[default]
+    Unknown,
+    Unfocused,
+    One,
+    Two,
+    Other,
+}
+
+/// Owned by one host meter when LARP_FRAME_BENCH is enabled. The SDK count
+/// read before present N describes N-1, the start of the timed interval.
+/// A skipped query can leave multiple presents in the next SDK reading.
+#[derive(Default)]
+pub(crate) struct PresentBench {
+    sample: Observation,
+    previous_query: bool,
+    queried: bool,
+    completed_query: bool,
+    counts: [usize; 5],
+}
+
+impl PresentBench {
+    pub(crate) fn begin(&mut self) {
+        self.sample = Observation::Unknown;
+        // Aborting before finish (e.g. a missing back buffer) breaks continuity.
+        self.previous_query = std::mem::take(&mut self.completed_query);
+        self.queried = false;
+    }
+
+    fn observe(&mut self, focus: Option<bool>, count: u32, continuous: bool, state: Option<(u32, u32, u32)>) {
+        self.queried = focus == Some(true) && count == 1 && matches!(state, Some((0, _, _)));
+        self.sample = if focus == Some(false) {
+            Observation::Unfocused
+        } else if self.queried && self.previous_query {
+            match recent_presents(0, continuous, state) {
+                0 => Observation::Unknown,
+                1 => Observation::One,
+                2 => Observation::Two,
+                _ => Observation::Other,
+            }
+        } else {
+            Observation::Unknown
+        };
+    }
+
+    pub(crate) fn finish(&mut self, interval: bool, success: bool) {
+        self.completed_query = success && self.queried;
+        if !success {
+            self.sample = Observation::Unknown;
+        }
+        if interval {
+            self.counts[self.sample as usize] += 1;
+        }
+    }
+
+    pub(crate) fn report(&mut self, intervals: usize) {
+        let [unknown, unfocused, one, two, other] = std::mem::take(&mut self.counts);
+        debug_assert_eq!(unknown + unfocused + one + two + other, intervals);
+        tracing::info!(intervals, one, two, other, unfocused, unknown, "DLSS 2x benchmark intervals");
+    }
+}
+
 /// Counts are generated frames. Streamline's observations include the real
 /// frame too. None means the requested mode hasn't taken effect yet.
 fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
@@ -2530,6 +2594,7 @@ fn streamline_frame(
     format: DXGI_FORMAT,
     plain: bool,
     count: u32,
+    mut bench: Option<&mut PresentBench>,
 ) -> bool {
     let _zone = larp_tracy::zone!("frame generation: Streamline's inputs");
     if running() != Some(Generator::Dlss) {
@@ -2618,7 +2683,11 @@ fn streamline_frame(
     }
     // Track window focus so Alt-Tabbing never permanently exhausts SL_STUCK_TRIES
     // and regaining focus immediately re-arms Streamline DLSS-G.
-    let focused = focused_window(swap_chain);
+    let focus = window_focus(swap_chain);
+    let focused = focus.unwrap_or(true);
+    if !focused && let Some(b) = bench.as_deref_mut() {
+        b.sample = Observation::Unfocused;
+    }
     static WAS_FOCUSED: AtomicBool = AtomicBool::new(true);
     let focus_regained = !WAS_FOCUSED.swap(focused, Relaxed) && focused;
     let [right, up, forward, position] = view.axes();
@@ -2904,6 +2973,9 @@ fn streamline_frame(
         let _zone = larp_tracy::zone!("frame generation: slDLSSGGetState");
         crate::streamline::dlssg_state()
     };
+    if let Some(b) = bench {
+        b.observe(focus, count, continuous, state);
+    }
     // This reading covers the preceding interval. Exclude transitions.
     SL_PRESENTS.store(recent_presents(SL_PRESENTS.load(Relaxed), continuous, state), Relaxed);
     let (status, presented) = if let Some((status, presented, most)) = state {
@@ -3726,6 +3798,61 @@ mod tests {
             history = recent_presents(history, continuous_interval(&skip, reset), Some((0, count, 3)));
             assert_eq!(history, expected);
         }
+    }
+
+    #[test]
+    fn present_bench_matches_intervals_and_preserves_continuity_across_reports() {
+        let mut b = super::PresentBench::default();
+        for (i, shown) in [1, 2, 1, 3, 2].into_iter().enumerate() {
+            b.begin();
+            b.observe(Some(true), 1, true, Some((0, shown, 5)));
+            b.finish(i != 0, true);
+        }
+        assert_eq!(b.counts, [0, 0, 1, 2, 1]);
+        b.report(4);
+        assert_eq!(b.counts, [0; 5]);
+        b.begin();
+        b.observe(Some(true), 1, true, Some((0, 2, 5)));
+        b.finish(true, true);
+        assert_eq!(b.counts, [0, 0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn present_bench_rejects_fallbacks_gaps_and_unreliable_sdk_counts() {
+        let mut b = super::PresentBench::default();
+        let good = Some((0, 2, 5));
+        for (focus, count, continuous, state) in [
+            (None, 1, true, good),
+            (Some(false), 1, true, good),
+            (Some(true), 1, true, None),
+            (Some(true), 1, true, Some((1, 2, 5))),
+            (Some(true), 1, true, Some((0, 0, 5))),
+            (Some(true), 2, true, good),
+            (Some(true), 1, false, good),
+        ] {
+            b.begin();
+            b.observe(Some(true), 1, true, good);
+            b.finish(false, true);
+            b.begin();
+            b.observe(focus, count, continuous, state);
+            b.finish(true, true);
+        }
+        assert_eq!(b.counts, [6, 1, 0, 0, 0]);
+        b.report(7);
+        b.begin();
+        b.finish(true, true); // XeFG, FSR or a plain present without a query
+        b.begin();
+        b.observe(Some(true), 1, true, good);
+        b.finish(true, true); // first query after the gap
+        b.begin();
+        b.observe(Some(true), 1, true, good);
+        b.finish(true, false); // unsuccessful DXGI Present
+        b.begin();
+        b.observe(Some(true), 1, true, good); // aborted before presentation
+        b.begin();
+        b.observe(Some(true), 1, true, good);
+        b.finish(true, true);
+        assert_eq!(b.counts, [4, 0, 0, 0, 0]);
     }
 
     #[test]
