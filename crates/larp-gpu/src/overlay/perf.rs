@@ -808,6 +808,12 @@ mod sampler {
             .then(|| hostmem::nopool_hint(account, used, budget, pipelines))
     }
 
+    // Keep allocation details in the memory panel. They only help
+    // explain the bottleneck when the advisor actually detected VRAM pressure.
+    fn show_pool_advice(diagnosis: Option<&super::super::advisor::Diagnosis>) -> bool {
+        matches!(diagnosis, Some(super::super::advisor::Diagnosis::VramFull { .. }))
+    }
+
     fn top_contributor(hint: &NoPoolHint) -> String {
         let tags = &hint.breakdown;
         let (name, bytes) = hostmem::NO_POOL_KINDS
@@ -1219,7 +1225,8 @@ mod sampler {
                 Console::SeriesS => "XSS",
             };
 
-            let mut limiter = super::super::advisor::latest().map(|d| LimiterInfo::from_diagnosis(&d));
+            let diagnosis = super::super::advisor::latest();
+            let mut limiter = diagnosis.as_ref().map(LimiterInfo::from_diagnosis);
 
             // GPU busy & copy bus MB/frame.
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
@@ -1264,7 +1271,9 @@ mod sampler {
 
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             if mode == HudMode::Full {
-                let hint = vram.as_ref().and_then(|v| pool_hint(&account, v.used_bytes, v.budget_bytes, made + loaded));
+                let hint = vram.as_ref()
+                    .filter(|_| show_pool_advice(diagnosis.as_ref()))
+                    .and_then(|v| pool_hint(&account, v.used_bytes, v.budget_bytes, made + loaded));
                 memory_notes(&mut limiter, hint.as_ref(), crate::residency::reclaim_counts());
             }
             let framewarp = (mode == HudMode::Full)
@@ -1357,6 +1366,15 @@ mod sampler {
     mod tests {
         use super::*;
         use crate::framewarp::{OverlayStats, WarpState};
+
+        #[test]
+        fn swap_chain_allocations_do_not_explain_cpu_limits() {
+            use crate::overlay::advisor::{Diagnosis, VramFix};
+            assert!(!show_pool_advice(None));
+            assert!(!show_pool_advice(Some(&Diagnosis::CpuBound { busy: 69.0, frame_generation: true })));
+            assert!(!show_pool_advice(Some(&Diagnosis::FrameCap { cap: 60 })));
+            assert!(show_pool_advice(Some(&Diagnosis::VramFull { usage: None, fix: VramFix::RayReconstruction })));
+        }
 
         #[test]
         fn full_memory_notes_start_at_512_mib_and_preserve_advice() {
