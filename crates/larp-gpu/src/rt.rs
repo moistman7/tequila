@@ -462,8 +462,10 @@ impl std::fmt::Debug for LifeEvent {
     }
 }
 
-const LIFE_LIMIT: usize = 32768;
-const _: () = assert!(size_of::<LifeEvent>() * LIFE_LIMIT <= 2 << 20);
+// Startup can record over 78,000 events before the first completed miss
+// samples reach the CPU. Keep those events only for the opt-in diagnostic.
+const LIFE_LIMIT: usize = 131_072;
+const _: () = assert!(size_of::<LifeEvent>() * LIFE_LIMIT <= 8 << 20);
 
 #[derive(Default)]
 struct LifeHistory {
@@ -515,7 +517,11 @@ fn note_life(address: u64, action: LifeAction, state: &Versions, writer: Option<
         has_submitted: state.submitted.is_some(),
         pending: state.pending.len().min(u16::MAX as usize) as u16,
     };
-    LIFE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).push(event);
+    let mut history = LIFE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    // A writer could have passed the first check just before the final drain.
+    if !LIFE_DONE.load(Ordering::Relaxed) {
+        history.push(event);
+    }
 }
 
 fn report_miss_samples(ready: &Ready) {
@@ -552,16 +558,27 @@ fn report_miss_samples(ready: &Ready) {
             );
         }
     }
-    if samples.read == MISS_SAMPLES {
-        LIFE_DONE.store(true, Ordering::Relaxed);
-    }
+    // On the final report hand off the buffer so the scan and the release
+    // of its storage do not hold up a writer with the structure map locked.
+    let drained = if samples.read == MISS_SAMPLES && !LIFE_DONE.swap(true, Ordering::Relaxed) {
+        LIFE.get().map(|history| {
+            std::mem::take(&mut *history.lock().unwrap_or_else(|e| e.into_inner()))
+        })
+    } else {
+        None
+    };
     drop(samples);
     if !wanted.is_empty() {
-        let evicted = LIFE.get().map_or(0, |history| {
+        let evicted = if let Some(history) = drained {
+            history.collect(&mut wanted);
+            history.evicted
+        } else if let Some(history) = LIFE.get() {
             let history = history.lock().unwrap_or_else(|e| e.into_inner());
             history.collect(&mut wanted);
             history.evicted
-        });
+        } else {
+            0
+        };
         for (address, [recorded, submitted, removed]) in wanted {
             tracing::info!(
                 address = format_args!("{address:#x}"), ?recorded, ?submitted, ?removed, evicted,
