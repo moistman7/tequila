@@ -318,7 +318,11 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let batch_copies = batched.is_some();
     let triangles = batched.or_else(|| pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT))?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
-    let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    let probe = miss_samples_enabled().then(sampled_instances);
+    let instances = pass(device, "instances with their copies", probe.as_deref().unwrap_or(INSTANCES), &INSTANCES_ROOT)?;
+    if probe.is_some() {
+        tracing::info!(limit = MISS_SAMPLES, "RT active instance miss sampling enabled (LARP_RT_MISS_SAMPLES)");
+    }
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = if off() {
         None
@@ -357,13 +361,101 @@ const _: () = assert!(MISS_AT + 2 <= larp_shader::emit::sites::SAMPLES_AT as usi
 /// block b (0 to 3) at 3b lanes at the block's position test, lanes with positions, normals of
 /// length 0; at 12 lanes at the facing test, lanes passing it. The replacement writes them at
 /// byte 4 x this (34000), which its sources state (`RT_COUNTS_AT`); the dwords between
-/// [`COUNT_DWORDS`] and it are unused.
+/// [`COUNT_DWORDS`] and it are reserved for optional instance miss samples.
 pub(crate) const POSITION_COUNTS_AT: u32 = 34000 / 4;
 const POSITION_COUNTS: u32 = 16;
 const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+
+// A write-once sample for each of the first active misses. The UAV is bound
+// at MISS_AT, not at the beginning of the shared counts buffer.
+const MISS_SAMPLES: u32 = 128;
+const MISS_STRIDE: u32 = 8;
+const _: () = assert!(COUNT_DWORDS + MISS_SAMPLES * MISS_STRIDE <= POSITION_COUNTS_AT);
+
+fn miss_samples_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_RT_MISS_SAMPLES").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn sampled_instances() -> String {
+    // Keep the normal shader byte-for-byte identical. Claim each slot only
+    // once even if the original 32-bit counter wraps on a very long run.
+    let at = (COUNT_DWORDS - MISS_AT as u32) * 4;
+    let stride = MISS_STRIDE * 4;
+    let marker = "misses.InterlockedAdd(missOffset, 1u, was);";
+    INSTANCES.replace(
+        marker,
+        &format!(
+            r"{marker}
+            if (missOffset == 0u && was < {MISS_SAMPLES}u) {{
+                uint slot = {at}u + {stride}u * was;
+                uint prior;
+                misses.InterlockedCompareExchange(slot, 0u, 1u, prior);
+                if (prior == 0u) misses.Store4(slot + 16u, uint4(blas, i, entries));
+            }}"
+        ),
+    )
+}
+
+#[derive(Default)]
+struct MissSamples {
+    read: u32,
+    pending: u32,
+    fence: u64,
+}
+
+impl MissSamples {
+    // An increment can be visible before the lane stores its address.
+    // The host numbers submissions before executing them. Snapshot that
+    // number AFTER observing the count, then defer reading the prefix until
+    // all submissions through that number have landed on both queues.
+    fn advance(&mut self, count: u32, started: u64, finished: u64) -> std::ops::Range<u32> {
+        let first = self.read;
+        if finished >= self.fence {
+            self.read = self.pending;
+            self.pending = self.pending.max(count.min(MISS_SAMPLES));
+            self.fence = started;
+        }
+        first..self.read
+    }
+}
+
+fn report_miss_samples(ready: &Ready) {
+    if !miss_samples_enabled() {
+        return;
+    }
+    static SAMPLES: OnceLock<Mutex<MissSamples>> = OnceLock::new();
+    let mut samples = SAMPLES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let data = ready.counts_data as *const u32;
+    // SAFETY: same aligned, persistently mapped active counter as completeness().
+    let count = unsafe { data.add(MISS_AT).read_volatile() };
+    let started = crate::host::started();
+    for slot in samples.advance(count, started, crate::host::finished()) {
+        let offset = (COUNT_DWORDS + slot * MISS_STRIDE + 4) as usize;
+        // SAFETY: the compile-time bound above covers this immutable uint4.
+        // advance() returns only slots whose writing submission has landed.
+        let [lo, hi, instance, entries] = unsafe { data.add(offset).cast::<[u32; 4]>().read_volatile() };
+        let address = u64::from(hi) << 32 | u64::from(lo);
+        if address != 0 {
+            let current = map_read().as_ref().and_then(|m| m.get(&address)).map_or("absent", |v| {
+                if !v.pending.is_empty() {
+                    "pending"
+                } else if v.top {
+                    "top"
+                } else {
+                    "bottom"
+                }
+            });
+            tracing::info!(
+                slot, address = format_args!("{address:#x}"), instance, entries, state_at_report = current,
+                "RT active instance miss sample"
+            );
+        }
+    }
+}
 
 // ---- the pool ----
 
@@ -10093,6 +10185,7 @@ pub(crate) fn completeness(frames: f64) {
         let now = unsafe { (ready.counts_data as *const u32).add(MISS_AT + i).read_volatile() };
         now.wrapping_sub(LAST_MISSES[i].swap(now, Ordering::Relaxed))
     });
+    report_miss_samples(ready);
     let misses = active.wrapping_add(masked);
     let gaps = refused + c[C_NO_MEMORY] + c[C_NO_LIST] + u64::from(misses);
     let per = |n: u64| n as f64 / frames.max(1.0);
@@ -10163,7 +10256,19 @@ pub(crate) fn report(frames: f64) {
     // SAFETY: the counts buffer's mapping, COUNTS_DWORDS dwords; shaders add to it while it
     // is read (a count may be one behind).
     let now: Vec<u32> = unsafe {
-        std::slice::from_raw_parts(ready.counts_data as *const u32, COUNTS_DWORDS as usize).to_vec()
+        let data = ready.counts_data as *const u32;
+        if miss_samples_enabled() {
+            // Skip the optional payload until its owning submissions land.
+            let mut words = std::slice::from_raw_parts(data, COUNT_DWORDS as usize).to_vec();
+            words.resize(POSITION_COUNTS_AT as usize, 0);
+            words.extend_from_slice(std::slice::from_raw_parts(
+                data.add(POSITION_COUNTS_AT as usize),
+                POSITION_COUNTS as usize,
+            ));
+            words
+        } else {
+            std::slice::from_raw_parts(data, COUNTS_DWORDS as usize).to_vec()
+        }
     };
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if last.len() != now.len() {
@@ -10171,6 +10276,7 @@ pub(crate) fn report(frames: f64) {
     }
     let delta: Vec<u32> = now.iter().zip(last.iter()).map(|(n, l)| n.wrapping_sub(*l)).collect();
     *last = now;
+    report_miss_samples(ready);
     let misses = delta[MISS_AT].wrapping_add(delta[MISS_AT + 1]);
     tracing::debug!(
         "  host ray tracing: instance misses per frame by input mask: nonzero {:.2}, already masked {:.2}; \
@@ -10702,13 +10808,32 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
 #[cfg(test)]
 mod meshlet_bounds_tests {
     #[test]
+    fn miss_samples_defer_incomplete_writes_and_never_reuse_slots() {
+        use super::{MISS_SAMPLES, MissSamples};
+        let mut samples = MissSamples::default();
+        assert_eq!(samples.advance(3, 10, 9), 0..0);
+        assert_eq!(samples.advance(5, 12, 9), 0..0);
+        assert_eq!(samples.advance(5, 13, 10), 0..3);
+        assert_eq!(samples.advance(u32::MAX, 20, 13), 3..5);
+        assert_eq!(samples.advance(1, 21, 20), 5..MISS_SAMPLES);
+        assert_eq!(samples.advance(2, 22, 21), MISS_SAMPLES..MISS_SAMPLES);
+    }
+
+    #[test]
     fn decode_and_positions_shaders_compile() {
         use super::{D3DCompile, DECODE, ID3DBlob, INSTANCES, PCSTR, POSITIONS, s};
 
-        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS), ("INSTANCES", INSTANCES)] {
+        let sampled = super::sampled_instances();
+        assert_eq!(sampled.matches("misses.Store4(").count(), 1);
+        for (name, src) in [
+            ("DECODE", DECODE),
+            ("POSITIONS", POSITIONS),
+            ("INSTANCES", INSTANCES),
+            ("SAMPLED_INSTANCES", sampled.as_str()),
+        ] {
             let mut code: Option<ID3DBlob> = None;
             let mut errors: Option<ID3DBlob> = None;
-            // SAFETY: static source string and entry/target literals live for the call.
+            // SAFETY: source string and entry/target literals live for the call.
             let res = unsafe {
                 D3DCompile(
                     src.as_ptr().cast(),
