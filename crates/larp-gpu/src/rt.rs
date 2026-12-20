@@ -423,6 +423,101 @@ impl MissSamples {
     }
 }
 
+// History records only integers, never strong references to structure memory.
+// Writers already hold MAP. The reporter must release this lock before looking
+// up a current address or logging. The timestamp is the last host submission
+// started at the CPU event, not the GPU time of the sampled lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LifeAction {
+    Record,
+    Submit,
+    Rollback,
+    Discard,
+    PlacementFailed,
+    MemoryReleased,
+    ArenaFreed,
+    BlockFreed,
+    OtherFree,
+}
+
+#[derive(Clone, Copy)]
+struct LifeEvent {
+    address: u64,
+    host_started: u64,
+    build: u64,
+    list: u64,
+    action: LifeAction,
+    top: bool,
+    has_submitted: bool,
+    pending: u16,
+}
+
+impl std::fmt::Debug for LifeEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:?} host_started={} build={} list={} top={} has_submitted={} pending={}",
+            self.action, self.host_started, self.build, self.list, self.top, self.has_submitted, self.pending,
+        )
+    }
+}
+
+const LIFE_LIMIT: usize = 32768;
+const _: () = assert!(size_of::<LifeEvent>() * LIFE_LIMIT <= 2 << 20);
+
+#[derive(Default)]
+struct LifeHistory {
+    events: std::collections::VecDeque<LifeEvent>,
+    evicted: u64,
+}
+
+impl LifeHistory {
+    fn push(&mut self, event: LifeEvent) {
+        if self.events.len() == LIFE_LIMIT {
+            self.events.pop_front();
+            self.evicted += 1;
+        }
+        self.events.push_back(event);
+    }
+
+    // Last recording, submission, and removal/rollback for each sampled
+    // address. A rolled-back recording need not remove a submitted version.
+    fn collect(&self, wanted: &mut BTreeMap<u64, [Option<LifeEvent>; 3]>) {
+        for &event in &self.events {
+            if let Some(row) = wanted.get_mut(&event.address) {
+                let index = match event.action {
+                    LifeAction::Record => 0,
+                    LifeAction::Submit => 1,
+                    _ => 2,
+                };
+                row[index] = Some(event);
+            }
+        }
+    }
+}
+
+static LIFE: OnceLock<Mutex<LifeHistory>> = OnceLock::new();
+static LIFE_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn note_life(address: u64, action: LifeAction, state: &Versions, writer: Option<&Generation>) {
+    if !miss_samples_enabled() || LIFE_DONE.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(g) = writer.or_else(|| state.latest().map(Arc::as_ref)) else { return };
+    let event = LifeEvent {
+        address,
+        host_started: crate::host::started(),
+        build: g.build,
+        list: g.list,
+        action,
+        top: g.top,
+        has_submitted: state.submitted.is_some(),
+        pending: state.pending.len().min(u16::MAX as usize) as u16,
+    };
+    LIFE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).push(event);
+}
+
 fn report_miss_samples(ready: &Ready) {
     if !miss_samples_enabled() {
         return;
@@ -433,6 +528,7 @@ fn report_miss_samples(ready: &Ready) {
     // SAFETY: same aligned, persistently mapped active counter as completeness().
     let count = unsafe { data.add(MISS_AT).read_volatile() };
     let started = crate::host::started();
+    let mut wanted = BTreeMap::new();
     for slot in samples.advance(count, started, crate::host::finished()) {
         let offset = (COUNT_DWORDS + slot * MISS_STRIDE + 4) as usize;
         // SAFETY: the compile-time bound above covers this immutable uint4.
@@ -440,6 +536,7 @@ fn report_miss_samples(ready: &Ready) {
         let [lo, hi, instance, entries] = unsafe { data.add(offset).cast::<[u32; 4]>().read_volatile() };
         let address = u64::from(hi) << 32 | u64::from(lo);
         if address != 0 {
+            wanted.insert(address, [None; 3]);
             let current = map_read().as_ref().and_then(|m| m.get(&address)).map_or("absent", |v| {
                 if !v.pending.is_empty() {
                     "pending"
@@ -452,6 +549,23 @@ fn report_miss_samples(ready: &Ready) {
             tracing::info!(
                 slot, address = format_args!("{address:#x}"), instance, entries, state_at_report = current,
                 "RT active instance miss sample"
+            );
+        }
+    }
+    if samples.read == MISS_SAMPLES {
+        LIFE_DONE.store(true, Ordering::Relaxed);
+    }
+    drop(samples);
+    if !wanted.is_empty() {
+        let evicted = LIFE.get().map_or(0, |history| {
+            let history = history.lock().unwrap_or_else(|e| e.into_inner());
+            history.collect(&mut wanted);
+            history.evicted
+        });
+        for (address, [recorded, submitted, removed]) in wanted {
+            tracing::info!(
+                address = format_args!("{address:#x}"), ?recorded, ?submitted, ?removed, evicted,
+                "RT active instance address history at report"
             );
         }
     }
@@ -2546,8 +2660,14 @@ struct Displaced {
     _shown: Vec<Shown>,
 }
 
+#[cfg(test)]
 fn gone(m: &mut Structures, at: u64) -> Option<Displaced> {
+    remove_structure(m, at, LifeAction::Discard)
+}
+
+fn remove_structure(m: &mut Structures, at: u64, reason: LifeAction) -> Option<Displaced> {
     let versions = m.remove(&at)?;
+    note_life(at, reason, &versions, None);
     change_uncompacted(versions.submitted.as_deref(), None);
     if versions.readers().any(|g| !g.top) {
         bottoms_changed(at);
@@ -2605,14 +2725,14 @@ fn discard_previous(at: u64, previous: Option<&Arc<Generation>>) {
         if m.get(&at).is_none_or(|s| s.build != previous.build) {
             return;
         }
-        gone(m, at)
+        remove_structure(m, at, LifeAction::PlacementFailed)
     };
     drop_evicted_parts();
     ended(at, old);
 }
 
 fn discard(at: u64) {
-    let old = map().as_mut().and_then(|m| gone(m, at));
+    let old = map().as_mut().and_then(|m| remove_structure(m, at, LifeAction::Discard));
     drop_evicted_parts();
     ended(at, old);
 }
@@ -2641,7 +2761,9 @@ impl Recordings {
         if let Some(s) = old {
             self.prior.extend(s.readers().cloned());
         }
-        let g = m.entry(at).or_insert_with(Versions::new).record_on(data, replacement, list);
+        let state = m.entry(at).or_insert_with(Versions::new);
+        let g = state.record_on(data, replacement, list);
+        note_life(at, LifeAction::Record, state, Some(&g));
         self.writes.push((at, g));
         if changed {
             bottoms_changed(at);
@@ -2669,6 +2791,7 @@ impl Recordings {
                 let changed = s.submitted.as_ref().and_then(|p| bottom(p)) != bottom(g)
                     || s.pending.iter().any(|p| p.allocation < g.allocation && bottom(p) != bottom(g));
                 let Some((submission, previous)) = s.submit(g, replay) else { continue };
+                note_life(*dest, LifeAction::Submit, s, Some(g));
                 change_uncompacted(previous.as_deref(), Some(g));
                 if previous.as_ref().is_some_and(|p| p.top && p.allocation != g.allocation) {
                     unshow(*dest, &mut shown);
@@ -2708,6 +2831,7 @@ impl Drop for Recordings {
                     if s.take_pending(g).is_none() {
                         continue;
                     }
+                    note_life(*at, LifeAction::Rollback, s, Some(g));
                     if s.latest().is_none() {
                         m.remove(at);
                         if before.is_some() {
@@ -3225,8 +3349,8 @@ impl Titles {
 
 /// The record at `at` ends, as the title gives the memory there back (counted: a structure
 /// was there, or none was).
-fn end_at(at: u64) {
-    let gone = map().as_mut().and_then(|m| gone(m, at));
+fn end_at(at: u64, reason: LifeAction) {
+    let gone = map().as_mut().and_then(|m| remove_structure(m, at, reason));
     C[if gone.is_some() { C_FREED } else { C_FREED_OTHER }].fetch_add(1, Ordering::Relaxed);
     ended(at, gone);
 }
@@ -3269,7 +3393,9 @@ pub(crate) fn released(at: usize, len: usize) {
         let mut m = map();
         let Some(m) = m.as_mut() else { return };
         let names: Vec<u64> = m.range(from..=last).map(|(&a, _)| a).collect();
-        names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
+        names.into_iter()
+            .filter_map(|a| remove_structure(m, a, LifeAction::MemoryReleased).map(|s| (a, s)))
+            .collect()
     };
     for (name, s) in ended_here {
         C[C_ENDED_WITH_MEMORY].fetch_add(1, Ordering::Relaxed);
@@ -4026,7 +4152,7 @@ pub(crate) fn freed(at: u64) -> bool {
     // The title's arena first: its entries take a lock of the title's.
     if crate::bvh::in_arena(at) && let len @ 1.. = crate::bvh::handed_out(at) {
         SLOTS.release(at, len);
-        end_at(at);
+        end_at(at, LifeAction::ArenaFreed);
         arrays_end(at, 1);
         return true;
     }
@@ -4043,7 +4169,9 @@ pub(crate) fn freed(at: u64) -> bool {
             let mut m = map();
             m.as_mut().map_or_else(Vec::new, |m| {
                 let names: Vec<u64> = m.range(at..at + block.len).map(|(&a, _)| a).collect();
-                names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
+                names.into_iter()
+                    .filter_map(|a| remove_structure(m, a, LifeAction::BlockFreed).map(|s| (a, s)))
+                    .collect()
             })
         };
         for (name, s) in ended_here {
@@ -4065,7 +4193,7 @@ pub(crate) fn freed(at: u64) -> bool {
                  handed out nor a block; the title's function frees it (the first 8 are said)"
             );
         }
-        end_at(at);
+        end_at(at, LifeAction::OtherFree);
         arrays_end(at, 1);
     }
     true
@@ -10807,6 +10935,32 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
 
 #[cfg(test)]
 mod meshlet_bounds_tests {
+    #[test]
+    fn miss_history_is_bounded_and_separates_reused_addresses() {
+        use super::{LIFE_LIMIT, LifeAction, LifeEvent, LifeHistory};
+        let mut history = LifeHistory::default();
+        let event = LifeEvent {
+            address: 1, host_started: 2, build: 3, list: 4, action: LifeAction::Record,
+            top: false, has_submitted: false, pending: 1,
+        };
+        for _ in 0..LIFE_LIMIT {
+            history.push(event);
+        }
+        history.push(LifeEvent { action: LifeAction::Submit, ..event });
+        history.push(LifeEvent { action: LifeAction::MemoryReleased, ..event });
+        history.push(LifeEvent { build: 7, list: 8, ..event });
+        history.push(LifeEvent { address: 2, action: LifeAction::Rollback, ..event });
+        assert_eq!(history.events.len(), LIFE_LIMIT);
+        assert_eq!(history.evicted, 4);
+        let mut rows = std::collections::BTreeMap::from([(1, [None; 3]), (3, [None; 3])]);
+        history.collect(&mut rows);
+        assert_eq!(rows[&1][0].unwrap().build, 7);
+        assert_eq!(rows[&1][1].unwrap().list, 4);
+        assert_eq!(rows[&1][2].unwrap().action, LifeAction::MemoryReleased);
+        assert!(rows[&3].iter().all(Option::is_none));
+        assert_eq!(rows.len(), 2);
+    }
+
     #[test]
     fn miss_samples_defer_incomplete_writes_and_never_reuse_slots() {
         use super::{MISS_SAMPLES, MissSamples};
