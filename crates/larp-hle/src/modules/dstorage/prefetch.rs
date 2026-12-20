@@ -87,20 +87,28 @@ impl<V> Default for Views<V> {
 impl<V> Views<V> {
     /// The view at `start`, now the most recently used.
     fn get(&mut self, start: u64) -> Option<std::sync::Arc<V>> {
-        let at = self.views.iter().position(|(s, _)| *s == start)?;
+        // Nearby reads usually stay in the last 64 MiB span. Leave it in
+        // place on a repeat hit and search newer spans first otherwise.
+        let at = self.views.iter().rposition(|(s, _)| *s == start)?;
+        if at + 1 == self.views.len() {
+            return Some(self.views[at].1.clone());
+        }
         let entry = self.views.remove(at)?;
         let view = entry.1.clone();
         self.views.push_back(entry);
         Some(view)
     }
 
-    /// Keeps `view` at `start`; the least recently used past `most`, which
-    /// the caller drops outside its lock (that unmaps it, once no hint
-    /// holds it any more).
-    fn keep(&mut self, start: u64, view: std::sync::Arc<V>, most: usize) -> Vec<std::sync::Arc<V>> {
+    /// Evict before pushing so a full deque never grows. The caller drops
+    /// the single displaced view outside its lock, which may unmap it.
+    fn keep(&mut self, start: u64, view: std::sync::Arc<V>) -> Option<std::sync::Arc<V>> {
+        let evicted = if self.views.len() == VIEWS_PER_FILE {
+            self.views.pop_front().map(|(_, v)| v)
+        } else {
+            None
+        };
         self.views.push_back((start, view));
-        let over = self.views.len().saturating_sub(most.max(1));
-        self.views.drain(..over).map(|(_, v)| v).collect()
+        evicted
     }
 
     #[cfg(test)]
@@ -299,7 +307,7 @@ impl Mapping {
             return Some(winner);
         }
         let v = mapped?;
-        let evicted = views.keep(start, v.clone(), VIEWS_PER_FILE);
+        let evicted = views.keep(start, v.clone());
         drop(views);
         // (Unmapped here, outside the lock, unless a hint still holds one.)
         drop(evicted);
@@ -380,12 +388,15 @@ mod tests {
     fn views_evict_the_least_recently_hinted_past_the_cap() {
         let mut views = Views::<u32>::default();
         for start in 0..VIEWS_PER_FILE as u64 {
-            assert!(views.keep(start * VIEW_SPAN, std::sync::Arc::new(start as u32), VIEWS_PER_FILE).is_empty());
+            assert!(views.keep(start * VIEW_SPAN, std::sync::Arc::new(start as u32)).is_none());
         }
         // Touch the oldest: the second oldest goes next.
         assert_eq!(views.get(0).as_deref(), Some(&0));
-        let evicted = views.keep(99 * VIEW_SPAN, std::sync::Arc::new(99), VIEWS_PER_FILE);
-        assert_eq!(evicted.iter().map(|v| **v).collect::<Vec<_>>(), vec![1]);
+        let capacity = views.views.capacity();
+        assert_eq!(views.get(0).as_deref(), Some(&0));
+        let evicted = views.keep(99 * VIEW_SPAN, std::sync::Arc::new(99));
+        assert_eq!(evicted.as_deref(), Some(&1));
+        assert_eq!(views.views.capacity(), capacity);
         assert_eq!(views.len(), VIEWS_PER_FILE);
         assert!(views.get(VIEW_SPAN).is_none());
         assert_eq!(views.get(99 * VIEW_SPAN).as_deref(), Some(&99));

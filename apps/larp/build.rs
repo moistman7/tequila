@@ -39,6 +39,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
+    built_in_raw(&[]);
     replacements();
     build_id();
 }
@@ -269,6 +270,25 @@ fn replacements() {
     // left as it was).
     prune(&out.join("raw"), &raw);
     stage_replacements(&out, &built, &raw);
+    built_in_raw(&raw);
+}
+
+/// 0.5.1: the raw shadow programs built into the executable
+/// (`larp_gpu::shader_replace::set_built_in_raw`), so the release ZIP carries no
+/// `shader-replace/raw/`, which the 0.4.3 updater refuses.
+fn built_in_raw(raw: &[PathBuf]) {
+    let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let mut code = String::from("pub(crate) static RAW_SHADOW_PROGRAMS: &[(&str, &[u8])] = &[\n");
+    for path in raw {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        println!("cargo:rerun-if-changed={}", path.display());
+        code.push_str(&format!("    ({name:?}, include_bytes!({:?})),\n", path.display().to_string()));
+    }
+    code.push_str("];\n");
+    let dest = cargo_out.join("raw_shadow_programs.rs");
+    if std::fs::read_to_string(&dest).ok().as_deref() != Some(code.as_str()) {
+        std::fs::write(&dest, code).unwrap_or_else(|e| panic!("{}: {e}", dest.display()));
+    }
 }
 
 /// Compiled files in `dir` (not in its folders) that no source made: a source removed or reverted

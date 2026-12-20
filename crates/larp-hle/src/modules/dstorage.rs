@@ -701,7 +701,11 @@ struct Lanes {
     busy_primaries: usize,
     /// No backlog probes when no burst worker started.
     burst_threshold: Option<usize>,
+    // Refreshed under the lanes lock whenever a read enters or leaves
+    // the queue. Finishes and staging refusals only change the age.
     last_waiting: usize,
+    oldest: Option<Instant>,
+    urgent: bool,
     stream_yield: bool,
     /// Threads currently waiting on `Scheduler::finished` (`queue` full / `close_lane`).
     finished_waiters: usize,
@@ -874,6 +878,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                 busy_primaries: 0,
                 burst_threshold: None,
                 last_waiting: 0,
+                oldest: None,
+                urgent: false,
                 stream_yield: false,
                 finished_waiters: 0,
                 submitted: destinations::Destinations::default(),
@@ -1127,10 +1133,17 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         // `Lanes::finish` publishes status completion (larp #5461).
         job.request.release_file();
         lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
-        scheduler.wake_staging(&mut lanes);
-        if lanes.finished_waiters > 0 {
-            scheduler.finished.notify_all();
+        let staging = lanes.finish(&job, result.map(drop));
+        let finished = lanes.finished_waiters > 0;
+        if staging || finished {
+            // Let the woken submitter or reader compete for the next turn.
+            // Keep the lock through the next dequeue on uncontended finishes.
+            drop(lanes);
+            scheduler.notify_staging(staging);
+            if finished {
+                scheduler.finished.notify_all();
+            }
+            lanes = scheduler.lock();
         }
     }
 }
@@ -1162,12 +1175,7 @@ impl Lanes {
 
     fn burst_needed(&self) -> bool {
         let Some(threshold) = self.burst_threshold else { return false };
-        let busy = self.busy_primaries >= self.primary_workers;
-        let mut waiting = 0;
-        self.lanes.values().any(|lane| {
-            waiting += lane.reads.len();
-            waiting >= threshold || (busy && lane.class >= 2 && !lane.reads.is_empty())
-        })
+        self.last_waiting >= threshold || (self.busy_primaries >= self.primary_workers && self.urgent)
     }
 
     #[cfg(test)]
@@ -1193,13 +1201,15 @@ impl Lanes {
         // A full worker probe must never transfer one request's wait to a
         // different lane. Serve fronts at the bypass bound first, breaking
         // ties by the same weighted order as ordinary work.
-        let mut waiting = 0;
+        let waiting = self.last_waiting;
+        if waiting == 0 {
+            return None;
+        }
         let ((can_bypass, _), winner, bytes) = self
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
                 let (seq, req, ..) = l.reads.front()?;
-                waiting += l.reads.len();
                 let order = (l.bypasses < MAX_HOL_BYPASS, key(l, *seq));
                 Some((order, id, staging_bytes(req)))
             })
@@ -1224,7 +1234,7 @@ impl Lanes {
                     stats::capped_probe();
                 }
                 self.starved = true;
-                self.publish_pressure();
+                self.refresh_pressure();
                 stats::refused();
                 return None;
             };
@@ -1256,7 +1266,14 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
-        let (_, stream_yield) = self.publish_pressure();
+        // Consecutive reads in a burst share a timestamp. While this
+        // front stays in place only depth changes, even across lanes.
+        if lane.reads.front().is_some_and(|r| r.2.at == submitted.at) {
+            self.last_waiting -= 1;
+            self.refresh_pressure();
+        } else {
+            self.publish_pressure();
+        }
         Some(Job {
             lane: id,
             seq,
@@ -1266,7 +1283,7 @@ impl Lanes {
             into,
             staging,
             queued: submitted.stamp,
-            boost: ReadBoost::for_read(burst, waiting, class, submitted.at.elapsed(), stream_yield),
+            boost: ReadBoost::for_read(burst, waiting, class, submitted.at.elapsed(), self.stream_yield),
         })
     }
 
@@ -1274,7 +1291,8 @@ impl Lanes {
         self.staged -= std::mem::take(&mut job.staging);
     }
 
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+    /// Returns whether the caller must wake workers blocked on staging.
+    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) -> bool {
         if !job.burst {
             self.busy_primaries -= 1;
         }
@@ -1291,7 +1309,10 @@ impl Lanes {
             }
             lane.flush();
         }
-        self.publish_pressure();
+        self.refresh_pressure();
+        // Plain reads and mips that returned staging before landing free
+        // no staging here. Leave the wake armed for the next real release.
+        job.staging != 0 && std::mem::take(&mut self.starved)
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
@@ -1332,7 +1353,6 @@ impl Lanes {
             self.next_seq += 1;
             match command {
                 Command::Read(request, into) => {
-                    self.submitted.add(request.address_destination());
                     lane.reads.push_back((seq, request, submitted, into));
                 }
                 Command::Status(mut status) => {
@@ -1346,8 +1366,25 @@ impl Lanes {
         batch.limit = lane.room();
         lane.unsubmitted.unsubmitted_len.store(0, Ordering::Release);
         drop(batch);
+        // Enqueue can fill the next batch while we index this one. The
+        // scheduler lock still excludes the pager, workers and close.
+        for (_, request, ..) in lane.reads.range(before..) {
+            self.submitted.add(request.address_destination());
+        }
         lane.flush();
-        stats::depth(self.publish_pressure().0);
+        // Appending cannot displace an existing front. Only a newly
+        // nonempty lane can change the oldest timestamp or urgency.
+        if pushed != 0 {
+            self.last_waiting += pushed;
+            if before == 0 {
+                self.oldest = Some(submitted.at.min(self.oldest.unwrap_or(submitted.at)));
+                self.urgent |= class >= 2;
+            }
+            self.stream_yield = larp_gpu::list::update_dstorage_pressure(self.last_waiting, self.oldest, self.urgent);
+        } else {
+            self.refresh_pressure();
+        }
+        stats::depth(self.last_waiting);
         pushed
     }
 
@@ -1366,11 +1403,20 @@ impl Lanes {
                 urgent |= lane.class >= 2;
             }
         }
-        if waiting != 0 || self.last_waiting != 0 {
+        let previous = std::mem::replace(&mut self.last_waiting, waiting);
+        self.oldest = oldest;
+        self.urgent = urgent;
+        if waiting != 0 || previous != 0 {
             self.stream_yield = larp_gpu::list::update_dstorage_pressure(waiting, oldest, urgent);
-            self.last_waiting = waiting;
         }
         (waiting, self.stream_yield)
+    }
+
+    /// Publish depth and age without rescanning unchanged lane fronts.
+    fn refresh_pressure(&mut self) {
+        if self.last_waiting != 0 && self.stream_yield {
+            larp_gpu::list::update_dstorage_pressure(self.last_waiting, self.oldest, self.urgent);
+        }
     }
 }
 
@@ -1407,18 +1453,24 @@ impl Lane {
 
     /// Writes the status entries whose earlier reads have all finished.
     fn flush(&mut self) {
+        if self.statuses.is_empty() {
+            return;
+        }
+        // Publishing a run of statuses cannot advance either read front.
+        // Reads start FIFO within a lane, so running reads precede queued ones.
+        let first_read = self.running.first_key_value().map(|r| *r.0)
+            .or_else(|| self.reads.front().map(|r| r.0));
         while let Some(&(seq, _)) = self.statuses.front() {
-            let waiting = self.reads.front().map(|r| r.0);
-            if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
+            if first_read.is_some_and(|s| s < seq) {
                 return;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
                 return;
             };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
+            let first = self.failures.first_key_value().and_then(|(&s, &hr)| (s < seq).then_some(hr));
+            if first.is_some() {
+                self.failures = self.failures.split_off(&seq);
+            }
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
@@ -2604,6 +2656,8 @@ mod queue_tests {
             busy_primaries: 0,
             burst_threshold: Some(4),
             last_waiting: 0,
+            oldest: None,
+            urgent: false,
             stream_yield: false,
             finished_waiters: 0,
             submitted: destinations::Destinations::default(),
@@ -2821,9 +2875,13 @@ mod queue_tests {
         lanes.release_staging(&mut compressed);
         let large = lanes.start().unwrap();
         assert_eq!(lanes.staged, 9 << 20);
-        lanes.finish(&large, Err(END_OF_FILE));
-        lanes.finish(&plain, Ok(()));
-        lanes.finish(&compressed, Ok(()));
+        push_read(&mut lanes, 1, 1 << 20);
+        assert!(lanes.start().is_none());
+        assert!(!lanes.finish(&plain, Ok(())));
+        assert!(!lanes.finish(&compressed, Ok(())));
+        assert!(lanes.finish(&large, Err(END_OF_FILE)));
+        let resumed = lanes.start().unwrap();
+        assert!(!lanes.finish(&resumed, Ok(())));
         assert_eq!(lanes.staged, 0);
         assert_eq!(staging_bytes(&test_req(6 << 20, MEMORY_SOURCE)), 0);
         assert_eq!(staging_bytes(&test_req(6 << 20, MEMORY_SOURCE | ZLIB)), 0);
@@ -3134,6 +3192,66 @@ mod queue_tests {
     }
 
     #[test]
+    fn burst_pressure_matches_lane_fronts_across_appends_and_drains() {
+        let mut lanes = test_lanes(STAGING);
+        let check = |lanes: &Lanes| {
+            let queued = lanes.lanes.values().filter(|l| !l.reads.is_empty());
+            assert_eq!(lanes.last_waiting, queued.clone().map(|l| l.reads.len()).sum::<usize>());
+            assert_eq!(lanes.oldest, queued.clone().map(|l| l.reads[0].2.at).min());
+            assert_eq!(lanes.urgent, queued.into_iter().any(|l| l.class >= 2));
+        };
+        for (id, priority, count) in [(1, -1, 64), (2, 1, 7), (1, -1, 9), (3, 0, 32), (2, 1, 0)] {
+            let lane = lanes.lanes.entry(id).or_insert_with(|| Lane::new(priority, 128));
+            let mut batch = lane.unsubmitted.lock().unwrap();
+            for _ in 0..count {
+                batch.push(Command::Read(QueuedRequest::new(test_req(64, ZLIB)), None));
+            }
+            drop(batch);
+            assert_eq!(lanes.submit(id), count);
+            check(&lanes);
+        }
+        while let Some(job) = lanes.start() {
+            check(&lanes);
+            lanes.finish(&job, Ok(()));
+            check(&lanes);
+        }
+        assert_eq!(lanes.last_waiting, 0);
+        assert_eq!(lanes.submitted.len(), 0);
+    }
+
+    #[test]
+    fn consecutive_statuses_report_only_their_own_reads_in_sequence_order() {
+        let mut lanes = test_lanes(STAGING);
+        let lane = Lane::new(0, 8);
+        let array: Array = Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray { entries: Box::new([const { AtomicI32::new(E_PENDING) }; 3]) },
+        ).cast();
+        let results = || [0, 1, 2].map(|index| status_result(array, index));
+        let mut batch = lane.unsubmitted.lock().unwrap();
+        for (index, reads) in [2, 0, 1].into_iter().enumerate() {
+            for _ in 0..reads {
+                batch.push(Command::Read(QueuedRequest::new(test_req(64, ZLIB)), None));
+            }
+            add_ref_instance(array);
+            batch.push(Command::Status(Status { array, index: index as u32, submitted: Stamp::now() }));
+        }
+        drop(batch);
+        lanes.lanes.insert(1, lane);
+        assert_eq!(lanes.submit(1), 3);
+        let first = lanes.start().unwrap();
+        let second = lanes.start().unwrap();
+        let last = lanes.start().unwrap();
+        lanes.finish(&last, Err(INVALID_DATA));
+        lanes.finish(&second, Err(INVALID_DATA));
+        assert_eq!(results(), [E_PENDING; 3]);
+        lanes.finish(&first, Err(E_OUTOFMEMORY));
+        assert_eq!(results(), [E_OUTOFMEMORY, S_OK, INVALID_DATA]);
+        assert!(lanes.lanes[&1].failures.is_empty());
+        assert_eq!(release(array), 0);
+    }
+
+    #[test]
     fn single_read_wakes_a_primary_unless_busy_primaries_need_help() {
         let mut lanes = test_lanes(STAGING);
         lanes.lanes.insert(1, Lane::new(1, 8));
@@ -3142,8 +3260,17 @@ mod queue_tests {
         lanes.busy_primaries = lanes.primary_workers;
         assert!(!lanes.wake_helper(0));
         assert!(lanes.wake_helper(1));
-        lanes.lanes.get_mut(&1).unwrap().class = 1;
+        let urgent = lanes.start_for(true, &Condvar::new()).unwrap();
         assert!(!lanes.wake_helper(1));
+        assert_eq!(lanes.oldest, None);
+        lanes.lanes.insert(2, Lane::new(0, 8));
+        push_read(&mut lanes, 2, 1024);
+        assert!(!lanes.wake_helper(1));
+        let oldest = lanes.oldest.unwrap();
+        lanes.finish(&urgent, Ok(()));
+        assert_eq!(lanes.oldest, Some(oldest));
+        assert_eq!(lanes.last_waiting, 1);
+        assert!(!lanes.urgent);
     }
 
     #[test]
@@ -3544,6 +3671,7 @@ mod queue_tests {
         }
 
         lanes.lanes.remove(&first).unwrap();
+        lanes.publish_pressure(); // Mirror close_lane after removing a queued front.
         push_read(&mut lanes, high, 1 << 20);
         assert!(lanes.clock[lanes.lanes[&high].class] < lanes.clock[lanes.lanes[&second].class]);
         assert!(

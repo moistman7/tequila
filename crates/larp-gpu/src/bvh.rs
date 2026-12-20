@@ -19,7 +19,7 @@
 use crate::copystat::CommandTiming;
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Set once the four are in place (see [`hooked`]).
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -369,56 +369,36 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
     FAILURES.store(failures.unwrap_or(0), Ordering::Release);
 }
 
-/// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
-/// this build, none made yet, or after the device's end).
-#[inline]
-fn arena_entry(slot: u64) -> Option<(u64, u64)> {
-    static CACHED_ARENA: AtomicU64 = AtomicU64::new(0);
-    static CACHED_48: AtomicU64 = AtomicU64::new(0);
-    static CACHED_C0: AtomicU64 = AtomicU64::new(0);
+/// The title's owns (+0xC0) and size (+0x48) calls use one arena snapshot.
+/// None means outside the arena; Some(0) is inside, but not handed out.
+/// Both entries take a title lock: call with no layer locks held. Cache the
+/// pair together per thread so concurrent misses cannot mix two vtables.
+pub(crate) fn arena_range(at: u64) -> Option<u64> {
+    thread_local! {
+        static ENTRIES: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+    }
     let global = ARENA.load(Ordering::Acquire) as u64;
     let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    if CACHED_ARENA.load(Ordering::Acquire) == arena {
-        let cached = match slot {
-            0x48 => CACHED_48.load(Ordering::Relaxed),
-            0xC0 => CACHED_C0.load(Ordering::Relaxed),
-            _ => 0,
-        };
-        if cached != 0 {
-            return Some((arena, cached));
+    let (cached, mut owns, mut size) = ENTRIES.get();
+    if cached != arena {
+        let vtable = read::<u64>(arena).filter(|&v| v != 0)?;
+        owns = read::<u64>(vtable.checked_add(0xC0)?).filter(|&f| f != 0)?;
+        size = read::<u64>(vtable.checked_add(0x48)?).unwrap_or(0);
+        if size != 0 {
+            ENTRIES.set((arena, owns, size));
         }
     }
-    let vtable = read::<u64>(arena)?;
-    let entry = read::<u64>(vtable + slot).filter(|&f| f != 0)?;
-    if slot == 0x48 || slot == 0xC0 {
-        let e48 = if slot == 0x48 { entry } else { read::<u64>(vtable + 0x48).unwrap_or(0) };
-        let ec0 = if slot == 0xC0 { entry } else { read::<u64>(vtable + 0xC0).unwrap_or(0) };
-        CACHED_48.store(e48, Ordering::Relaxed);
-        CACHED_C0.store(ec0, Ordering::Relaxed);
-        CACHED_ARENA.store(arena, Ordering::Release);
+    // SAFETY: the title's allocator's owns entry, called as xmem_free_bvh calls it.
+    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(owns as usize) };
+    if owns(arena, at) == 0 {
+        return None;
     }
-    Some((arena, entry))
-}
-
-/// The size of the range the title's structure arena handed out at `at` (on its 256 bytes), 0
-/// for an address it did not hand out or without an arena. By the allocator's own size entry
-/// (its vtable's +0x48, (this, address)), which takes a lock of the title's: call it with no
-/// lock of the layer held.
-pub(crate) fn handed_out(at: u64) -> u64 {
-    let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
+    if size == 0 {
+        return Some(0);
+    }
     // SAFETY: the title's allocator's size entry, called as the title calls it.
-    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
-    size(arena, at)
-}
-
-/// Whether `at` lies in the title's structure arena's block (its vtable's +0xC0, (this,
-/// address), what `xmem_free_bvh` asks); false without an arena. A title lock, as
-/// [`handed_out`].
-pub(crate) fn in_arena(at: u64) -> bool {
-    let Some((arena, entry)) = arena_entry(0xC0) else { return false };
-    // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
-    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
-    owns(arena, at) != 0
+    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(size as usize) };
+    Some(size(arena, at))
 }
 
 /// The title's count of failed allocations of structure memory since its start (the larger of

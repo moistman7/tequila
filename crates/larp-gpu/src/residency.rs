@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use smallvec::SmallVec;
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, ERROR_TIMEOUT, HANDLE, WAIT_FAILED};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
@@ -119,18 +120,28 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
 }
 
 fn set_pageable(device: &ID3D12Device, pageable: ID3D12Pageable, priority: Priority) {
+    set_pageables(device, &[Some(pageable)], &[priority]);
+}
+
+fn set_pageables(device: &ID3D12Device, objects: &[Option<ID3D12Pageable>], priorities: &[Priority]) {
+    assert_eq!(objects.len(), priorities.len());
+    assert!(objects.len() <= RECLAIM_BATCH_MAX);
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if PRIORITY_SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: ID3D12Device1 unavailable; default residency priorities kept");
         }
         return;
     };
-    let objects = [Some(pageable)];
-    let priorities = [priority.raw()];
-    // SAFETY: two one-element arrays, the pageable live.
-    match unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
+    let mut raw = [D3D12_RESIDENCY_PRIORITY_NORMAL; RECLAIM_BATCH_MAX];
+    for (out, priority) in raw.iter_mut().zip(priorities) {
+        *out = priority.raw();
+    }
+    // SAFETY: one initialized priority per live pageable, bounded above.
+    match unsafe { device1.SetResidencyPriority(objects.len() as u32, objects.as_ptr(), raw.as_ptr()) } {
         Ok(()) => {
-            PRIORITY_COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
+            for group in priorities.chunk_by(|a, b| a == b) {
+                PRIORITY_COUNTS[group[0].bucket()].fetch_add(group.len() as u64, Ordering::Relaxed);
+            }
         }
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
             if PRIORITY_SUPPORTED.swap(false, Ordering::Relaxed) {
@@ -138,10 +149,10 @@ fn set_pageable(device: &ID3D12Device, pageable: ID3D12Pageable, priority: Prior
             }
         }
         Err(e) => {
-            PRIORITY_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+            PRIORITY_COUNTS[4].fetch_add(objects.len() as u64, Ordering::Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
+                tracing::debug!(error = %e, ?priorities, "residency: SetResidencyPriority failed (said once)");
             }
         }
     }
@@ -209,15 +220,20 @@ struct PagingFence {
     value: u64,
 }
 
-/// Keep the pageable alive until its fence signals. Record a wait only
+type Pageables = SmallVec<[Option<ID3D12Pageable>; 1]>;
+type WaitedQueues = SmallVec<[usize; 2]>;
+
+/// Keep the entire enqueue alive until its single fence signals. Record a wait only
 /// once per queue, even across concurrent command list submissions.
 #[must_use = "publish before exposing the texture to a list, slot or upload"]
 pub(crate) struct Pending {
-    key: usize,
-    _object: ID3D12Pageable,
+    // Textures use the original resource pointer, which can differ from
+    // the pageable interface. Reclaim batches use their pageable pointers.
+    resource: Option<usize>,
+    objects: Pageables,
     fence: ID3D12Fence,
     value: u64,
-    waited: Vec<usize>,
+    waited: WaitedQueues,
 }
 
 struct Paging {
@@ -300,6 +316,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> Optio
         },
     };
     let value = f.value + 1;
+    let objects: Pageables = smallvec::smallvec![Some(pageable)];
     // SAFETY: a live pageable of the device and a fence of ours, used by
     // this enqueue alone; the paging queue signals `value` once it is resident.
     // Over the budget the runtime refuses at once instead of evicting the
@@ -307,7 +324,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> Optio
     let asked = unsafe {
         paging_device.EnqueueMakeResident(
             D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET,
-            &[Some(pageable.clone())],
+            &objects,
             &f.fence,
             value,
         )
@@ -322,10 +339,23 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> Optio
         return None;
     }
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    Some(Pending { key: resource.as_raw() as usize, _object: pageable, fence: f.fence, value, waited: Vec::new() })
+    Some(Pending {
+        resource: Some(resource.as_raw() as usize),
+        objects,
+        fence: f.fence,
+        value,
+        waited: WaitedQueues::new(),
+    })
 }
 
 impl Pending {
+    fn contains(&self, key: usize) -> bool {
+        match self.resource {
+            Some(resource) => resource == key,
+            None => self.objects.iter().flatten().any(|p| p.as_raw() as usize == key),
+        }
+    }
+
     /// Membership in the gate is the publication marker. Every committed
     /// texture joins before its first possible use. Hosted::make_early uses
     /// texheap (resident heaps), so it never adds speculative waits here.
@@ -336,23 +366,30 @@ impl Pending {
     }
 }
 
+// Move the references out so their last Release cannot enter the driver
+// while another worker needs the paging lock.
+fn retire(p: &mut Paging, index: usize) -> Pageables {
+    let done = p.pending.swap_remove(index);
+    p.free.push(PagingFence { fence: done.fence, value: done.value });
+    done.objects
+}
+
 /// Takes the entries whose fence came out of the table, their fences back
 /// for the next enqueues.
-fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Pageable>) {
+fn prune(p: &mut Paging, retired: &mut Vec<Pageables>) {
     let mut i = 0;
     while i < p.pending.len() {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
         if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
-            let done = p.pending.swap_remove(i);
-            retired.push(done._object);
-            p.free.push(PagingFence {
-                fence: done.fence,
-                value: done.value,
-            });
+            retired.push(retire(p, i));
         } else {
             i += 1;
         }
     }
+    publish_count(p);
+}
+
+fn publish_count(p: &Paging) {
     if p.pending.is_empty() {
         PAGING_BACKOFF.store(false, Ordering::Release);
     }
@@ -382,7 +419,7 @@ pub(crate) unsafe fn execute_ungated(queue: &ID3D12CommandQueue, lists: &[Option
     unsafe { queue.ExecuteCommandLists(lists) };
 }
 
-fn wait_once<E>(waited: &mut Vec<usize>, key: usize, wait: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
+fn wait_once<E>(waited: &mut WaitedQueues, key: usize, wait: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
     if waited.contains(&key) {
         return Ok(false);
     }
@@ -393,7 +430,7 @@ fn wait_once<E>(waited: &mut Vec<usize>, key: usize, wait: impl FnOnce() -> Resu
 
 #[test]
 fn host_paging_waits_once_per_queue_and_retries_failures() {
-    let mut queues = Vec::new();
+    let mut queues = WaitedQueues::new();
     assert_eq!(wait_once(&mut queues, 7, || Err(())), Err(()));
     assert_eq!(wait_once(&mut queues, 7, || Ok::<_, ()>(())), Ok(true));
     assert_eq!(wait_once::<()>(&mut queues, 7, || unreachable!()), Ok(false));
@@ -504,19 +541,28 @@ fn settle_pending(resource: &ID3D12Resource, title_slot: bool) -> Result<(), Opt
     let key = resource.as_raw() as usize;
     let wait = {
         let mut p = paging();
-        prune(&mut p, &mut retired);
-        p.pending
-            .iter()
-            .find(|e| e.key == key)
-            .map(|e| PublicationFence { fence: e.fence.clone(), value: e.value })
+        // Queue gates drain all finished enqueues. Don't query every
+        // unrelated streaming fence per descriptor. Keep the full drain
+        // during backoff so admission can resume even before the next gate.
+        if PAGING_BACKOFF.load(Ordering::Acquire) {
+            prune(&mut p, &mut retired);
+        }
+        let Some(i) = p.pending.iter().position(|e| e.contains(key)) else { return Ok(()) };
+        let entry = &p.pending[i];
+        // SAFETY: publication keeps the dedicated fence alive under the lock.
+        match publication(unsafe { entry.fence.GetCompletedValue() }, entry.value) {
+            Publication::Ready => {
+                let objects = retire(&mut p, i);
+                publish_count(&p);
+                drop(p);
+                drop(objects);
+                return Ok(());
+            }
+            Publication::Lost => return Err(None),
+            Publication::Waiting => PublicationFence { fence: entry.fence.clone(), value: entry.value },
+        }
     };
     drop(retired);
-    let Some(wait) = wait else { return Ok(()) };
-    match wait.status() {
-        Publication::Ready => return Ok(()),
-        Publication::Lost => return Err(None),
-        Publication::Waiting => {}
-    }
     if title_slot && PAGING_BACKOFF.load(Ordering::Acquire) {
         return Err(Some(wait));
     }
@@ -543,8 +589,14 @@ fn wait_for(fence: &ID3D12Fence, value: u64, deadline: Instant) -> windows::core
     );
     if let Err(error) = &result
         && error.code() == ERROR_TIMEOUT.to_hresult()
-        && !PAGING_BACKOFF.swap(true, Ordering::AcqRel)
     {
+        // A concurrent gate or descriptor may already have retired the
+        // last fence. Never latch backoff with an empty queue.
+        let p = paging();
+        if p.pending.is_empty() || PAGING_BACKOFF.swap(true, Ordering::AcqRel) {
+            return result;
+        }
+        drop(p);
         tracing::warn!(value, "residency: a paging fence timed out; async paging paused until the queue drains");
     }
     result
@@ -846,7 +898,7 @@ static RECLAIM_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// for spilled-VRAM recovery. `Low` and zero-byte objects are ignored.
 #[allow(dead_code)]
 pub(crate) fn register_reclaimable(pageable: ID3D12Pageable, priority: Priority, bytes: u64) -> Option<ReclaimHandle> {
-    if !matches!(priority, Priority::Critical | Priority::Elevated) || bytes == 0 {
+    if !reclaim_on() || !matches!(priority, Priority::Critical | Priority::Elevated) || bytes == 0 {
         return None;
     }
     let slot = Arc::new(ReclaimSlot {
@@ -855,7 +907,13 @@ pub(crate) fn register_reclaimable(pageable: ID3D12Pageable, priority: Priority,
         bytes,
     });
     let mut slots = RECLAIM_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    slots.retain(|w| w.strong_count() > 0);
+    // Compact only on growth. Leave slack even when a nearly full registry
+    // turns over one heap at a time.
+    if slots.len() == slots.capacity() {
+        slots.retain(|w| w.strong_count() > 0);
+        let slack = (slots.len() / 4).max(4);
+        slots.reserve(slack);
+    }
     slots.push(Arc::downgrade(&slot));
     Some(ReclaimHandle(slot))
 }
@@ -925,6 +983,76 @@ fn fence_is_idle(fence: &ID3D12Fence, value: u64) -> bool {
     done != u64::MAX && done >= value
 }
 
+// Called only after every referencing queue is idle. One enqueue owns
+// one fence, so the gate waits once and recycles the fence exactly once.
+fn reclaim_batch(
+    device: &ID3D12Device,
+    dev3: &ID3D12Device3,
+    objects: Pageables,
+    priorities: &[Priority],
+    bytes: u64,
+) -> (usize, bool) {
+    let count = objects.len();
+    let free = paging().free.pop();
+    let pf = match free {
+        Some(f) => f,
+        // SAFETY: plain fence creation outside the paging lock.
+        None => match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
+            Ok(fence) => PagingFence { fence, value: 0 },
+            Err(_) => {
+                set_pageables(device, &objects, priorities);
+                RECLAIM_COUNTS[4].fetch_add(count as u64, Ordering::Relaxed);
+                return (0, false);
+            }
+        },
+    };
+    let value = pf.value + 1;
+    let outcome = evict_then_make_resident(
+        || set_pageables(device, &objects, priorities),
+        // SAFETY: idle proof from reclaim_spilled, distinct live pageables.
+        || unsafe { device.Evict(&objects) },
+        // SAFETY: one dedicated fence for this entire batch.
+        || unsafe { dev3.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, &objects, &pf.fence, value) },
+        // SAFETY: immediate retry for the same batch and unsignalled fence.
+        || unsafe { dev3.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &objects, &pf.fence, value) },
+        // SAFETY: restore all evicted objects before returning.
+        || unsafe { device.MakeResident(&objects) },
+    );
+    match outcome {
+        EvictReclaimResult::EnqueuedDenyOverbudget | EvictReclaimResult::EnqueuedAllowOverbudget => {
+            if matches!(outcome, EvictReclaimResult::EnqueuedAllowOverbudget) {
+                RECLAIM_COUNTS[3].fetch_add(count as u64, Ordering::Relaxed);
+            }
+            Pending {
+                resource: None,
+                objects,
+                fence: pf.fence,
+                value,
+                waited: WaitedQueues::new(),
+            }
+            .publish();
+            (count, true)
+        }
+        EvictReclaimResult::SyncFallback => {
+            paging().free.push(pf);
+            RECLAIM_COUNTS[3].fetch_add(count as u64, Ordering::Relaxed);
+            (count, true)
+        }
+        EvictReclaimResult::EvictFailed(e) => {
+            paging().free.push(pf);
+            RECLAIM_COUNTS[4].fetch_add(count as u64, Ordering::Relaxed);
+            tracing::debug!(error = %e, bytes, "residency reclaim: Evict failed");
+            (0, false)
+        }
+        EvictReclaimResult::FailedAfterEvict(e) => {
+            paging().free.push(pf);
+            RECLAIM_COUNTS[4].fetch_add(count as u64, Ordering::Relaxed);
+            tracing::error!(error = %e, bytes, "residency reclaim: MakeResident fallback failed after Evict");
+            (0, false)
+        }
+    }
+}
+
 /// Reclaims spilled card-local heaps/resources back from PCIe shared memory
 /// once VRAM headroom returns and cooldown/hysteresis are satisfied.
 ///
@@ -957,19 +1085,15 @@ pub(crate) fn reclaim_spilled(
         return ReclaimOutcome::default();
     };
 
-    // Snapshot and prune live candidates outside the paging lock.
-    let mut candidates: Vec<(ID3D12Pageable, Priority, u64)> = {
+    // Copy metadata owners only. A handle may clear its slot while we
+    // sort. Take COM references only for the bounded batch, never under
+    // the registry lock.
+    let mut candidates = {
         let mut slots = RECLAIM_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(slots.len());
         slots.retain(|weak| {
-            let Some(slot) = weak.upgrade() else {
-                return false;
-            };
-            let guard = slot.pageable.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(pageable) = guard.as_ref() else {
-                return false;
-            };
-            out.push((pageable.clone(), slot.priority, slot.bytes));
+            let Some(slot) = weak.upgrade() else { return false };
+            out.push(slot);
             true
         });
         out
@@ -978,115 +1102,50 @@ pub(crate) fn reclaim_spilled(
         return ReclaimOutcome::default();
     }
 
-    // Highest priority first, largest first, rotated by cursor so repeated cycles sweep all heaps.
-    candidates.sort_by_key(|&(_, prio, bytes)| (prio.bucket(), std::cmp::Reverse(bytes)));
+    candidates.sort_by_key(|slot| (slot.priority.bucket(), std::cmp::Reverse(slot.bytes)));
     let len = candidates.len();
     let start = cursor % len;
-    candidates.rotate_left(start);
-
-    let device3 = allow_evict.then(|| device.cast::<ID3D12Device3>().ok()).flatten();
-    let mut reclaimed_objects = 0usize;
+    let mut objects = Pageables::new();
+    let mut priorities = SmallVec::<[Priority; RECLAIM_BATCH_MAX]>::new();
     let mut reclaimed_bytes = 0u64;
-    let mut evicted_any = false;
-    let mut advanced = 0usize;
-
-    for (pageable, priority, bytes) in candidates {
-        if reclaimed_objects >= max_items {
-            break;
-        }
-        if reclaimed_objects > 0 && reclaimed_bytes.saturating_add(bytes) > max_bytes {
+    for slot in candidates[start..].iter().chain(&candidates[..start]) {
+        if !objects.is_empty() && reclaimed_bytes.saturating_add(slot.bytes) > max_bytes {
             continue;
         }
-        advanced += 1;
-
-        if let Some(dev3) = &device3 {
-            let free = paging().free.pop();
-            let pf = match free {
-                Some(f) => f,
-                // SAFETY: plain fence creation.
-                None => match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
-                    Ok(fence) => PagingFence { fence, value: 0 },
-                    Err(_) => {
-                        set_pageable(device, pageable, priority);
-                        RECLAIM_COUNTS[4].fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                },
-            };
-            let value = pf.value + 1;
-            let objects = [Some(pageable.clone())];
-            let outcome = evict_then_make_resident(
-                || set_pageable(device, pageable.clone(), priority),
-                // SAFETY: caller proved GPU idle past every submission touching registered pageables.
-                || unsafe { device.Evict(&objects) },
-                // SAFETY: live pageable and dedicated paging fence.
-                || unsafe {
-                    dev3.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, &objects, &pf.fence, value)
-                },
-                // SAFETY: immediate fallback so an active heap is never left evicted.
-                || unsafe {
-                    dev3.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &objects, &pf.fence, value)
-                },
-                // SAFETY: last-resort synchronous residency restore.
-                || unsafe { device.MakeResident(&objects) },
-            );
-            match outcome {
-                EvictReclaimResult::EnqueuedDenyOverbudget => {
-                    Pending {
-                        key: pageable.as_raw() as usize,
-                        _object: pageable,
-                        fence: pf.fence,
-                        value,
-                        waited: Vec::new(),
-                    }
-                    .publish();
-                    evicted_any = true;
-                    reclaimed_objects += 1;
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
-                }
-                EvictReclaimResult::EnqueuedAllowOverbudget => {
-                    Pending {
-                        key: pageable.as_raw() as usize,
-                        _object: pageable,
-                        fence: pf.fence,
-                        value,
-                        waited: Vec::new(),
-                    }
-                    .publish();
-                    RECLAIM_COUNTS[3].fetch_add(1, Ordering::Relaxed);
-                    evicted_any = true;
-                    reclaimed_objects += 1;
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
-                }
-                EvictReclaimResult::SyncFallback => {
-                    paging().free.push(pf);
-                    RECLAIM_COUNTS[3].fetch_add(1, Ordering::Relaxed);
-                    evicted_any = true;
-                    reclaimed_objects += 1;
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
-                }
-                EvictReclaimResult::EvictFailed(e) => {
-                    paging().free.push(pf);
-                    RECLAIM_COUNTS[4].fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!(error = %e, bytes, "residency reclaim: Evict failed");
-                }
-                EvictReclaimResult::FailedAfterEvict(e) => {
-                    paging().free.push(pf);
-                    RECLAIM_COUNTS[4].fetch_add(1, Ordering::Relaxed);
-                    tracing::error!(error = %e, bytes, "residency reclaim: MakeResident fallback failed after Evict");
-                }
-            }
-        } else {
-            // No idle fence (or no ID3D12Device3): refresh priority only, never evict in-flight work.
-            set_pageable(device, pageable, priority);
-            reclaimed_objects += 1;
-            reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+        let guard = slot.pageable.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pageable) = guard.as_ref() else { continue };
+        if objects.iter().flatten().any(|p| p.as_raw() == pageable.as_raw()) {
+            continue;
         }
+        objects.push(Some(pageable.clone()));
+        priorities.push(slot.priority);
+        reclaimed_bytes = reclaimed_bytes.saturating_add(slot.bytes);
+        if objects.len() >= max_items {
+            break;
+        }
+    }
+    let advanced = objects.len();
+    if advanced == 0 {
+        return ReclaimOutcome::default();
+    }
+
+    let (reclaimed_objects, evicted_any) = if allow_evict
+        && let Ok(dev3) = device.cast::<ID3D12Device3>()
+    {
+        reclaim_batch(device, &dev3, objects, &priorities, reclaimed_bytes)
+    } else {
+        // Live frame sampling supplies no idle proof. One priority call
+        // for the selected heaps, without any eviction or paging wait.
+        set_pageables(device, &objects, &priorities);
+        (advanced, false)
+    };
+    if reclaimed_objects == 0 {
+        reclaimed_bytes = 0;
     }
 
     {
         let mut state = RECLAIM_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        state.cursor = start.wrapping_add(advanced.max(1)) % len;
+        state.cursor = start.wrapping_add(advanced) % len;
         state.record_cycle(now, sample.shared_used, reclaimed_objects);
     }
     RECLAIM_COUNTS[0].fetch_add(1, Ordering::Relaxed);

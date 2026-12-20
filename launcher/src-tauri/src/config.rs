@@ -91,6 +91,10 @@ pub struct LaunchOptions {
     /// Missing in older files: those are checked once by [`review_weather_fix`].
     #[serde(default)]
     pub weather_fix_reviewed: bool,
+    /// Set once the console was checked against the 0.5.1 default (Series X from
+    /// 12 GB cards). Missing in older files: those are checked once by [`review_console`].
+    #[serde(default)]
+    pub console_reviewed: bool,
     pub ds_triggers: bool,
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
@@ -164,7 +168,7 @@ pub(crate) fn host_ram() -> u64 {
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
-            console: "series-s".into(),
+            console: default_console().into(),
             resolution: DEFAULT.into(),
             skip_intro: true,
             stream_budget: None,
@@ -193,6 +197,7 @@ impl Default for LaunchOptions {
             async_compute: true,
             weather_fix: true,
             weather_fix_reviewed: true,
+            console_reviewed: true,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
@@ -355,6 +360,16 @@ impl Config {
                     if review_weather_fix(&mut config.launch) {
                         eprintln!(
                             "launcher: dynamic weather fix turned on: profiles before 0.4.4 saved it off by default,                              it is now on by default; it can be turned back off in Settings"
+                        );
+                    }
+                    dirty = true;
+                }
+                if !config.launch.console_reviewed {
+                    if review_console(&mut config.launch, crate::settings::detected_vram()) {
+                        eprintln!(
+                            "launcher: console moved from Series S to Series X: before 0.5.1 Series S only \
+                             shrank the game's texture pool (blurry cars and faces) without lowering its \
+                             graphics; it can be chosen again, and now applies a lighter preset"
                         );
                     }
                     dirty = true;
@@ -686,8 +701,49 @@ fn review_weather_fix(launch: &mut LaunchOptions) -> bool {
     changed
 }
 
+/// The console a new profile starts on: Series X from 12 GB cards, as larp-more-better does
+/// (it starts there on every card), Series S below, where its smaller texture pool fits.
+fn default_console() -> &'static str {
+    if crate::settings::series_x_for_vram(crate::settings::detected_vram()) { "series-x" } else { "series-s" }
+}
+
+/// One-time check of profiles written before 0.5.1, which started on Series S on every
+/// card. There Series S changed no graphics setting and only gave the game the console's
+/// smaller texture pool (3977 MiB instead of 6236): liveries and faces stayed coarse. Such
+/// a profile goes to Series X on a card of 12 GB or more, once; a later choice is kept.
+/// Returns whether the console changed.
+fn review_console(launch: &mut LaunchOptions, vram: u64) -> bool {
+    launch.console_reviewed = true;
+    if launch.console == "series-s" && crate::settings::series_x_for_vram(vram) {
+        launch.console = "series-x".into();
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inherited_series_s_moves_to_series_x_once_on_roomy_cards() {
+        use super::*;
+        let mut old: Config = serde_json::from_str(r#"{"launch":{"console":"series-s"}}"#).unwrap();
+        assert!(!old.launch.console_reviewed);
+        assert!(review_console(&mut old.launch, 12 << 30));
+        // 8 and 10 GB cards keep Series S.
+        let mut ten: Config = serde_json::from_str(r#"{"launch":{"console":"series-s"}}"#).unwrap();
+        assert!(!review_console(&mut ten.launch, 10 << 30));
+        assert_eq!((old.launch.console.as_str(), old.launch.console_reviewed), ("series-x", true));
+        // An 8 GB card keeps Series S.
+        let mut small: Config = serde_json::from_str(r#"{"launch":{"console":"series-s"}}"#).unwrap();
+        assert!(!review_console(&mut small.launch, 8 << 30));
+        assert_eq!(small.launch.console, "series-s");
+        // A later explicit Series S survives a save and reload.
+        old.launch.console = "series-s".into();
+        let reloaded: Config = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(reloaded.launch.console_reviewed);
+        assert_eq!(reloaded.launch.console, "series-s");
+    }
+
     use super::*;
 
     #[test]

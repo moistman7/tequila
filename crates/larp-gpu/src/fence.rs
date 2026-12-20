@@ -142,7 +142,7 @@ struct Fence {
     /// fence rewinds cannot wake a waiter registered after a rewind.
     /// Strict leaf lock with respect to Win32 `SetEvent` (which runs unlocked
     /// unless TLS is already tearing down).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    waiters: Mutex<smallvec::SmallVec<[(u64, usize); 2]>>,
     /// Signalled whenever [`set`] publishes a new fence value so null-event
     /// blocking callers of `SetEventOnCompletion` wake without lost signals.
     changed: Condvar,
@@ -171,7 +171,7 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         rewind_seq: AtomicU64::new(0),
-        waiters: Mutex::new(Vec::new()),
+        waiters: Mutex::default(),
         changed: Condvar::new(),
         asked: AtomicU64::new(0),
     });
@@ -345,13 +345,11 @@ impl Fence {
 
     /// Blocks until `self.value` reaches at least `value` (`SetEventOnCompletion`
     /// with a null event handle). Uses the lock-free `rewind_seq` + `value` fast
-    /// path when already reached and quiescent; otherwise invokes `drain` once
-    /// (calls still queued ahead go to the queues), spins briefly, and invokes
-    /// `settle` (every flight in the air landed) only when no queue signal
-    /// covers `value` ([`Fence::signal_coming`]) — a value moved by a write
-    /// or a CPU signal. A wait a queue signal covers sleeps only until that
-    /// signal's [`set`], not until the flights sent after it land too (a
-    /// CPU readback wait would otherwise stand behind all work sent since).
+    /// path when already reached and quiescent. A covering queue signal
+    /// progresses independently on the submit worker and relay. Draining
+    /// the worker here would also wait for unrelated calls queued after it.
+    /// Keep the drain and settle for a value with no covering signal,
+    /// including a signal invalidated by a rewind while asleep.
     /// Neither closure runs holding `self.waiters`; the wait is on
     /// `self.changed` under `self.waiters` so signals from [`set`] cannot be
     /// lost, in slices that look again whether the signal still covers it.
@@ -377,13 +375,20 @@ impl Fence {
             }
             drop(waiters);
         }
-        drain();
         if spin_until(|| self.reached(value), NULL_EVENT_SPIN) {
             return S_OK;
         }
+        let mut drain = Some(drain);
         let mut settle = Some(settle);
         let mut settle_unless_coming = || {
-            if !self.signal_coming(value)
+            if self.signal_coming(value) || self.reached(value) {
+                return;
+            }
+            if let Some(drain) = drain.take() {
+                drain();
+            }
+            // A signal can be posted or land while the worker drains.
+            if !self.reached(value) && !self.signal_coming(value)
                 && let Some(settle) = settle.take()
             {
                 settle();
@@ -427,10 +432,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     let fence = fence(this);
     if event.is_null() {
         // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may still be queued ahead
-        // (drained), or behind flights: those settle only when no queue
-        // signal covers the value; otherwise the relay's landing of the
-        // flights before the signal sets it.
+        // (`crate::host::late`) the signal may still be queued ahead or
+        // behind flights. In either case the worker runs without a drain
+        // and only the actual fence value can satisfy this wait.
         let late = crate::host::late();
         return fence.wait_null_event_with(
             value,
@@ -441,7 +445,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             },
             || {
                 if late {
-                    crate::host::settle_for_fence();
+                    crate::host::settle_for_fence(|| fence.reached(value));
                 }
             },
         );
@@ -520,7 +524,7 @@ pub(crate) fn set(this: This, value: u64) {
         {
             let list = waiters.as_mut().unwrap();
             if !list.is_empty() {
-                list.retain(|&(wanted, event)| {
+                list.retain(|&mut (wanted, event)| {
                     let reached = wanted <= value;
                     if reached {
                         if inline_len < inline.len() {
@@ -839,6 +843,36 @@ mod tests {
         unsafe {
             CloseHandle(ev_already);
             CloseHandle(ev_later);
+        }
+    }
+
+    #[test]
+    fn event_waiters_stay_inline_then_spill_without_losing_thresholds() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let f = TestFence::new(0);
+        let events = [3, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1].map(|target| {
+            // SAFETY: each registration owns a distinct manual-reset event until the last signal.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            assert!(!event.is_null());
+            assert_eq!(set_event_on_completion(f.ptr(), target, event), S_OK);
+            let waiters = fence(f.ptr()).waiters.lock().unwrap();
+            assert_eq!(waiters.spilled(), waiters.len() > 2);
+            (target, event)
+        });
+        for value in 1..=3 {
+            set(f.ptr(), value);
+            for (target, event) in events {
+                // SAFETY: live handles owned by this test.
+                let status = unsafe { WaitForSingleObject(event, 0) };
+                assert_eq!(status, if value >= target { WAIT_OBJECT_0 } else { WAIT_TIMEOUT });
+            }
+        }
+        assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty());
+        for (_, event) in events {
+            // SAFETY: all signals completed and no registration retains the handle.
+            unsafe { CloseHandle(event) };
         }
     }
 
@@ -1184,7 +1218,7 @@ mod tests {
     }
 
     #[test]
-    fn null_event_covered_by_a_queue_signal_waits_for_it_without_settling() {
+    fn null_event_covered_by_a_queue_signal_skips_later_worker_calls_and_flights() {
         // The scope's readback: the title signalled 5 on a queue, the signal
         // sits behind flights, and the CPU waits for it. Only that signal's
         // `set` is waited for; the flights sent after it are not settled.
@@ -1204,7 +1238,7 @@ mod tests {
             || panic!("settled every flight for a value a queue signal covers"),
         );
         assert_eq!(hr, S_OK);
-        assert_eq!(drained.load(Ordering::Relaxed), 1);
+        assert_eq!(drained.load(Ordering::Relaxed), 0);
         assert_eq!(value(f.ptr()), 5);
         signaller.join().unwrap();
     }
@@ -1238,10 +1272,15 @@ mod tests {
         let (f_w, settled_w) = (Arc::clone(&f), Arc::clone(&settled));
         let waiter = std::thread::spawn(move || {
             let ptr = f_w.ptr();
+            let drained = std::cell::Cell::new(false);
             fence(ptr).wait_null_event_with(
                 8,
-                || {},
                 || {
+                    assert!(!fence(ptr).signal_coming(8));
+                    assert!(!drained.replace(true));
+                },
+                || {
+                    assert!(drained.get());
                     settled_w.fetch_add(1, Ordering::Relaxed);
                     set(ptr, 8);
                 },
@@ -1279,7 +1318,6 @@ mod tests {
         // Reached by the time the drain returns (the signal ran on the
         // submit-ahead worker): neither settles nor sleeps.
         let f = TestFence::new(0);
-        asked(f.ptr(), 3);
         let ptr = f.ptr();
         let hr = fence(ptr).wait_null_event_with(3, || set(ptr, 3), || panic!("settled a value already met"));
         assert_eq!(hr, S_OK);

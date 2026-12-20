@@ -134,6 +134,8 @@ export default {
   "PC Setup": "PC 设置",
   "PS5 Pro Preset": "PS5 Pro 预设",
   "PS5 Pro Preset applied (previous settings backed up to settings-old.ini)": "已应用 PS5 Pro 预设（之前的设置已备份到 settings-old.ini）",
+  "Series S Preset applied (previous settings backed up to settings-old.ini)": "已应用 Series S 预设（之前的设置已备份到 settings-old.ini）",
+  "Series X Preset applied (previous settings backed up to settings-old.ini)": "已应用 Series X 预设（之前的设置已备份到 settings-old.ini）",
   "Path to tequila.exe": "tequila.exe 路径",
   "Pause Menu": "暂停菜单",
   "Performance Overlay": "性能叠加层",

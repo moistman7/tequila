@@ -1242,6 +1242,21 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
             set_getter(item, layout);
             return crate::copyback::item_block(item as usize, resource, layout);
         }
+        // Release builds count nothing: say the first few items read from
+        // the title's own memory, so a support bundle shows a reader (phone
+        // photo, image export) that took that path.
+        {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    width = item.add(8).cast::<u16>().read_unaligned(),
+                    height = item.add(0xA).cast::<u16>().read_unaligned(),
+                    format,
+                    resource = resource != 0,
+                    "copies back: a readback item read from the title's memory (texture not seen as written by the card)"
+                );
+            }
+        }
         // The getter's block: the texture's descriptor (its first 14
         // bytes), the memory flags' low two bits, the item's mip (eight
         // bytes), the bind flags, the kind. The title leaves byte 15 and
@@ -1527,6 +1542,42 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     }
 }
 
+/// A long present interval can precede command recording entirely. Time
+/// these CPU hooks separately from GPU prep and PSO waits. The guest frame
+/// is sampled on entry, not inferred from the next host present.
+#[cfg(feature = "diagnostics")]
+struct GuestTiming {
+    frame: u64,
+    entered: std::time::Instant,
+}
+
+#[cfg(feature = "diagnostics")]
+impl GuestTiming {
+    fn begin() -> Self {
+        Self { frame: larp_gpu::frame::current(), entered: std::time::Instant::now() }
+    }
+
+    fn finish(self, hook: &'static str, calling: std::time::Instant, returned: std::time::Instant) {
+        static LIMIT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+        let elapsed = self.entered.elapsed();
+        let limit = *LIMIT.get_or_init(|| {
+            let ms = std::env::var("LARP_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(65);
+            std::time::Duration::from_millis(ms)
+        });
+        if !limit.is_zero() && elapsed >= limit {
+            tracing::warn!(
+                frame = self.frame,
+                hook,
+                total_us = elapsed.as_micros() as u64,
+                before_us = (calling - self.entered).as_micros() as u64,
+                title_us = (returned - calling).as_micros() as u64,
+                after_us = elapsed.saturating_sub(returned - self.entered).as_micros() as u64,
+                "guest: long CPU hook interval"
+            );
+        }
+    }
+}
+
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
@@ -1537,16 +1588,24 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     #[cfg(feature = "diagnostics")]
+    let timing = GuestTiming::begin();
+    #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::entered();
     larp_core::thread_policy::enter_critical_tick_thread();
     larp_hle::reflex::tick_begin();
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::calling();
+    #[cfg(feature = "diagnostics")]
+    let calling = std::time::Instant::now();
     let result = original(state);
+    #[cfg(feature = "diagnostics")]
+    let returned = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::returned();
     larp_hle::reflex::tick_end();
     larp_core::thread_policy::exit_critical_tick_thread();
+    #[cfg(feature = "diagnostics")]
+    timing.finish("ingame_tick", calling, returned);
     result
 }
 
@@ -1561,10 +1620,17 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    #[cfg(feature = "diagnostics")]
+    let timing = GuestTiming::begin();
     larp_core::thread_policy::enter_critical_render_thread();
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
-    original(token)
+    #[cfg(feature = "diagnostics")]
+    let calling = std::time::Instant::now();
+    let result = original(token);
+    #[cfg(feature = "diagnostics")]
+    timing.finish("post_frame_token", calling, std::time::Instant::now());
+    result
 }
 
 /// Detours the title's in-game tick and its render thread's posting of a
@@ -1741,6 +1807,11 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
                 return;
             }
             std::hint::spin_loop();
+        }
+        // The render phase has a zero spin budget. An already claimed
+        // worker can skip the linked-pool fence, queue walk and kernel call.
+        if awake.load(Ordering::Acquire) != 0 {
+            return;
         }
         if crate::thread_policy::linked_recheck_enabled() && crate::thread_policy::linked_job_waiting(slot) {
             awake.store(1, Ordering::SeqCst);

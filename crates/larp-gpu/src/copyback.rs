@@ -468,12 +468,33 @@ pub(crate) fn behind<'a>(
     }
 }
 
-/// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
-pub(crate) fn ran(backs: Vec<Back>) {
-    for back in backs {
-        buffers::ran(&back.buffer, back.frame);
+/// Accumulate locally so the relay updates shared counters once per batch.
+#[derive(Default)]
+struct Latency {
+    total: u64,
+    most: u64,
+}
+
+impl Latency {
+    fn record(&mut self, now: u64, sent: u64) {
+        let waited = now.saturating_sub(sent);
+        self.total = self.total.wrapping_add(waited);
+        self.most = self.most.max(waited);
     }
+}
+
+/// Keep both resources alive through completion, including owed first copies.
+pub(crate) fn ran(backs: Vec<Back>) {
+    let now = crate::frame::current();
+    let mut latency = Latency::default();
+    let count = backs.len() as u64;
+    for back in backs {
+        latency.record(now, back.frame);
+        #[cfg(feature = "diagnostics")]
+        buffers::ran(&back.buffer, back.frame);
+        drop(back.buffer);
+    }
+    buffers::landed(count, latency);
 }
 
 // ----- The check -----
@@ -599,6 +620,15 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copyback_latency_retains_the_oldest_flight_and_counts_each_copy() {
+        let mut latency = super::Latency::default();
+        for sent in [9, 6, 9, 11] {
+            latency.record(10, sent);
+        }
+        assert_eq!((latency.total, latency.most), (6, 4));
+    }
 
     #[test]
     fn copyback_scans_all_lists_but_revisits_only_texture_writers_within_capacity() {

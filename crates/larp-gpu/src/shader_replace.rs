@@ -1124,6 +1124,20 @@ struct RawVersions {
 /// Read by [`read`] at the start, with the folder.
 static RAW: OnceLock<RawVersions> = OnceLock::new();
 
+/// The raw shadow programs built into the executable (`<16 hex>.compute.dxil`, bytes), set once
+/// by it before the folder is read ([`set_built_in_raw`]).
+static BUILT_IN_RAW: OnceLock<&'static [(&'static str, &'static [u8])]> = OnceLock::new();
+
+/// Hands the raw shadow programs built into the executable to [`raw_versions`], which uses them
+/// in place of `shader-replace/raw/`. Call before the replacement folder is read.
+pub fn set_built_in_raw(programs: &'static [(&'static str, &'static [u8])]) {
+    let _ = BUILT_IN_RAW.set(programs);
+}
+
+fn built_in_raw(name: &str) -> Option<&'static [u8]> {
+    BUILT_IN_RAW.get()?.iter().find(|(n, _)| *n == name).map(|(_, bytes)| *bytes)
+}
+
 /// The raw versions of the shadow programs (`crate::raw_shadows`) of the groups `wanted` asks for:
 /// for each program of a group, `raw/<hash>.compute.dxil` in `dir`, to run in place of the
 /// program with what is bound for it (its `.views` and `.interface` declare for both). All of a
@@ -1147,8 +1161,16 @@ fn raw_versions(
         let loaded = group
             .hashes()
             .map(|hash| {
-                let path = folder.join(format!("{hash}.compute.dxil"));
-                load_file(&path, bundled).map_err(|e| format!("{}: {e}", path.display()))
+                let name = format!("{hash}.compute.dxil");
+                let path = folder.join(&name);
+                // Built into tequila.exe first (0.5.1): a release ZIP without `raw/` stays
+                // installable by the 0.4.3 updater, which refuses that folder. A loose file is the
+                // fallback for builds made without the programs.
+                let loaded = match built_in_raw(&name) {
+                    Some(bytes) => load_bytes(&path, bytes.to_vec(), bundled),
+                    None => load_file(&path, bundled),
+                };
+                loaded.map_err(|e| format!("{}: {e}", path.display()))
             })
             .collect::<Result<Vec<(ReplacementKey, File)>, String>>();
         match loaded {
@@ -1573,12 +1595,24 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
 
 fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if key(name, ".dxil").is_none() {
+        return Err(
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
+        );
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    load_bytes(path, bytes, bundled)
+}
+
+/// [`load_file`] on bytes already read (or built into the executable, [`set_built_in_raw`]):
+/// `path` names the program and its file.
+fn load_bytes(path: &Path, mut bytes: Vec<u8>, bundled: bool) -> Result<(ReplacementKey, File), String> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));

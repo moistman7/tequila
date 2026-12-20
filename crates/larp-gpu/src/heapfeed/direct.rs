@@ -24,8 +24,8 @@
 //! then would be.
 //!
 //! Two marks, each a host submission number, over stripes of two sizes:
-//! - `COPY`, per [`COPY_SPAN`]-byte stripe: the submission whose cut took the
-//!   newest queued copy into the stripe, or [`PENDING`] while that copy waits
+//! - `COPY`, per page with a bit per [`COPY_SPAN`]-byte stripe: the submission
+//!   whose cut took the newest copy into the page, or [`PENDING`] while that copy waits
 //!   for a cut. Its copy has run
 //!   once that submission has finished (`crate::host::finished`). Until then
 //!   a write in place could be overwritten by that older copy, so the stripe
@@ -40,7 +40,11 @@
 //! Why two sizes (D-O12). A queued copy writes exactly the bytes it was
 //! queued with (`Feed::push_queued` marks every byte of it, bridged gaps and
 //! staging tails included), so `COPY` is about which bytes a copy not yet run
-//! could overwrite: nothing finer than the copy itself, and a page is plenty.
+//! could overwrite. A page alone still makes a ~210-byte copy hold up to
+//! 128 descriptors. Keep a mask of the touched cache lines with the page's
+//! newest submission. Older unfinished copies contribute their bits too:
+//! they may wait longer, but cannot be released early. Only a completed
+//! page can start a fresh mask.
 //! At 64 KiB, one ~210-byte queued copy held 2,048 neighbouring descriptors
 //! queued until its submission finished, and every announcement into that
 //! stripe meanwhile queued a copy of its own and re-armed it: a stripe the
@@ -76,9 +80,18 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 const SPAN: usize = 64 << 10;
 
 /// Bytes of a `COPY` stripe (and of the scratch's [`Held`] stripes): a queued
-/// copy's own bytes, rounded out to a page. Divides [`SPAN`].
-const COPY_SPAN: usize = 4 << 10;
-const _: () = assert!(COPY_SPAN <= SPAN && SPAN.is_multiple_of(COPY_SPAN));
+/// copy's own bytes, rounded out to a cache line.
+const COPY_SPAN: usize = 64;
+const PAGE: usize = 64 * COPY_SPAN;
+const _: () = assert!(SPAN.is_multiple_of(PAGE));
+
+/// Lines touched on one intersecting page, including partial lines at both ends.
+fn lines(page: usize, from: usize, to: usize) -> u64 {
+    let base = page * PAGE;
+    let first = from.saturating_sub(base) / COPY_SPAN;
+    let last = ((to - 1 - base) / COPY_SPAN).min(63);
+    (u64::MAX << first) & (u64::MAX >> (63 - last))
+}
 
 /// CPU-mapped card memory for the fed heap (`LARP_HEAP_DIRECT`; adapted from
 /// VGLALALA/vodka-rdna#79, @ddxsuperman). On by default: across 25+
@@ -129,10 +142,15 @@ enum Verdict {
     InFlight,
 }
 
-/// The marks of the heap: `COPY` per [`COPY_SPAN`] stripe, `DIRECT` per
-/// [`SPAN`] stripe.
+/// Both fields are accessed together under FEED. Atomics allow sharing
+/// through MARKS, not independent publication of the mask and submission.
+struct CopyPage {
+    submission: AtomicU64,
+    lines: AtomicU64,
+}
+
 struct Marks {
-    copy: Box<[AtomicU64]>,
+    copy: Box<[CopyPage]>,
     direct: Box<[AtomicU64]>,
 }
 
@@ -146,7 +164,9 @@ impl Marks {
     /// stripe waits for its cut.
     fn new(heap_len: usize) -> Marks {
         Marks {
-            copy: (0..heap_len.div_ceil(COPY_SPAN)).map(|_| AtomicU64::new(PENDING)).collect(),
+            copy: (0..heap_len.div_ceil(PAGE))
+                .map(|_| CopyPage { submission: AtomicU64::new(PENDING), lines: AtomicU64::new(u64::MAX) })
+                .collect(),
             direct: (0..heap_len.div_ceil(SPAN)).map(|_| AtomicU64::new(0)).collect(),
         }
     }
@@ -155,9 +175,9 @@ impl Marks {
     /// `cut` and finished up to `finished`: [`may_write`] over every stripe
     /// of either size they touch, a pending copy first.
     fn check(&self, from: usize, to: usize, finished: u64, cut: u64) -> Verdict {
-        for s in stripes_of(from, to, COPY_SPAN) {
+        for s in stripes_of(from, to, PAGE) {
             let Some(c) = self.copy.get(s) else { return Verdict::CopyPending };
-            if !may_write(c.load(Relaxed), 0, finished, cut) {
+            if c.submission.load(Relaxed) > finished && c.lines.load(Relaxed) & lines(s, from, to) != 0 {
                 return Verdict::CopyPending;
             }
         }
@@ -184,22 +204,25 @@ impl Marks {
     }
 
     /// `[from, to)` queued for a copy: pending until a cut takes it.
-    fn queued(&self, from: usize, to: usize) {
-        for s in stripes_of(from, to, COPY_SPAN) {
+    fn queued(&self, from: usize, to: usize, finished: u64) {
+        for s in stripes_of(from, to, PAGE) {
             if let Some(c) = self.copy.get(s) {
-                c.store(PENDING, Relaxed);
+                let prior = if c.submission.load(Relaxed) > finished { c.lines.load(Relaxed) } else { 0 };
+                c.lines.store(prior | lines(s, from, to), Relaxed);
+                c.submission.store(PENDING, Relaxed);
             }
         }
     }
 
     /// Submission `number`'s cut took the queued copies into `[at, at + len)`
-    /// of `ranges`: every copy queued so far (a take empties the feed's list, all
-    /// under its lock), so each stripe's newest copy is among them.
+    /// of `ranges`. Keep the union of all masks, even across multiple
+    /// drains for this submission. Any scratch left after a partial flush
+    /// is still protected by Held or re-marked by send under the same lock.
     fn sent(&self, ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
         for (at, len) in ranges.filter(|&(_, len)| len > 0) {
-            for s in stripes_of(at as usize, (at + len) as usize, COPY_SPAN) {
+            for s in stripes_of(at as usize, (at + len) as usize, PAGE) {
                 if let Some(c) = self.copy.get(s) {
-                    c.store(number, Relaxed);
+                    c.submission.store(number, Relaxed);
                 }
             }
         }
@@ -223,46 +246,47 @@ impl Marks {
 /// the `COPY` marks; nothing here is finer than them.
 pub(super) struct Held {
     words: Vec<u64>,
-    /// Words `[lo, hi)` that may have bits set: a clear touches only these.
-    lo: usize,
-    hi: usize,
+    /// Clear only touched pages even when scratch writes are far apart.
+    dirty: Vec<usize>,
 }
 
 impl Held {
     pub(super) const fn new() -> Held {
-        Held { words: Vec::new(), lo: usize::MAX, hi: 0 }
+        Held { words: Vec::new(), dirty: Vec::new() }
     }
 
     /// Heap offsets `[from, to)` (`from < to`) are in the scratch.
     pub(super) fn hold(&mut self, from: usize, to: usize) {
-        let stripes = stripes_of(from, to, COPY_SPAN);
-        let (first, last) = (*stripes.start() / 64, *stripes.end() / 64);
+        let stripes = stripes_of(from, to, PAGE);
+        let last = *stripes.end();
         if self.words.len() <= last {
             self.words.resize(last + 1, 0);
         }
         for s in stripes {
-            self.words[s / 64] |= 1 << (s % 64);
+            if self.words[s] == 0 {
+                self.dirty.push(s);
+            }
+            self.words[s] |= lines(s, from, to);
         }
-        self.lo = self.lo.min(first);
-        self.hi = self.hi.max(last + 1);
     }
 
     /// Whether heap offsets `[from, to)` (`from < to`) share a stripe with
     /// the scratch.
     pub(super) fn holds(&self, from: usize, to: usize) -> bool {
-        if self.lo >= self.hi {
+        if self.dirty.is_empty() {
             return false;
         }
-        stripes_of(from, to, COPY_SPAN).any(|s| self.words.get(s / 64).is_some_and(|w| w & (1 << (s % 64)) != 0))
+        stripes_of(from, to, PAGE).take_while(|&s| s < self.words.len()).any(|s| {
+            let word = self.words[s];
+            word != 0 && word & lines(s, from, to) != 0
+        })
     }
 
     /// The scratch is empty.
     pub(super) fn clear(&mut self) {
-        if self.lo < self.hi {
-            self.words[self.lo..self.hi].fill(0);
+        for s in self.dirty.drain(..) {
+            self.words[s] = 0;
         }
-        self.lo = usize::MAX;
-        self.hi = 0;
     }
 }
 
@@ -366,7 +390,7 @@ pub(super) fn wrote(stats: &mut Stats, from: usize, to: usize) {
 /// Heap offsets `[from, to)` were queued for a copy. Under the feed's lock.
 pub(super) fn queued(from: usize, to: usize) {
     if let Some(m) = MARKS.get() {
-        m.queued(from, to);
+        m.queued(from, to, crate::host::finished());
     }
 }
 
@@ -537,7 +561,7 @@ pub(super) fn line(frames: f64, Stats(c): Stats) {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_SPAN, Held, Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+    use super::{COPY_SPAN, Held, Marks, PAGE, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
 
     #[test]
     fn parked_submit_waits_for_every_writer_and_reuses_the_counter() {
@@ -643,25 +667,31 @@ mod tests {
                 0 => {
                     cut += 1;
                     for &(a, b) in &old_pending {
-                        old.queued(a, b);
+                        old.queued(a, b, finished);
                     }
                     old_flushes += u32::from(!old_pending.is_empty());
                     old_queued.append(&mut old_pending);
                     old.sent(old_queued.iter().map(|&(a, b)| (a as u64, (b - a) as u64)), cut);
                     for &(a, b) in &new_pending {
-                        new.queued(a, b);
+                        new.queued(a, b, finished);
                     }
                     new_flushes += u32::from(!new_pending.is_empty());
                     new.sent(new_pending.iter().map(|&(a, b)| (a as u64, (b - a) as u64)), cut);
                     old_queued.clear();
                     new_pending.clear();
                     held.clear();
-                    for (o, n) in old.copy.iter().zip(&new.copy).chain(old.direct.iter().zip(&new.direct)) {
-                        assert_eq!(o.load(std::sync::atomic::Ordering::Relaxed), n.load(std::sync::atomic::Ordering::Relaxed));
+                    use std::sync::atomic::Ordering::Relaxed;
+                    for (o, n) in old.copy.iter().zip(&new.copy) {
+                        assert_eq!(o.submission.load(Relaxed), n.submission.load(Relaxed));
+                        assert_eq!(o.lines.load(Relaxed), n.lines.load(Relaxed));
                     }
+                    for (o, n) in old.direct.iter().zip(&new.direct) {
+                        assert_eq!(o.load(Relaxed), n.load(Relaxed));
+                    }
+                    // Compare flush policies with the same completion snapshot.
+                    // A later flush can otherwise retire extra completed bits.
+                    finished = finished.max(cut.saturating_sub((x >> 8) % 4));
                 }
-                1 | 2 => finished = cut,
-                3 => finished = finished.max(cut.saturating_sub(1)),
                 _ => {
                     let len = 1 + (x >> 8) as usize % 4096;
                     let a = (x >> 24) as usize % (heap - len);
@@ -673,7 +703,7 @@ mod tests {
                     } else {
                         if !old_pending.is_empty() {
                             for &(p, q) in &old_pending {
-                                old.queued(p, q);
+                                old.queued(p, q, finished);
                             }
                             old_flushes += 1;
                             old_queued.append(&mut old_pending);
@@ -707,14 +737,61 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_submissions_keep_all_unfinished_lines_until_the_page_retires() {
+        let m = Marks::new(3 * PAGE);
+        m.sent([(0, (3 * PAGE) as u64)].into_iter(), 1);
+        m.queued(PAGE - 1, 2 * PAGE + 1, 1);
+        m.sent([((PAGE - 1) as u64, (PAGE + 2) as u64)].into_iter(), 2);
+        m.queued(0, 32, 1);
+        assert_eq!(m.check(32, 64, 1, 2), Verdict::CopyPending);
+        assert_eq!(m.check(64, PAGE - 64, 1, 2), Verdict::InPlace);
+        assert_eq!(m.check(PAGE - 64, PAGE, 1, 2), Verdict::CopyPending);
+        assert_eq!(m.check(PAGE, 2 * PAGE, 1, 2), Verdict::CopyPending);
+        assert_eq!(m.check(2 * PAGE, 2 * PAGE + 1, 1, 2), Verdict::CopyPending);
+        m.sent([(0, 32)].into_iter(), 3);
+        assert_eq!(m.check(PAGE - 1, PAGE, 1, 3), Verdict::CopyPending);
+        assert_eq!(m.check(0, 1, 2, 3), Verdict::CopyPending);
+        assert_eq!(m.check(PAGE, 3 * PAGE, 2, 3), Verdict::InPlace);
+        m.queued(128, 192, 3);
+        assert_eq!(m.check(0, 128, 3, 3), Verdict::InPlace);
+        assert_eq!(m.check(128, 192, 3, 3), Verdict::CopyPending);
+        assert_eq!(m.check(192, PAGE, 3, 3), Verdict::InPlace);
+    }
+
+    #[test]
+    fn scratch_reservation_survives_a_partial_drain_and_reuses_sparse_pages() {
+        let mut held = Held::new();
+        let m = Marks::new(2 * PAGE);
+        m.sent([(0, (2 * PAGE) as u64)].into_iter(), 0);
+        held.hold(0, 32);
+        held.hold(128, 160);
+        assert_eq!(held.dirty.len(), 1);
+        assert!(!held.holds(64, 128));
+        m.queued(0, 32, 0);
+        m.queued(128, 160, 0);
+        m.sent([(0, 32)].into_iter(), 1);
+        held.clear();
+        held.hold(128, 160);
+        // Recovery re-reserves the unsent suffix before releasing FEED.
+        m.queued(128, 160, 0);
+        assert!(held.holds(128, 160));
+        assert!(!held.holds(0, 32));
+        assert_eq!(m.check(128, 160, 1, 1), Verdict::CopyPending);
+        assert_eq!(m.check(64, 128, 1, 1), Verdict::InPlace);
+        m.sent([(128, 32)].into_iter(), 2);
+        assert_eq!(m.check(128, 160, 1, 2), Verdict::CopyPending);
+        assert_eq!(m.check(128, 160, 2, 2), Verdict::InPlace);
+    }
+
+    #[test]
     fn extending_a_staged_copy_marks_the_next_stripe_until_completion() {
         let marks = Marks::new(2 * SPAN);
         marks.sent([(0, (2 * SPAN) as u64)].into_iter(), 0);
         let at = SPAN - 6;
         let mut len = 5u64;
-        marks.queued(at, at + len as usize);
+        marks.queued(at, at + len as usize, 4);
         assert_eq!(marks.check(SPAN, SPAN + 1, 4, 4), Verdict::InPlace);
-        let offset = super::super::extend_staged(at as u64, &mut len, 16, (SPAN - 2) as u64, 3, |a, b| marks.queued(a, b));
+        let offset = super::super::extend_staged(at as u64, &mut len, 16, (SPAN - 2) as u64, 3, |a, b| marks.queued(a, b, 4));
         assert_eq!((offset, len), (Some(4), 7));
         assert_eq!(marks.check(SPAN, SPAN + 1, 4, 4), Verdict::CopyPending);
         marks.sent([(at as u64, len)].into_iter(), 5);
@@ -722,18 +799,17 @@ mod tests {
         assert_eq!(marks.check(SPAN, SPAN + 1, 5, 5), Verdict::InPlace);
     }
 
-    /// D-O12: a ~210-byte queued copy holds its own page, not the 2,048
-    /// descriptors around it, while the in-flight guess keeps its [`SPAN`].
     #[test]
-    fn a_small_queued_copy_holds_its_page_and_the_in_flight_guess_keeps_its_span() {
+    fn a_small_copy_holds_only_its_lines_and_the_in_flight_guess_keeps_its_span() {
         let m = Marks::new(2 * SPAN);
         m.sent([(0, 2 * SPAN as u64)].into_iter(), 0);
-        m.queued(100, 310);
+        m.queued(100, 310, 4);
         assert_eq!(m.check(300, 320, 4, 4), Verdict::CopyPending, "a byte of the copy");
-        assert_eq!(m.check(COPY_SPAN - 32, COPY_SPAN, 4, 4), Verdict::CopyPending, "its page");
-        assert_eq!(m.check(COPY_SPAN, COPY_SPAN + 32, 4, 4), Verdict::InPlace, "the next page");
+        assert_eq!(m.check(0, COPY_SPAN, 4, 4), Verdict::InPlace, "previous line");
+        assert_eq!(m.check(310, 320, 4, 4), Verdict::CopyPending, "partial last line");
+        assert_eq!(m.check(320, PAGE, 4, 4), Verdict::InPlace, "same page");
         assert_eq!(m.check(SPAN - 32, SPAN, 4, 4), Verdict::InPlace, "the rest of the old stripe");
-        assert_eq!(m.check(COPY_SPAN - 8, COPY_SPAN + 8, 4, 4), Verdict::CopyPending, "over the page's edge");
+        assert_eq!(m.check(COPY_SPAN - 8, COPY_SPAN + 8, 4, 4), Verdict::CopyPending, "over the line's edge");
         // Cut by 5: pending until 5 has finished.
         m.sent([(100, 210)].into_iter(), 5);
         assert_eq!(m.check(100, 310, 4, 5), Verdict::CopyPending);
@@ -745,7 +821,7 @@ mod tests {
         assert_eq!(m.check(SPAN, SPAN + 32, 5, 6), Verdict::InPlace);
         assert_eq!(m.check(SPAN - 32, SPAN, 6, 6), Verdict::InPlace);
         // A pending copy still wins over the in-flight reason, page by page.
-        m.queued(COPY_SPAN * 3, COPY_SPAN * 3 + 64);
+        m.queued(COPY_SPAN * 3, COPY_SPAN * 3 + 64, 5);
         assert_eq!(m.check(COPY_SPAN * 3, COPY_SPAN * 3 + 8, 5, 6), Verdict::CopyPending);
         assert_eq!(m.check(COPY_SPAN * 4, COPY_SPAN * 4 + 8, 5, 6), Verdict::InFlight);
     }
@@ -757,25 +833,21 @@ mod tests {
     /// after the live Wave C steady lines: large frame writes marching
     /// through three frame regions in turn (mostly written in place), and
     /// small (~210-byte) writes clustered in a table of long-lived slots
-    /// (mostly queued). Run once with the `COPY` marks and the scratch's
-    /// stripes rounded out to [`SPAN`] (as before D-O12) and once as they
-    /// are. Every write in place is checked byte by byte against a model of
+    /// (mostly queued). Compare the old 64 KiB and 4 KiB policies with
+    /// cache lines. Every write in place is checked byte by byte against a model of
     /// the copies (no copy not yet run, or not yet cut, covers any of its
     /// bytes, so nothing can overwrite it with older bytes) and of the first
     /// viewers (no submission in flight is the first to see a write in place
-    /// in its `SPAN` stripe: the in-flight guess is unchanged). Page marks
-    /// queue fewer announcements, so fewer copies go up.
+    /// in its `SPAN` stripe: the in-flight guess is unchanged).
     #[test]
-    fn page_copy_marks_queue_less_and_never_let_a_copy_overwrite_a_write_in_place() {
+    fn line_copy_marks_queue_less_and_never_let_a_copy_overwrite_a_write_in_place() {
         const FRAME: usize = 16 * SPAN;
         const TABLE: usize = 3 * FRAME;
         const HEAP: usize = TABLE + 32 * SPAN;
         /// In place, queued for a pending copy, queued for a submission in
         /// flight, copies sent.
-        fn run(coarse: bool) -> [u32; 4] {
-            let round = |a: usize, b: usize| {
-                if coarse { (a / SPAN * SPAN, b.next_multiple_of(SPAN).min(HEAP)) } else { (a, b) }
-            };
+        fn run(unit: usize) -> [u32; 4] {
+            let round = |a: usize, b: usize| (a / unit * unit, b.next_multiple_of(unit).min(HEAP));
             let marks = Marks::new(HEAP);
             marks.sent([(0, HEAP as u64)].into_iter(), 0);
             let mut held = Held::new();
@@ -806,7 +878,7 @@ mod tests {
                     counts[3] += copies.len() as u32;
                     for &(a, b) in &copies {
                         let (ra, rb) = round(a, b);
-                        marks.queued(ra, rb);
+                        marks.queued(ra, rb, finished);
                         copy_of[a..b].fill(cut as u32);
                     }
                     marks.sent(copies.iter().map(|&(a, b)| round(a, b)).map(|(a, b)| (a as u64, (b - a) as u64)), cut);
@@ -831,7 +903,7 @@ mod tests {
                     // another.
                     let len = 32 * (1 + (x >> 8) as usize % 13);
                     if burst == 0 {
-                        near = TABLE + ((x >> 24) as usize % ((HEAP - TABLE - 2 * COPY_SPAN) / 32)) * 32;
+                        near = TABLE + ((x >> 24) as usize % ((HEAP - TABLE - 2 * PAGE) / 32)) * 32;
                         burst = 1 + (x >> 50) as u32 % 6;
                     }
                     burst -= 1;
@@ -863,14 +935,16 @@ mod tests {
             }
             counts
         }
-        let before = run(true);
-        let now = run(false);
-        // As written: [42386, 73569, 2845, 15189] before, [75462, 34507,
-        // 8831, 11944] now: 43 % fewer queued, 21 % fewer copies.
+        let coarse = run(SPAN);
+        let before = run(PAGE);
+        let now = run(COPY_SPAN);
+        eprintln!("64 KiB {coarse:?}, page {before:?}, line {now:?}");
         let queued = |c: [u32; 4]| c[1] + c[2];
+        assert!(queued(before) * 3 < queued(coarse) * 2);
+        assert!(before[3] * 10 < coarse[3] * 9);
         assert!(before[0] > 10_000 && queued(before) > 10_000, "both outcomes exercised before: {before:?}");
-        assert!(queued(now) * 3 < queued(before) * 2, "queued: {now:?} now, {before:?} before");
-        assert!(now[3] * 10 < before[3] * 9, "copies: {} now, {} before", now[3], before[3]);
+        assert!(queued(now) * 10 < queued(before) * 9, "queued: {now:?} now, {before:?} before");
+        assert!(now[3] < before[3], "copies: {} now, {} before", now[3], before[3]);
     }
 
     #[test]
@@ -904,7 +978,7 @@ mod tests {
     fn a_copy_not_cut_yet_holds_past_finished_submissions() {
         let m = Marks::new(4 * SPAN);
         m.sent([(0, 4 * SPAN as u64)].into_iter(), 10);
-        m.queued(SPAN + 5, SPAN + 9);
+        m.queued(SPAN + 5, SPAN + 9, 10);
         assert_eq!(m.check(SPAN, SPAN + 16, 11, 11), Verdict::CopyPending);
         assert_eq!(m.check(0, 16, 11, 11), Verdict::InPlace);
         m.sent([((SPAN + 5) as u64, 4)].into_iter(), 12);
@@ -942,7 +1016,7 @@ mod tests {
         assert_eq!(m.check(0, 30, 8, 9), Verdict::InPlace);
         // A copy queued meanwhile wins over the in-flight reason.
         m.wrote(10, 20, 9);
-        m.queued(0, 4);
+        m.queued(0, 4, 9);
         assert_eq!(m.check(0, 30, 9, 10), Verdict::CopyPending);
     }
 

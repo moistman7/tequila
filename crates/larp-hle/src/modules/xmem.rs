@@ -51,8 +51,12 @@ static REGISTRY: [CacheLine<RegistryShard>; 32] =
     [const { CacheLine(LazyLock::new(|| Mutex::new(HashMap::new()))) }; 32];
 
 fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
-    // Mix in higher bits so page-aligned blocks also spread across shards.
-    &REGISTRY[((user >> 6) ^ (user >> 14)) & (REGISTRY.len() - 1)].0
+    // Fold high bits too. At 2 MiB strides the low 19 bits never change.
+    let mut mixed = user >> 4; // minimum alignment is 16 bytes
+    mixed ^= mixed >> 20;
+    mixed ^= mixed >> 10;
+    mixed ^= mixed >> 5;
+    &REGISTRY[mixed & (REGISTRY.len() - 1)].0
 }
 
 /// Records `user`'s layout in `registry`, reserving room for the entry
@@ -309,7 +313,14 @@ pub extern "system" fn XMemVirtualAlloc(
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
     if kind & MEM_RESERVE_PLACEHOLDER != 0 {
-        physical().insert_reservation(at as usize, size);
+        let mut state = physical();
+        state.insert_reservation(at as usize, size);
+        // VirtualAlloc2 just created one placeholder. The first whole
+        // mapping can skip a failing split, and partial splits now retain
+        // both known edges. Never guess the host's rounding.
+        if size.is_multiple_of(PAGE) && (at as usize).is_multiple_of(PAGE) {
+            state.placeholders.one(at as usize, size);
+        }
     }
     at
 }
@@ -485,9 +496,16 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         return;
     }
     if attributes & ALLOC_32BIT != 0 {
-        // Serialize the release with registration. Otherwise another thread
-        // could register a new reservation at this address before removal.
+        // Ordinary 32-bit blocks have no placeholder metadata. Release the
+        // table before entering the kernel in that case. Only a tracked
+        // release needs to exclude registration through metadata removal.
         let mut state = physical();
+        if !state.reservations.contains_key(&(address as usize)) {
+            drop(state);
+            // SAFETY: the 32-bit path allocates a whole virtual reservation.
+            unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+            return;
+        }
         // SAFETY: the 32-bit path allocates a whole virtual reservation.
         if unsafe { VirtualFree(address, 0, MEM_RELEASE) } != 0 {
             state.remove_reservation(address as usize);
@@ -581,7 +599,7 @@ struct Slice {
 }
 
 /// A page the title holds: its section, and its place in it once it has
-/// one ([`Physical::slice`]).
+/// one ([`Physical::place`]).
 struct Page {
     section: Arc<Section>,
     place: Option<usize>,
@@ -716,23 +734,16 @@ impl Physical {
     /// place taken from the address ([`Physical::wanted`]) the section
     /// follows the addresses, and memory that is consecutive for the
     /// title is consecutive in the section.
-    fn slice(&mut self, page: usize, wanted: Option<usize>) -> Option<Slice> {
-        let p = self.pages.get_mut(&page)?;
-        let index = match p.place {
-            Some(index) => index,
-            None => {
-                let index = p.section.take(wanted);
-                p.place = Some(index);
-                index
-            }
-        };
-        Some(Slice { section: p.section.clone(), index })
+    fn place(&mut self, page: usize, wanted: Option<usize>) {
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.place.get_or_insert_with(|| p.section.take(wanted));
+        }
     }
 
     /// Where `page` lives, if it has a place yet.
-    fn placed(&self, page: usize) -> Option<Slice> {
+    fn placed(&self, page: usize) -> Option<(&Arc<Section>, usize)> {
         let p = self.pages.get(&page)?;
-        Some(Slice { section: p.section.clone(), index: p.place? })
+        Some((&p.section, p.place?))
     }
 
     /// The place that keeps a page mapped at `address` in the order of
@@ -820,14 +831,24 @@ fn allocate_physical(flags: u64, count: *mut usize, pages: *mut usize, lazy: boo
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), !whole));
     let mut physical = physical();
+    if physical.pages.try_reserve(n).is_err() {
+        drop(physical);
+        // SAFETY: checked non-null. No page numbers have been published.
+        unsafe { count.write(0) };
+        return 0;
+    }
     physical.revision = physical.revision.wrapping_add(1);
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
     for index in 0..n {
         let number = first + index * FRAMES;
         physical.pages.insert(number, Page { section: section.clone(), place: None });
+    }
+    drop(physical);
+    // Faulting in the title's output buffer must not stall other mappings.
+    for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.
-        unsafe { pages.add(index).write(number) };
+        unsafe { pages.add(index).write(first + index * FRAMES) };
     }
     1
 }
@@ -971,14 +992,14 @@ fn map_pages(
     let Some(pages) = pages else { return Ok(()) };
     let n = pages.len();
     // Pages mapped for the first time take their places by their
-    // addresses (`Physical::slice`).
+    // addresses (`Physical::place`).
     let wanted = physical.wanted(base);
     for (k, page) in pages.iter().enumerate() {
-        physical.slice(*page, wanted.map(|w| w + k));
+        physical.place(*page, wanted.map(|w| w + k));
     }
     let mut i = 0;
     while i < n {
-        let Some(first) = physical.placed(pages[i]) else {
+        let Some((section, index)) = physical.placed(pages[i]) else {
             tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
             return Err(MapError::UnknownPage);
         };
@@ -987,19 +1008,20 @@ fn map_pages(
             .iter()
             .zip(1..)
             .take_while(|&(page, k)| {
-                physical.placed(*page).is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
+                physical.placed(*page).is_some_and(|(other, place)| {
+                    Arc::ptr_eq(other, section) && place == index + k
                 })
             })
             .count();
-        if let Some(next) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
-            let why = if Arc::ptr_eq(&next.section, &first.section) {
+        if let Some((next, _)) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
+            let why = if Arc::ptr_eq(next, section) {
                 larp_gpu::ViewShort::Place
             } else {
                 larp_gpu::ViewShort::Section
             };
             larp_gpu::title_memory_view_short(why, 1);
         }
+        let first = Slice { section: section.clone(), index };
         map_joined(physical, base + i * PAGE, run * PAGE, first).map_err(MapError::Host)?;
         i += run;
     }
@@ -1024,7 +1046,7 @@ fn count_change(n: usize, map: bool) {
 /// For the alias pool's layout on the host and its diagnostics line
 /// (`larp_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page of `[from, to)` a view shows now, as its address and
 /// the physical page it shows, named by its section and its place there
-/// ([`Physical::slice`]: one place for each page, kept while the page
+/// ([`Physical::place`]: one place for each page, kept while the page
 /// lives). The views are what is mapped, so nothing more is kept for it.
 /// `false`, with nothing listed, while a mapping call holds the table: the
 /// askers hold GPU locks and must not block behind a mapping operation.
@@ -1054,20 +1076,29 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
 /// Whether every page of `pages` is shown at `base` on, page after page, by
 /// the views mapped now: mapping them there again changes nothing.
 fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
-    pages.iter().enumerate().all(|(k, page)| {
-        let at = base + k * PAGE;
-        let Some(want) = physical.placed(*page) else {
+    // Views are disjoint. Search the tree once per view, then compare
+    // consecutive offsets without taking any new section references.
+    let mut i = 0;
+    while i < pages.len() {
+        let at = base + i * PAGE;
+        let Some((&start, (size, slice))) = physical.views.range(..=at).next_back() else {
             return false;
         };
-        physical
-            .views
-            .range(..=at)
-            .next_back()
-            .filter(|(start, (size, _))| at < *start + size)
-            .is_some_and(|(start, (_, slice))| {
-                Arc::ptr_eq(&slice.section, &want.section) && slice.index + (at - start) / PAGE == want.index
-            })
-    })
+        let offset = at - start;
+        if offset >= *size {
+            return false;
+        }
+        let run = (size - offset).div_ceil(PAGE).min(pages.len() - i);
+        let first = slice.index + offset / PAGE;
+        for (k, &page) in pages[i..i + run].iter().enumerate() {
+            let Some((section, index)) = physical.placed(page) else { return false };
+            if !Arc::ptr_eq(&slice.section, section) || first + k != index {
+                return false;
+            }
+        }
+        i += run;
+    }
+    true
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -1531,23 +1562,34 @@ fn map(
     Ok(())
 }
 
+/// One mask per touched bitmap word, including partial first and last words.
+fn commit_masks(first: usize, count: usize) -> impl Iterator<Item = (usize, u64)> + Clone {
+    let end = first + count;
+    (first / 64..end.div_ceil(64)).map(move |word| {
+        let start = word * 64;
+        let low = first.saturating_sub(start);
+        let high = (end - start).min(64);
+        (word, (u64::MAX << low) & (u64::MAX >> (64 - high)))
+    })
+}
+
 /// Commits the section pages a view shows, `slice` and those after it (once
 /// per page, whichever view: a page committed through one view is committed
 /// in the section, for all).
 fn commit(base: usize, len: usize, slice: &Slice) -> Result<(), u32> {
     use std::sync::atomic::Ordering::{Acquire, Release};
-    let pages = slice.index..slice.index + len.div_ceil(PAGE);
     if !slice.section.4 {
         return Ok(());
     }
+    let masks = commit_masks(slice.index, len.div_ceil(PAGE));
     let committed = &slice.section.1;
-    if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
+    if masks.clone().all(|(word, mask)| committed[word].load(Acquire) & mask == mask) {
         return Ok(());
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-        for i in pages {
-            committed[i / 64].fetch_or(1 << (i % 64), Release);
+        for (word, mask) in masks {
+            committed[word].fetch_or(mask, Release);
         }
         return Ok(());
     }
@@ -1633,11 +1675,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         .next_back()
         .filter(|(at, (size, _))| *at + size > base)
         .map(|(at, _)| *at);
-    let hit: Vec<usize> = first
-        .into_iter()
-        .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
-        .collect();
-    for at in hit {
+    // A cut inside one view needs no heap allocation under the table lock.
+    let rest: Vec<usize> = physical.views.range(base + 1..end).map(|(at, _)| *at).collect();
+    for at in first.into_iter().chain(rest) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
@@ -2212,6 +2252,50 @@ mod placeholder_tests {
     }
 
     #[test]
+    fn shown_runs_check_offsets_across_views_and_stop_at_gaps() {
+        let mut state = Physical::default();
+        let section = section(5);
+        for (index, number) in [1, 2, 3, 4, 5].into_iter().enumerate() {
+            state.pages.insert(number, Page { section: section.clone(), place: Some(index) });
+        }
+        state.views.insert(PAGE, (3 * PAGE, Slice { section: section.clone(), index: 0 }));
+        state.views.insert(4 * PAGE, (2 * PAGE, Slice { section, index: 3 }));
+        assert!(shown_already(&state, 2 * PAGE, &[2, 3, 4, 5]));
+        assert!(!shown_already(&state, 2 * PAGE, &[2, 3, 5, 4]));
+        assert!(!shown_already(&state, 2 * PAGE, &[2, 3, 4, 6]));
+        state.views.get_mut(&PAGE).unwrap().0 = 2 * PAGE;
+        assert!(!shown_already(&state, 2 * PAGE, &[2, 3, 4, 5]));
+    }
+
+    #[test]
+    fn commitment_masks_cover_only_the_requested_pages() {
+        for first in 0..128 {
+            for count in 1..=130 {
+                let mut expected = [0u64; 5];
+                for page in first..first + count {
+                    expected[page / 64] |= 1 << (page % 64);
+                }
+                let mut actual = [0u64; 5];
+                for (word, mask) in commit_masks(first, count) {
+                    assert_eq!(actual[word], 0);
+                    actual[word] = mask;
+                }
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_placeholder_is_known_before_the_first_mapping() {
+        let len = 3 * PAGE;
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), len, MEM_RESERVE | PAGES_64K, GRAPHICS, PAGE_NOACCESS);
+        assert!(!at.is_null());
+        let known = physical().placeholders.exact(at as usize, len);
+        XMemFreeDefault(at, ALLOC_32BIT);
+        assert!(known);
+    }
+
+    #[test]
     fn lazy_by_default_with_explicit_eager_opt_out() {
         assert!(lazy_commit(None));
         assert!(lazy_commit(Some("1")));
@@ -2506,9 +2590,11 @@ mod default_allocator_tests {
     #[test]
     fn registry_shards_mix_aligned_addresses_and_support_cross_thread_frees() {
         let _guard = ALLOC_TEST.lock().unwrap();
-        for (i, CacheLine(shard)) in REGISTRY.iter().enumerate() {
-            assert!(std::ptr::eq(registry_for(i << 6), &**shard));
-            assert!(std::ptr::eq(registry_for(i << 14), &**shard));
+        for shift in [4, 6, 12, 14, 16, 21] {
+            let shards: std::collections::HashSet<_> = (0..REGISTRY.len())
+                .map(|i| std::ptr::from_ref(registry_for(i << shift)))
+                .collect();
+            assert_eq!(shards.len(), REGISTRY.len(), "stride 2^{shift}");
         }
         // Keep the blocks live until all producers finish, then free each
         // group on a different thread. No address can be reused during checks.

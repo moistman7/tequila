@@ -1,5 +1,5 @@
-//! `LARP_SUBMIT_AHEAD` (off by default; `1`, `on`, `true` or `yes` turns it
-//! on): offloads the title's queue submissions and
+//! `LARP_SUBMIT_AHEAD` (off by default since 0.5.1, RT misses when a TLAS outran a detached BLAS; via [`DEFAULT_ON`]; `0`, `off`, `false`
+//! or `no` turns it off): offloads the title's queue submissions and
 //! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
 //! (`larp-submit-ahead`), preserving strict call order while letting the
 //! title's `ExecuteCommandLists` return as soon as host-side command lists are
@@ -72,7 +72,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -84,16 +84,18 @@ const DEFAULT_ON: bool = false;
 
 /// How long `larp-submit-ahead` spins for the next call once its line runs
 /// dry, before it parks ([`Spin`]).
-const IDLE_SPIN: Duration = Duration::from_micros(50);
+const IDLE_SPIN: Duration = Duration::from_micros(100);
 /// Dry spins in a row after which the worker parks at once ([`Spin`]).
 const MISSES_TO_PARK: u8 = 8;
 /// A park that ended within this turns spinning back on ([`Spin`]).
-const REARM: Duration = Duration::from_micros(250);
+const REARM: Duration = Duration::from_micros(500);
 /// How long a drain spins on the lock-free done count before it waits.
 const DRAIN_SPIN: Duration = Duration::from_micros(50);
 
 /// Maximum queued calls before the title thread waits for room (counted).
-const MOST_QUEUED: usize = 64;
+/// Sized above 50-60 submission/frame cop-gunfight bursts plus interleaved
+/// queue signals and waits so producers do not stall mid-frame.
+const MOST_QUEUED: usize = 128;
 /// Drain the available burst in one lock acquisition. Never wait to fill it.
 const CALL_GROUP_MOST: usize = MOST_QUEUED;
 
@@ -222,7 +224,10 @@ enum Work {
     /// A title submission whose lists' translation is waited for here
     /// before it is detached (`LARP_SUBMIT_AHEAD_WAIT=worker`).
     Written(crate::queue::WrittenDown),
-    /// A queue `Signal` or `Wait`.
+    /// A queue `Signal` or `Wait` (no heap allocation).
+    Fence(crate::queue::FenceCall),
+    /// Generic closure used by unit tests.
+    #[cfg(test)]
     Call(Box<dyn FnOnce() + Send>),
 }
 
@@ -271,9 +276,9 @@ impl Line {
 
     fn publish(&mut self, calls: usize) -> bool {
         let wake = self.finish(calls);
-        DONE.store(self.done, SeqCst);
+        DONE.store(self.done, Release);
         if wake {
-            DRAIN_AT.store(self.drains.front().copied().unwrap_or(0), SeqCst);
+            DRAIN_AT.store(self.drains.front().copied().unwrap_or(0), Release);
         }
         wake
     }
@@ -304,7 +309,7 @@ fn lock() -> std::sync::MutexGuard<'static, Line> {
 
 /// Whether any queued calls have not yet finished running. False when off.
 pub(crate) fn busy() -> bool {
-    on() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
+    on() && PUSHED.load(Acquire) != DONE.load(Acquire)
 }
 
 /// Reason the title thread drained the worker ([`drain`]).
@@ -369,24 +374,28 @@ fn push(work: Work) {
         run(work);
         return;
     }
+    if work.submits() {
+        OUTSTANDING.fetch_add(1, Relaxed);
+    }
+    let mut at = Instant::now();
     let mut line = lock();
     let mut full_since = None;
     if line.queue.len() >= MOST_QUEUED {
-        full_since = Some(Instant::now());
+        full_since = Some(at);
         line.blocked_producers += 1;
         while line.queue.len() >= MOST_QUEUED {
             line = ROOM.wait(line).unwrap_or_else(|e| e.into_inner());
         }
         line.blocked_producers -= 1;
+        at = Instant::now();
     }
-    let wake = line.parked;
-    if work.submits() {
-        OUTSTANDING.fetch_add(1, Relaxed);
-    }
-    let at = Instant::now();
+    // Only the first push into a parked worker needs to notify the condvar;
+    // subsequent pushes in the same burst see `parked == false` and avoid
+    // redundant kernel wake calls.
+    let wake = std::mem::replace(&mut line.parked, false);
     line.queue.push_back((work, at));
     line.pushed += 1;
-    PUSHED.store(line.pushed, SeqCst);
+    PUSHED.store(line.pushed, Release);
     let queued = line.queue.len();
     drop(line);
     if wake {
@@ -417,10 +426,10 @@ pub(crate) fn push_written(written: crate::queue::WrittenDown, began: Instant) {
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
-/// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
-pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
+/// Enqueues a queue `Signal` or `Wait` behind pending calls without heap allocation ([`busy`]).
+pub(crate) fn push_fence(call: crate::queue::FenceCall) {
     add(OTHER, 1);
-    push(Work::Call(Box::new(call)));
+    push(Work::Fence(call));
 }
 
 /// Waits until every call enqueued before this point has run.
@@ -436,8 +445,8 @@ fn wait_all(why: Drain) {
     let began = Instant::now();
     // Every call this thread pushed is counted in `PUSHED` (stored under the
     // line's lock), and `DONE` is published after the calls it counts ran.
-    let target = PUSHED.load(SeqCst);
-    if spin_until(DRAIN_SPIN, || DONE.load(SeqCst) >= target) {
+    let target = PUSHED.load(Acquire);
+    if spin_until(DRAIN_SPIN, || DONE.load(Acquire) >= target) {
         add(DRAIN_SPUN, 1);
         add(DRAINS + 2 * why as usize, 1);
         add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
@@ -449,7 +458,9 @@ fn wait_all(why: Drain) {
         return;
     }
     line.register_drain(target);
-    DRAIN_AT.store(line.drains[0], SeqCst);
+    if line.drains.len() == 1 {
+        DRAIN_AT.store(target, Release);
+    }
     while line.done < target {
         line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
     }
@@ -465,6 +476,8 @@ fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
         Work::Written(written) => written.run(),
+        Work::Fence(call) => call.run(),
+        #[cfg(test)]
         Work::Call(call) => call(),
     }
 }
@@ -562,7 +575,9 @@ fn worker() {
     let mut spin = Spin::new();
     // Whether the worker has looked for a call since its last group (spun or parked).
     let mut looked = false;
+    let mut pending_wake = false;
     let mut line = lock();
+    line.queue.reserve(MOST_QUEUED);
     loop {
         take_group(&mut line.queue, coalesce, &mut group);
         if group.is_empty() {
@@ -570,10 +585,21 @@ fn worker() {
                 // Every taken call is done: the next push moves `PUSHED` past it.
                 let idle_at = line.pushed;
                 drop(line);
-                let found = spin_until(IDLE_SPIN, || PUSHED.load(SeqCst) != idle_at);
+                if pending_wake {
+                    RAN.notify_all();
+                    pending_wake = false;
+                }
+                let found = spin_until(IDLE_SPIN, || PUSHED.load(Acquire) != idle_at);
                 spin.spun(found);
                 add(SPUN, u64::from(found));
                 looked = true;
+                line = lock();
+                continue;
+            }
+            if pending_wake {
+                drop(line);
+                RAN.notify_all();
+                pending_wake = false;
                 line = lock();
                 continue;
             }
@@ -590,6 +616,9 @@ fn worker() {
         let needs_room = line.blocked_producers != 0;
         let base = line.done;
         drop(line);
+        if pending_wake {
+            RAN.notify_all();
+        }
         if needs_room {
             if group.len() > 1 {
                 ROOM.notify_all();
@@ -619,7 +648,7 @@ fn worker() {
                 OUTSTANDING.fetch_sub(1, Relaxed);
             }
             run_us += began.elapsed().as_micros() as u64;
-            if finish_early(DRAIN_AT.load(SeqCst), base, ran as u64, ran < taken) {
+            if finish_early(DRAIN_AT.load(Acquire), base, ran as u64, ran < taken) {
                 finish(finished..ran);
                 finished = ran;
             }
@@ -630,11 +659,10 @@ fn worker() {
         STATS[DELAY_MOST_US].fetch_max(delay_max, Relaxed);
         add(LATE, late);
         add(RUN_US, run_us);
-        // The rest under the lock the next take needs anyway.
+        // The rest under the lock the next take needs anyway; wake drains
+        // after dropping the lock so waiters do not contend on `LINE`.
         line = lock();
-        if line.publish(taken - finished) {
-            RAN.notify_all();
-        }
+        pending_wake = line.publish(taken - finished);
     }
 }
 
@@ -779,7 +807,8 @@ mod tests {
         }
     }
 
-    /// `LARP_SUBMIT_AHEAD` is opt-in; its worker switches remain on by default.
+    /// Default-off and default-on switch helpers follow their policies;
+    /// `LARP_SUBMIT_AHEAD` itself follows [`DEFAULT_ON`].
     #[test]
     fn switches_follow_their_default_policies() {
         assert!(!default_off(None), "unset submit-ahead: off");
@@ -827,11 +856,11 @@ mod tests {
         }
     }
 
-    /// Submit ahead stays opt-in until the Wave D A/B; explicit values win
-    /// over either default.
+    /// Submit ahead follows [`DEFAULT_ON`] (off); explicit values win over
+    /// either default (`LARP_SUBMIT_AHEAD=0` restores synchronous submission).
     #[test]
     fn submit_ahead_default_is_one_constant_and_explicit_values_win() {
-        assert!(!DEFAULT_ON, "opt-in until the full A/B");
+        assert!(!DEFAULT_ON, "0.5.1: off, a TLAS could outrun a detached BLAS (RT misses); =1 opts in");
         for default in [false, true] {
             assert_eq!(switch(None, default), default);
             assert!(switch(Some("1"), default) && switch(Some(" yes "), default));
@@ -905,8 +934,11 @@ mod tests {
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.
     #[test]
     fn calls_run_in_order_and_a_drain_waits_for_them() {
+        // Hold `QUEUE_TEST` while this test makes `submitahead::busy()` true so
+        // concurrent queue unit tests do not unexpectedly defer onto the worker.
+        let _guard = crate::queue::QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let seen = Arc::new(Mutex::new(Vec::new()));
-        for i in 0..200u32 {
+        for i in 0..(super::MOST_QUEUED as u32 * 2) {
             let seen = Arc::clone(&seen);
             push(Work::Call(Box::new(move || {
                 if i % 50 == 0 {
@@ -916,6 +948,6 @@ mod tests {
             })));
         }
         wait_all(Drain::Other);
-        assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
+        assert_eq!(*seen.lock().unwrap(), (0..(super::MOST_QUEUED as u32 * 2)).collect::<Vec<_>>());
     }
 }

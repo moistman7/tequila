@@ -210,9 +210,10 @@ pub fn not_reserved(len: usize) {
 }
 
 /// Whether `[at, at + len)` starts in the range of pieces' addresses.
-#[inline]
-pub fn holds(at: u64, len: u64) -> bool {
-    let _ = len;
+/// Keep this independent of live allocations. Even gaps and released pieces
+/// awaiting GPU completion are reserved addresses, never ordinary CPU memory.
+#[inline(always)]
+pub fn holds(at: u64, _len: u64) -> bool {
     let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
     at.wrapping_sub(base) < size
 }
@@ -802,6 +803,58 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Negative filter for live lookups only. STATE serializes writers. Keep
+/// these writes off the cache line used by the immutable reservation test.
+#[repr(align(64))]
+struct LiveBounds {
+    count: AtomicUsize,
+    min: AtomicU64,
+    end: AtomicU64,
+}
+
+static LIVE: LiveBounds = LiveBounds::new();
+
+impl LiveBounds {
+    const fn new() -> Self {
+        Self { count: AtomicUsize::new(0), min: AtomicU64::new(u64::MAX), end: AtomicU64::new(0) }
+    }
+
+    #[inline]
+    fn may_hold(&self, at: u64) -> bool {
+        // Each failed comparison independently proves a miss. A hit still
+        // needs the locked lookup (gaps, or a concurrent release).
+        self.count.load(std::sync::atomic::Ordering::Acquire) != 0
+            && at >= self.min.load(Relaxed)
+            && at < self.end.load(Relaxed)
+    }
+
+    fn insert(&self, pieces: &mut BTreeMap<u64, Piece>, at: u64, piece: Piece) {
+        let end = at + piece.len.max(UNIT);
+        let previous = pieces.insert(at, piece);
+        debug_assert!(previous.is_none());
+        if at < self.min.load(Relaxed) {
+            self.min.store(at, Relaxed);
+        }
+        if end > self.end.load(Relaxed) {
+            self.end.store(end, Relaxed);
+        }
+        self.count.store(pieces.len(), std::sync::atomic::Ordering::Release);
+    }
+
+    fn remove(&self, pieces: &mut BTreeMap<u64, Piece>, at: u64) -> Option<Piece> {
+        let piece = pieces.remove(&at)?;
+        if at == self.min.load(Relaxed) {
+            self.min.store(pieces.first_key_value().map_or(u64::MAX, |(&a, _)| a), Relaxed);
+        }
+        // GPU allocations are disjoint, so the last start has the largest end.
+        if at + piece.len.max(UNIT) == self.end.load(Relaxed) {
+            self.end.store(pieces.last_key_value().map_or(0, |(&a, p)| a + p.len.max(UNIT)), Relaxed);
+        }
+        self.count.store(pieces.len(), std::sync::atomic::Ordering::Release);
+        Some(piece)
+    }
+}
 /// Only publication nests locks, always STATE then PENDING. In particular
 /// a host drain never waits for the piece table to become available.
 static PENDING: Mutex<PendingUploads> = Mutex::new(PendingUploads::new());
@@ -1039,8 +1092,8 @@ impl State {
 
     /// Invalidate staged views immediately. Storage remains pinned through
     /// the recording grace and the corresponding submission boundary.
-    fn release(&mut self, address: u64) {
-        let Some(p) = self.pieces.remove(&address) else { return };
+    fn release(&mut self, address: u64, bounds: &LiveBounds) {
+        let Some(p) = bounds.remove(&mut self.pieces, address) else { return };
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
@@ -1160,7 +1213,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         if let Some(s) = state().as_mut()
             && let Some(old) = s.by_object.get(&object).copied()
         {
-            s.release(old);
+            s.release(old, &LIVE);
             add(REMADE, 1);
         }
         return None;
@@ -1177,7 +1230,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
-            s.release(old);
+            s.release(old, &LIVE);
             add(REMADE, 1);
         }
         #[cfg(feature = "diagnostics")]
@@ -1205,7 +1258,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         let address = slot_address(slot) + offset;
         s.next_id += 1;
         let id = s.next_id;
-        s.pieces.insert(
+        LIVE.insert(
+            &mut s.pieces,
             address,
             Piece {
                 id,
@@ -1244,7 +1298,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
 pub fn unmade(address: u64) {
     let mut g = state();
     if let Some(s) = g.as_mut() {
-        s.release(address);
+        s.release(address, &LIVE);
     }
 }
 
@@ -1260,7 +1314,7 @@ pub fn ended(object: usize, system: usize) {
     let Some(s) = g.as_mut() else { return };
     match s.by_object.get(&object).copied() {
         Some(address) => {
-            s.release(address);
+            s.release(address, &LIVE);
             add(ENDED, 1);
         }
         None if crate::pager::in_arena(system, 1) => add(ENDED_NO_PIECE, 1),
@@ -1643,7 +1697,7 @@ pub(crate) fn released(system: usize, len: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     for address in s.take_for_release(system, system + len.max(1)) {
-        s.release(address);
+        s.release(address, &LIVE);
         add(RELEASED, 1);
     }
 }
@@ -1705,25 +1759,26 @@ mod tests {
         assert_eq!(grace.ready(26, (96, 96)), 1);
     }
 
-    fn insert(s: &mut State, address: u64, system: usize, used: usize) {
-        s.pieces.insert(
-            address,
-            Piece {
-                id: address,
-                slot: 0,
-                offset: address,
-                len: (used as u64).max(1).next_multiple_of(UNIT),
-                system,
-                used,
-                object: address as usize,
-                bind: 0,
-                kind: Kind::Placed,
-                written: false,
-                span: None,
-                #[cfg(feature = "diagnostics")]
-                bound: false,
-            },
-        );
+    fn piece(address: u64, system: usize, used: usize) -> Piece {
+        Piece {
+            id: address,
+            slot: 0,
+            offset: address,
+            len: (used as u64).max(1).next_multiple_of(UNIT),
+            system,
+            used,
+            object: address as usize,
+            bind: 0,
+            kind: Kind::Placed,
+            written: false,
+            span: None,
+            #[cfg(feature = "diagnostics")]
+            bound: false,
+        }
+    }
+
+    fn insert(s: &mut State, bounds: &LiveBounds, address: u64, system: usize, used: usize) {
+        bounds.insert(&mut s.pieces, address, piece(address, system, used));
         s.by_object.insert(address as usize, address);
         for part in system / REACH..=(system + used.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
@@ -1731,11 +1786,72 @@ mod tests {
     }
 
     #[test]
+    fn live_bounds_follow_both_edges_and_reopen_after_empty() {
+        let mut s = State::default();
+        let bounds = LiveBounds::new();
+        assert!(!bounds.may_hold(0));
+        for i in [4, 1, 8] {
+            insert(&mut s, &bounds, i * UNIT, 0, 2 * UNIT as usize);
+        }
+        assert!(!bounds.may_hold(UNIT - 1));
+        assert!(bounds.may_hold(UNIT));
+        assert!(bounds.may_hold(10 * UNIT - 1));
+        assert!(!bounds.may_hold(10 * UNIT));
+        assert!(bounds.may_hold(3 * UNIT) && s.at(3 * UNIT).is_none());
+        for i in [1, 8, 8] {
+            bounds.remove(&mut s.pieces, i * UNIT);
+        }
+        assert_eq!(bounds.count.load(Relaxed), 1);
+        assert!(!bounds.may_hold(4 * UNIT - 1));
+        assert!(!bounds.may_hold(6 * UNIT));
+        bounds.remove(&mut s.pieces, 4 * UNIT);
+        assert!(!bounds.may_hold(4 * UNIT));
+        insert(&mut s, &bounds, 0, 0, 0);
+        assert!(bounds.may_hold(UNIT - 1));
+        assert!(!bounds.may_hold(UNIT));
+    }
+
+    #[test]
+    fn concurrent_edge_churn_never_rejects_a_live_piece() {
+        let bounds = LiveBounds::new();
+        let mut s = State::default();
+        insert(&mut s, &bounds, 4 * UNIT, 0, 1);
+        let table = Mutex::new(s);
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            for i in 1..=6 {
+                let (table, bounds, start) = (&table, &bounds, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..512 {
+                        let at = i * UNIT;
+                        if i != 4 {
+                            bounds.insert(&mut table.lock().unwrap().pieces, at, piece(at, 0, 1));
+                        }
+                        assert!(bounds.may_hold(at));
+                        assert!(bounds.may_hold(at + UNIT - 1));
+                        assert!(bounds.may_hold(4 * UNIT));
+                        assert!(!bounds.may_hold(7 * UNIT));
+                        if i != 4 {
+                            let mut s = table.lock().unwrap();
+                            bounds.remove(&mut s.pieces, at).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(bounds.count.load(Relaxed), 1);
+        assert!(!bounds.may_hold(4 * UNIT - 1));
+        assert!(!bounds.may_hold(5 * UNIT));
+    }
+
+    #[test]
     fn spanning_piece_meets_partial_queries_once_and_mutation_respects_gaps() {
         let mut s = State::default();
-        insert(&mut s, UNIT, 100, 5 * REACH);
+        let bounds = LiveBounds::new();
+        insert(&mut s, &bounds, UNIT, 100, 5 * REACH);
         let next = 8 * REACH as u64;
-        insert(&mut s, next, 3 * REACH, 0);
+        insert(&mut s, &bounds, next, 3 * REACH, 0);
         let found = s.meeting(2 * REACH + 17, 5 * REACH);
         assert_eq!(found.as_slice(), [UNIT, next]);
         assert!(!found.spilled());
@@ -1749,10 +1865,11 @@ mod tests {
     #[test]
     fn whole_pages_are_taken_once_in_address_order() {
         let mut s = State::default();
-        insert(&mut s, 3 * UNIT, REACH - 1, 2);
-        insert(&mut s, UNIT, 2 * REACH - 1, 2);
-        insert(&mut s, 2 * UNIT, 2 * REACH, 0);
-        insert(&mut s, 4 * UNIT, 3 * REACH, 1);
+        let bounds = LiveBounds::new();
+        insert(&mut s, &bounds, 3 * UNIT, REACH - 1, 2);
+        insert(&mut s, &bounds, UNIT, 2 * REACH - 1, 2);
+        insert(&mut s, &bounds, 2 * UNIT, 2 * REACH, 0);
+        insert(&mut s, &bounds, 4 * UNIT, 3 * REACH, 1);
         let expected = s.meeting(REACH, 3 * REACH);
         assert_eq!(expected.as_slice(), [UNIT, 2 * UNIT, 3 * UNIT]);
         let taken = s.take_for_release(REACH, 3 * REACH);
@@ -1761,7 +1878,7 @@ mod tests {
         assert!(!s.by_system.contains_key(&2));
         assert_eq!(s.by_system[&0], [3 * UNIT]);
         for address in taken {
-            s.release(address);
+            s.release(address, &bounds);
         }
         assert!(!s.by_system.contains_key(&0));
         assert_eq!(s.by_system[&3], [4 * UNIT]);
@@ -1780,9 +1897,10 @@ mod tests {
     #[test]
     fn partial_page_release_preserves_unrelated_pieces() {
         let mut s = State::default();
-        insert(&mut s, UNIT, 0, 4096);
-        insert(&mut s, 32 * UNIT, 4096, 4096);
-        insert(&mut s, 64 * UNIT, 8192, 4096);
+        let bounds = LiveBounds::new();
+        insert(&mut s, &bounds, UNIT, 0, 4096);
+        insert(&mut s, &bounds, 32 * UNIT, 4096, 4096);
+        insert(&mut s, &bounds, 64 * UNIT, 8192, 4096);
         assert_eq!(s.take_for_release(0, 4096), [UNIT]);
         assert_eq!(s.take_for_release(8192, REACH), [64 * UNIT]);
         assert_eq!(s.take_for_release(4096, 8192), [32 * UNIT]);
@@ -1792,15 +1910,16 @@ mod tests {
     #[test]
     fn dense_and_empty_pages_select_the_same_pieces_as_meeting() {
         let mut s = State::default();
+        let bounds = LiveBounds::new();
         for i in (0..2048).rev() {
-            insert(&mut s, (i as u64 + 1) * UNIT, REACH + 32 * i, 32);
+            insert(&mut s, &bounds, (i as u64 + 1) * UNIT, REACH + 32 * i, 32);
         }
         let expected = s.meeting(0, 3 * REACH);
         assert_eq!(expected.len(), 2048);
         assert_eq!(s.take_for_release(0, 3 * REACH), expected.as_slice());
         assert!(s.by_system.is_empty());
         for address in expected {
-            s.release(address);
+            s.release(address, &bounds);
         }
         assert_eq!(s.resting.len(), 2048);
         assert!(s.take_for_release(0, 3 * REACH).is_empty());
@@ -1843,7 +1962,7 @@ pub(crate) fn arena_asked(address: u64, at: &'static std::panic::Location<'stati
 /// The system copy of piece address `address`: where the CPU finds the
 /// bytes the piece was made from. None for an address with no live piece.
 pub fn system(address: u64) -> Option<u64> {
-    if !holds(address, 1) {
+    if !LIVE.may_hold(address) {
         return None;
     }
     let g = state();
@@ -1879,6 +1998,10 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     if !holds(at, len) {
         return at;
     }
+    if !LIVE.may_hold(at) {
+        add(READ_NO_PIECE, 1);
+        return at;
+    }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
@@ -1898,6 +2021,10 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     if !holds(at, len) {
         return Some(at);
     }
+    if !LIVE.may_hold(at) {
+        add(READ_NO_PIECE, 1);
+        return Some(at);
+    }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
@@ -1915,6 +2042,10 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 /// Counted by asker, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(address: u64, len: u64) {
+    if !LIVE.may_hold(address) {
+        add(WRITES_NO_PIECE, 1);
+        return;
+    }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     let Some(p) = s.at_mut(address) else {

@@ -37,6 +37,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -283,12 +284,43 @@ pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
     (heap != 0).then_some(heap)
 }
 
+// A preventive pass can evict kept pieces from every selected source
+// before the relocation limits apply. Page a few sources at a time in
+// the shim (which advances its own cursor), leaving intervening frames
+// free of the allocator scan and the mip store's write lock.
+const CALM_HEAPS: usize = 4;
+
+fn pace_sparse(f: Option<crate::cardmem::Figures>, level: u32, recovering: bool) -> bool {
+    level == 0 && !recovering && f.is_some_and(|f| {
+        !compact_budget(f.budget) && f.target().saturating_sub(f.used) >= 2 * f.reserve()
+    })
+}
+
+fn sparse_limit(last: &AtomicU64, frame: u64, cap: usize, paced: bool) -> Option<usize> {
+    if !paced {
+        return Some(cap);
+    }
+    // Measure from the last actual attempt, not frame parity: worker
+    // wakes can coalesce or arrive only on odd frames.
+    last.fetch_update(Relaxed, Relaxed, |previous| {
+        (previous == u64::MAX || frame.saturating_sub(previous) >= 2).then_some(frame)
+    }).ok().map(|_| cap.min(CALM_HEAPS))
+}
+
 /// The heaps of the pools for textures that are no targets that hold at
 /// most `most_milli` thousandths of their size, those that hold least first
 /// (at most `cap`), and the free bytes of the other heaps of those pools.
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
+    static LAST_CALM: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    let paced = pace_sparse(
+        crate::cardmem::sampled_figures(frame),
+        crate::cardmem::pressure_level(),
+        crate::cardmem::recovering(),
+    );
+    let cap = sparse_limit(&LAST_CALM, frame, cap, paced)?;
     let mut heaps = vec![0u64; cap];
     let (mut count, mut free) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; `heaps` has room for `cap`
@@ -415,6 +447,34 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preventive_scans_page_sources_without_starving_coalesced_wakes() {
+        let last = AtomicU64::new(u64::MAX);
+        let scan = |frame| sparse_limit(&last, frame, 64, true);
+        assert_eq!(scan(1), Some(CALM_HEAPS));
+        assert_eq!(scan(1), None);
+        assert_eq!(scan(2), None);
+        assert_eq!(sparse_limit(&last, 2, 64, false), Some(64));
+        assert_eq!(scan(3), Some(CALM_HEAPS));
+        assert_eq!(scan(7), Some(CALM_HEAPS));
+        assert_eq!(sparse_limit(&last, 9, 2, true), Some(2));
+    }
+
+    #[test]
+    fn only_roomy_unpressured_cards_pace_sparse_evictions() {
+        use crate::cardmem::Figures;
+        let card = |budget| Figures { budget, system: budget, used: 0 };
+        let f = card(16 << 30);
+        let roomy = Figures { used: f.target() - 2 * f.reserve(), ..f };
+        assert!(pace_sparse(Some(roomy), 0, false));
+        assert!(!pace_sparse(Some(roomy), 1, false));
+        assert!(!pace_sparse(Some(roomy), 0, true));
+        assert!(!pace_sparse(Some(Figures { used: roomy.used + 1, ..f }), 0, false));
+        assert!(!pace_sparse(Some(card(12 << 30)), 0, false));
+        assert!(!pace_sparse(Some(card(0)), 0, false));
+        assert!(!pace_sparse(None, 0, false));
+    }
 
     /// The cache's key holds every field of a description: two that differ
     /// in any one are two keys.

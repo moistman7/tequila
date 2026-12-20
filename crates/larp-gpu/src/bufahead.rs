@@ -55,27 +55,38 @@ fn env_u64(var: &str, default: u64) -> u64 {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default)
 }
+const DEFAULT_LEAD_MS: u64 = 2;
+const DEFAULT_FRAME_MB: u64 = 64;
+const DEFAULT_FRAME_N: u64 = 128;
+const DEFAULT_IDLE_MB: u64 = 128;
+
 fn lead_ms() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_LEAD_MS", 5))
+    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_LEAD_MS", DEFAULT_LEAD_MS))
 }
 fn frame_mb() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_FRAME_MB", 32))
+    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_FRAME_MB", DEFAULT_FRAME_MB))
 }
 fn frame_n() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_FRAME_N", 32))
+    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_FRAME_N", DEFAULT_FRAME_N))
 }
 fn idle_mb() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_IDLE_MB", 128))
+    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_IDLE_MB", DEFAULT_IDLE_MB))
 }
 
 const REHAND_MS: u64 = 2_000;
 const MOST_NOTED: usize = 32_768;
-const MOST_QUEUED: usize = 4_096;
+const NOTED_SHARDS: usize = 64;
+const SHARD_MOST_NOTED: usize = MOST_NOTED / NOTED_SHARDS;
+const MOST_QUEUED: usize = 16_384;
+const WORKER_BATCH: usize = 64;
 const AGE_FRAMES: u64 = 300;
+const RECENT_SLOTS: usize = 8_192;
+const RECENT_HASH_MASK: u64 = (1u64 << 48) - 1;
+const RECENT_SEC_MOD: u64 = 0xffff;
 
 #[derive(Clone, Copy)]
 enum C {
@@ -117,20 +128,138 @@ fn add(c: C, n: u64) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Queued,
-    Making,
     Made(usize),
     Found(usize),
     NoCopy,
     Skipped,
 }
 
+#[derive(Clone, Copy)]
 struct Note {
     end: u64,
     first: Instant,
     state: State,
 }
 
-static NOTED: Mutex<BTreeMap<u64, Note>> = Mutex::new(BTreeMap::new());
+#[repr(align(64))]
+struct NotedShard(Mutex<BTreeMap<u64, Note>>);
+
+struct NotedTable([NotedShard; NOTED_SHARDS]);
+
+impl NotedTable {
+    const fn new() -> Self {
+        Self([const { NotedShard(Mutex::new(BTreeMap::new())) }; NOTED_SHARDS])
+    }
+
+    #[inline]
+    fn shard_ix(address: u64) -> usize {
+        ((address >> 4) ^ (address >> 16) ^ (address >> 28)) as usize & (NOTED_SHARDS - 1)
+    }
+
+    #[inline]
+    fn shard(&self, address: u64) -> &Mutex<BTreeMap<u64, Note>> {
+        &self.0[Self::shard_ix(address)].0
+    }
+
+    /// Returns `(inserted, shard_cleared)`.
+    fn note(&self, address: u64, end: u64, now: Instant, rehand_ms: u128) -> (bool, bool) {
+        let mut noted = self.shard(address).lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = noted.get(&address)
+            && n.end == end
+            && now.saturating_duration_since(n.first).as_millis() < rehand_ms
+        {
+            return (false, false);
+        }
+        let mut cleared = false;
+        if noted.len() >= SHARD_MOST_NOTED {
+            noted.clear();
+            cleared = true;
+        }
+        noted.insert(
+            address,
+            Note {
+                end,
+                first: now,
+                state: State::Queued,
+            },
+        );
+        (true, cleared)
+    }
+
+    fn set_state(&self, address: u64, state: State) {
+        if let Some(n) = self.shard(address).lock().unwrap_or_else(|e| e.into_inner()).get_mut(&address) {
+            n.state = state;
+        }
+    }
+
+    fn covering(&self, address: u64) -> Option<(u64, u64, Instant, State)> {
+        let mut best: Option<(u64, u64, Instant, State)> = None;
+        for shard in &self.0 {
+            let candidate = shard
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .range(..=address)
+                .rev()
+                .take(64)
+                .find(|(_, n)| n.end > address)
+                .map(|(&start, n)| (start, n.end, n.first, n.state));
+            if let Some(c) = candidate
+                && best.is_none_or(|b| c.0 > b.0)
+            {
+                best = Some(c);
+            }
+        }
+        best
+    }
+}
+
+/// Lock-free direct-mapped same-second duplicate filter in front of [`NOTED`].
+/// Every entry holds `(sec16 << 48) | hash48` with `sec16` in `1..=0xffff`,
+/// strictly narrower than [`REHAND_MS`] (2,000 ms) so hot descriptor rewrites
+/// fast-reject with a single `Relaxed` load and zero mutex traffic.
+struct RecentFilter {
+    start: OnceLock<Instant>,
+    slots: [AtomicU64; RECENT_SLOTS],
+}
+
+impl RecentFilter {
+    const fn new() -> Self {
+        Self {
+            start: OnceLock::new(),
+            slots: [const { AtomicU64::new(0) }; RECENT_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn packed(&self, address: u64, end: u64, now: Instant) -> (usize, u64) {
+        let mut z = address ^ end.rotate_left(29).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let slot = ((z >> 48) as usize) & (RECENT_SLOTS - 1);
+        let tag = z & RECENT_HASH_MASK;
+        let origin = *self.start.get_or_init(|| now);
+        let sec = now.saturating_duration_since(origin).as_secs();
+        let word = (((sec % RECENT_SEC_MOD) + 1) << 48) | tag;
+        (slot, word)
+    }
+
+    #[inline]
+    fn seen(&self, slot: usize, word: u64) -> bool {
+        self.slots[slot].load(Relaxed) == word
+    }
+
+    #[inline]
+    fn remember(&self, slot: usize, word: u64) {
+        if self.slots[slot].load(Relaxed) != word {
+            self.slots[slot].store(word, Relaxed);
+        }
+    }
+}
+
+static NOTED: NotedTable = NotedTable::new();
+static RECENT: RecentFilter = RecentFilter::new();
 
 struct Ahead {
     copy: Weak<Shadow>,
@@ -171,30 +300,24 @@ impl Drop for Drawing {
 
 #[inline(never)]
 pub(crate) fn written(address: u64, len: u64) {
-    if !on() || address == 0 || len == 0 || address.checked_add(len).is_none() {
+    if !on() || address == 0 || len == 0 {
         return;
     }
+    let Some(end) = address.checked_add(len) else {
+        return;
+    };
     let now = Instant::now();
-    {
-        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = noted.get(&address)
-            && n.end == address.saturating_add(len)
-            && now.saturating_duration_since(n.first).as_millis() < u128::from(REHAND_MS)
-        {
-            return;
-        }
-        if noted.len() >= MOST_NOTED {
-            noted.clear();
-            add(C::NotedCleared, 1);
-        }
-        noted.insert(
-            address,
-            Note {
-                end: address.saturating_add(len),
-                first: now,
-                state: State::Queued,
-            },
-        );
+    let (slot, recent_word) = RECENT.packed(address, end, now);
+    if RECENT.seen(slot, recent_word) {
+        return;
+    }
+    let (inserted, cleared) = NOTED.note(address, end, now, u128::from(REHAND_MS));
+    if cleared {
+        add(C::NotedCleared, 1);
+    }
+    RECENT.remember(slot, recent_word);
+    if !inserted {
+        return;
     }
     add(C::Handed, 1);
     add(C::HandedMb, len);
@@ -207,15 +330,16 @@ pub(crate) fn written(address: u64, len: u64) {
         add(C::QueueDrops, 1);
         return;
     }
+    let was_empty = q.is_empty();
     q.push_back((address, len));
     drop(q);
-    WAKE.notify_one();
+    if was_empty {
+        WAKE.notify_one();
+    }
 }
 
 fn set_state(address: u64, state: State) {
-    if let Some(n) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&address) {
-        n.state = state;
-    }
+    NOTED.set_state(address, state);
 }
 
 fn start_worker() {
@@ -244,12 +368,17 @@ fn worker() {
     unsafe { SetThreadPriority(GetCurrentThread(), -1) };
     let mut frame = u64::MAX;
     let (mut frame_bytes, mut frame_count) = (0u64, 0u64);
+    let mut batch = VecDeque::with_capacity(WORKER_BATCH);
     loop {
-        let (address, len) = {
+        let (address, len) = if let Some(item) = batch.pop_front() {
+            item
+        } else {
             let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(item) = q.pop_front() {
-                    break item;
+                if let Some(first) = q.pop_front() {
+                    let extra = q.len().min(WORKER_BATCH - 1);
+                    batch.extend(q.drain(..extra));
+                    break first;
                 }
                 q = WAKE
                     .wait_timeout(q, Duration::from_millis(500))
@@ -274,10 +403,8 @@ fn worker() {
             set_state(address, State::Skipped);
             continue;
         }
-        set_state(address, State::Making);
         let began = Instant::now();
         CREATED.set(false);
-        frame_count += 1;
         let copy = crate::shadow::precreate(address, len, frame_room.min(idle_room));
         let made = CREATED.get();
         let ns = began.elapsed().as_nanos() as u64;
@@ -293,6 +420,7 @@ fn worker() {
             add(C::MadeBytes, len);
             add(C::MadeNs, ns);
             MADE_LONGEST.fetch_max(ns, Relaxed);
+            frame_count += 1;
             frame_bytes = frame_bytes.saturating_add(len);
             let mut ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
             let old = ahead.get_or_insert_with(HashMap::new).insert(
@@ -359,13 +487,7 @@ pub(crate) fn fetch_end(began: Option<Instant>, address: u64, len: u64, copy: us
     }
     add(C::SlowFetch, 1);
     add(C::SlowFetchNs, ns);
-    let noted = NOTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range(..=address)
-        .next_back()
-        .filter(|(_, n)| n.end > address)
-        .map(|(&start, n)| (start, n.end, n.first, n.state));
+    let noted = NOTED.covering(address);
     let Some((start, end, first, state)) = noted else {
         LEAD[0].fetch_add(1, Relaxed);
         add(C::SlowNotHanded, 1);
@@ -391,7 +513,7 @@ pub(crate) fn fetch_end(began: Option<Instant>, address: u64, len: u64, copy: us
         return;
     }
     match state {
-        State::Queued | State::Making => add(C::SlowNotFinished, 1),
+        State::Queued => add(C::SlowNotFinished, 1),
         State::Skipped => add(C::SlowSkipped, 1),
         State::Made(id) | State::Found(id) if id != copy => {
             add(C::SlowOtherCopy, 1);
@@ -437,5 +559,105 @@ mod tests {
         assert_eq!(fetch_begin().is_some(), on());
         drop(outer);
         assert!(fetch_begin().is_none());
+    }
+
+    #[test]
+    fn gunfight_defaults_raise_burst_caps_without_raising_idle_budget() {
+        assert_eq!(DEFAULT_FRAME_N, 128);
+        assert_eq!(DEFAULT_FRAME_MB, 64);
+        assert_eq!(DEFAULT_IDLE_MB, 128);
+        assert_eq!(DEFAULT_LEAD_MS, 2);
+        assert_eq!(MOST_QUEUED, 16_384);
+        assert_eq!(SHARD_MOST_NOTED * NOTED_SHARDS, MOST_NOTED);
+    }
+
+    #[test]
+    fn recent_filter_and_sharded_noted_deduplicate_without_dropping_distinct_ranges() {
+        let recent = RecentFilter::new();
+        let noted = NotedTable::new();
+        let t0 = Instant::now();
+        let (slot_a, word_a) = recent.packed(0x10_0000, 0x10_0100, t0);
+        let (slot_b, word_b) = recent.packed(0x10_0000, 0x10_0200, t0);
+        assert!(!recent.seen(slot_a, word_a));
+        assert_eq!(noted.note(0x10_0000, 0x10_0100, t0, u128::from(REHAND_MS)), (true, false));
+        recent.remember(slot_a, word_a);
+        assert!(recent.seen(slot_a, word_a));
+        // Different length at the same start address is not suppressed.
+        assert!(!recent.seen(slot_b, word_b));
+        assert_eq!(noted.note(0x10_0000, 0x10_0200, t0, u128::from(REHAND_MS)), (true, false));
+        // Within REHAND_MS after the 1-second recent bucket rolls over, NOTED still deduplicates.
+        let t1 = t0 + Duration::from_millis(1_100);
+        let (slot_a1, word_a1) = recent.packed(0x10_0000, 0x10_0100, t1);
+        assert!(!recent.seen(slot_a1, word_a1));
+        assert_eq!(noted.note(0x10_0000, 0x10_0200, t1, u128::from(REHAND_MS)), (false, false));
+        // Past REHAND_MS, the range is handed again.
+        let t2 = t0 + Duration::from_millis(REHAND_MS + 100);
+        assert_eq!(noted.note(0x10_0000, 0x10_0200, t2, u128::from(REHAND_MS)), (true, false));
+        // Sharded covering lookup returns the closest range covering `address`.
+        assert_eq!(noted.note(0x20_0000, 0x20_4000, t2, u128::from(REHAND_MS)), (true, false));
+        assert_eq!(noted.note(0x20_1000, 0x20_2000, t2, u128::from(REHAND_MS)), (true, false));
+        assert_eq!(noted.covering(0x20_1800).map(|(s, e, _, _)| (s, e)), Some((0x20_1000, 0x20_2000)));
+        assert_eq!(noted.covering(0x20_3000).map(|(s, e, _, _)| (s, e)), Some((0x20_0000, 0x20_4000)));
+        noted.set_state(0x20_1000, State::Made(7));
+        assert!(matches!(noted.covering(0x20_1800).map(|(_, _, _, st)| st), Some(State::Made(7))));
+    }
+
+    #[test]
+    fn sharded_noted_overflow_clears_only_the_full_shard() {
+        let noted = NotedTable::new();
+        let now = Instant::now();
+        let target_shard = NotedTable::shard_ix(0);
+        let peer = (1u64..1024)
+            .map(|i| i << 4)
+            .find(|&addr| NotedTable::shard_ix(addr) != target_shard)
+            .expect("peer address in a different shard");
+        assert_eq!(noted.note(peer, peer + 16, now, u128::from(REHAND_MS)), (true, false));
+        let mut same_shard = (1u64..)
+            .map(|i| i << 4)
+            .filter(|&addr| NotedTable::shard_ix(addr) == target_shard);
+        for _ in 0..SHARD_MOST_NOTED {
+            let addr = same_shard.next().unwrap();
+            let (inserted, cleared) = noted.note(addr, addr + 16, now, u128::from(REHAND_MS));
+            assert!(inserted && !cleared);
+        }
+        let overflow_addr = same_shard.next().unwrap();
+        let (inserted, cleared) = noted.note(overflow_addr, overflow_addr + 16, now, u128::from(REHAND_MS));
+        assert!(inserted && cleared);
+        assert_eq!(noted.covering(peer + 4).map(|(s, e, _, _)| (s, e)), Some((peer, peer + 16)));
+    }
+
+    #[test]
+    fn concurrent_recent_and_noted_deduplicate_across_six_threads() {
+        let recent = Arc::new(RecentFilter::new());
+        let noted = Arc::new(NotedTable::new());
+        let inserted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let now = Instant::now();
+        let ranges = 256u64;
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                let recent = Arc::clone(&recent);
+                let noted = Arc::clone(&noted);
+                let inserted = Arc::clone(&inserted);
+                scope.spawn(move || {
+                    for _round in 0..4u64 {
+                        for i in 0..ranges {
+                            let addr = 0x40_0000 + i * 0x100;
+                            let end = addr + 0x80;
+                            let (slot, word) = recent.packed(addr, end, now);
+                            if recent.seen(slot, word) {
+                                continue;
+                            }
+                            let (did_insert, cleared) = noted.note(addr, end, now, u128::from(REHAND_MS));
+                            assert!(!cleared);
+                            recent.remember(slot, word);
+                            if did_insert {
+                                inserted.fetch_add(1, Relaxed);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(inserted.load(Relaxed), ranges);
     }
 }

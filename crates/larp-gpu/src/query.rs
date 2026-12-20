@@ -12,7 +12,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUERY_HEAP, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -191,14 +191,33 @@ const OPEN_MOST: usize = 64;
 #[derive(Default)]
 pub(crate) struct OnList {
     state: std::sync::Mutex<Queries>,
-    /// A title query is open on the list: its draws are told
-    /// ([`drawn`]).
-    open: std::sync::atomic::AtomicBool,
+    /// Recording on one list is serialized. This only gates mutex access.
+    activity: AtomicU8,
 }
 
 impl OnList {
+    const IDLE: u8 = 0;
+    // End and hand-over can leave slots to resolve even with no open queries.
+    const PENDING: u8 = 1;
+    const OPEN: u8 = 2;
+
+    #[inline]
     pub(crate) fn open(&self) -> bool {
-        self.open.load(Ordering::Relaxed)
+        self.activity.load(Ordering::Relaxed) == Self::OPEN
+    }
+    fn update_activity(&self, q: &Queries) {
+        let activity = if !q.open.is_empty() {
+            Self::OPEN
+        } else if q.used != 0 {
+            Self::PENDING
+        } else {
+            Self::IDLE
+        };
+        self.activity.store(activity, Ordering::Relaxed);
+    }
+    #[inline]
+    fn for_close(&self) -> Option<std::sync::MutexGuard<'_, Queries>> {
+        (self.activity.load(Ordering::Relaxed) != Self::IDLE).then(|| self.state())
     }
     /// The list's steps name `answers` (a resolve's): held until its reset.
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
@@ -494,7 +513,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
         lost: false,
     });
     q.begin_segment(list);
-    list.queries().open.store(true, Ordering::Relaxed);
+    list.queries().update_activity(&q);
 }
 
 /// The title's `EndQuery(heap, kind, index)` on host list `list`.
@@ -520,7 +539,7 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
             q.begin_segment(list);
         }
     }
-    list.queries().open.store(!q.open.is_empty(), Ordering::Relaxed);
+    list.queries().update_activity(&q);
     #[cfg(feature = "diagnostics")]
     {
         heap.answers.pending(index).store(1, Ordering::Relaxed);
@@ -560,13 +579,15 @@ pub(crate) fn drawn(list: &crate::host::HostList, ran: bool, what: impl FnOnce()
 /// Records `work`, a draw of the layer's own, into `list` outside the
 /// title's queries: the open segment ends before it and another begins
 /// after, so no query counts its samples.
+#[inline]
 pub(crate) fn outside(list: &crate::host::HostList, work: impl FnOnce()) {
-    if !list.queries().open() {
+    let queries = list.queries();
+    if !queries.open() {
         return work();
     }
-    list.queries().state().end_segment(list);
+    queries.state().end_segment(list);
     work();
-    list.queries().state().begin_segment(list);
+    queries.state().begin_segment(list);
 }
 
 /// `list` is closed where its title list waits for a memory value
@@ -575,8 +596,8 @@ pub(crate) fn outside(list: &crate::host::HostList, work: impl FnOnce()) {
 pub(crate) fn hand_over(list: &crate::host::HostList) -> Vec<Open> {
     let mut q = list.queries().state();
     q.end_segment(list);
-    list.queries().open.store(false, Ordering::Relaxed);
     let mut open = std::mem::take(&mut q.open);
+    list.queries().update_activity(&q);
     for o in &mut open {
         q.flush(list, o);
         o.cut = true;
@@ -595,7 +616,7 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
     }
     q.open = open;
     q.begin_segment(list);
-    list.queries().open.store(true, Ordering::Relaxed);
+    list.queries().update_activity(&q);
 }
 
 /// Consume open query records while retaining the per-list vector allocation.
@@ -609,12 +630,10 @@ fn drain_open<T>(open: &mut Vec<T>, mut finish: impl FnMut(T)) {
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {
     use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION;
-    let mut q = list.queries().state();
-    if q.used == 0 && q.open.is_empty() {
-        return;
-    }
+    let queries = list.queries();
+    let Some(mut q) = queries.for_close() else { return };
     q.end_segment(list);
-    list.queries().open.store(false, Ordering::Relaxed);
+    queries.activity.store(OnList::IDLE, Ordering::Relaxed);
     drain_open(&mut q.open, |o| {
         count(C_OPEN_AT_CLOSE, 1);
         list.defer_write(
@@ -648,12 +667,56 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     // Deferred Written::Add steps borrow mapped addresses. Only reset after
     // landing may recycle them. An unreset list drops its chunks outright.
     CHUNK_POOL.release(&mut q.chunks);
-    list.queries().open.store(false, Ordering::Relaxed);
+    list.queries().update_activity(&q);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_answers_alone_need_no_close_or_draw_tracking() {
+        let list = OnList::default();
+        list.hold(Arc::new(Answers { words: Box::new([]) }));
+        assert!(!list.open());
+        assert!(list.for_close().is_none());
+        assert_eq!(list.state().held.len(), 1);
+    }
+
+    #[test]
+    fn open_without_slots_and_ended_with_slots_both_need_close() {
+        let list = OnList::default();
+        {
+            let mut q = list.state();
+            q.open.push(Open {
+                answers: Arc::new(Answers { words: Box::new([[AtomicU64::new(OLD), AtomicU64::new(0)]]) }),
+                index: 0,
+                draws: 0,
+                recorded: 0,
+                slots: Vec::new(),
+                fresh: true,
+                segments: 0,
+                cut: false,
+                lost: true,
+            });
+            list.update_activity(&q);
+        }
+        assert!(list.open());
+        {
+            let mut q = list.for_close().expect("unresolved open query");
+            q.open.clear();
+            q.used = 1;
+            list.update_activity(&q);
+        }
+        assert!(!list.open());
+        {
+            let mut q = list.for_close().expect("ended slots still require resolution");
+            q.used = 0;
+            list.update_activity(&q);
+        }
+        assert!(!list.open());
+        assert!(list.for_close().is_none());
+    }
 
     #[test]
     fn chunks_reuse_only_after_reset_and_allocate_unlocked() {

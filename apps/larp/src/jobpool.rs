@@ -136,12 +136,14 @@ extern "system" fn size_looked_up(table: usize, buckets: u32, hash: u32, default
     if hash != POOL_HASH {
         return count;
     }
-    // SAFETY: the table the lookup just walked.
-    let entry = unsafe { config_entry(table as *const *const Node, buckets, hash) };
-    let entry = match entry {
-        None => "no entry: the default".to_owned(),
-        Some(u32::MAX) => "an entry of -1: the default".to_owned(),
-        Some(v) => format!("an entry of {v}"),
+    // Only walk the guest chain a second time when the info event is enabled.
+    let describe_entry = || {
+        // SAFETY: the table the lookup just walked.
+        match unsafe { config_entry(table as *const *const Node, buckets, hash) } {
+            None => "no entry: the default".to_owned(),
+            Some(u32::MAX) => "an entry of -1: the default".to_owned(),
+            Some(v) => format!("an entry of {v}"),
+        }
     };
     let scale = SCALE.load(Ordering::Relaxed);
     let made = if scale > 1 {
@@ -151,7 +153,8 @@ extern "system" fn size_looked_up(table: usize, buckets: u32, hash: u32, default
     };
     tracing::info!(
         "job pool: the title's config gives the frame task graph's batch contexts (pool {hash:#010x}, title+0x99aad38) \
-         {count} ({entry}, default {default}; {:.1} MiB); made with {made} ({:.1} MiB){}",
+         {count} ({}, default {default}; {:.1} MiB); made with {made} ({:.1} MiB){}",
+        describe_entry(),
         mib(count),
         mib(made),
         if scale > 1 {
@@ -443,6 +446,12 @@ mod tests {
         let mut quiet = Window::default();
         quiet.sample(8, 1);
         assert!(!quiet.text().contains("every context"));
+    }
+
+    #[test]
+    fn sampler_rejects_wrapping_field_address() {
+        let object = usize::MAX - 7;
+        assert_eq!(read_pool(&object as *const usize as usize), None);
     }
 
     #[test]

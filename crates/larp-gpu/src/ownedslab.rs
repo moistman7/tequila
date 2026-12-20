@@ -212,20 +212,25 @@ impl FreeList {
 
     /// Whole free ranges from the first, about `most` bytes of them (one at
     /// least, if any), taken out.
-    fn take_front(&mut self, most: u64) -> Vec<(u64, u64)> {
+    fn take_front(&mut self, most: u64) -> smallvec::SmallVec<[(u64, u64); 4]> {
+        if self.bytes <= most {
+            self.bytes = 0;
+            return self.ranges.drain(..).collect();
+        }
         let mut sum = 0;
         let n = self
             .ranges
             .iter()
             .take_while(|&&(_, l)| {
-                let first = sum == 0;
+                if sum != 0 && sum + l > most {
+                    return false;
+                }
                 sum += l;
-                first || sum <= most
+                true
             })
             .count();
-        let out: Vec<_> = self.ranges.drain(..n).collect();
-        self.bytes -= out.iter().map(|&(_, l)| l).sum::<u64>();
-        out
+        self.bytes -= sum;
+        self.ranges.drain(..n).collect()
     }
 
     /// The last free range if it ends at `end`: taken out, its start.
@@ -336,8 +341,22 @@ struct Slab<H> {
     counts: &'static Counts,
     capacity: u64,
     free: Mutex<Free>,
+    /// Upper bound on placeable bytes, including dirty and zeroing space.
+    /// Shared with the weak index so full heaps need no upgrade or lock.
+    /// Only allocation and a successful lease return change total slack.
+    slack: Arc<AtomicU64>,
     /// When a copy was last placed in it (`crate::host::moment`), for [`sweep`].
     last_used: AtomicU64,
+}
+
+impl<H> Slab<H> {
+    /// Publish the hint under the same lock as the free list. A concurrent
+    /// return can only add space. Every grant still checks the actual ranges.
+    fn take(&self, free: &mut Free, bytes: u64, want: Want) -> Option<(u64, bool)> {
+        let range = free.take(bytes, want)?;
+        self.slack.store(free.slack(), Relaxed);
+        Some(range)
+    }
 }
 
 impl<H> Drop for Slab<H> {
@@ -366,9 +385,12 @@ impl<H> Drop for Lease<H> {
         }
         // Only this heap's own lock: this runs where the host destroys a
         // buffer, under whatever its caller holds.
-        if lock(&self.slab.free).dirty.give(self.at, self.bytes) {
+        let mut free = lock(&self.slab.free);
+        if free.dirty.give(self.at, self.bytes) {
             self.slab.counts.dirty.fetch_add(self.bytes, Relaxed);
+            self.slab.slack.store(free.slack(), Relaxed);
         } else {
+            drop(free);
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::error!(at = self.at, bytes = self.bytes, "host copies: a range given back twice is kept out (said once)")
@@ -474,8 +496,11 @@ struct Slabs<H> {
     /// The bytes of each heap made.
     sizing: Sizing,
     now: Option<Arc<Slab<H>>>,
-    older: Vec<Weak<Slab<H>>>,
+    older: Vec<(Weak<Slab<H>>, Arc<AtomicU64>)>,
 }
+
+// A scan usually skips every full heap and retains only a few candidates.
+type Deferred<H> = smallvec::SmallVec<[Arc<Slab<H>>; 4]>;
 
 /// Adapted from VODKA #1644 (larpcity/larp #6276, VictoryX-dev/Revive #110).
 /// A heap may call into the driver on final release, even if growth failed:
@@ -483,7 +508,7 @@ struct Slabs<H> {
 /// the heaps with ranges to zero, for [`Zeroer`] (`dirty`).
 struct Placing<H> {
     placed: Option<(H, u64, Placed<H>)>,
-    gone: Vec<Arc<Slab<H>>>,
+    gone: Deferred<H>,
     dirty: Vec<Arc<Slab<H>>>,
 }
 
@@ -524,14 +549,14 @@ impl<H: Clone> Slabs<H> {
     /// after the lock: the heap's last hold if no copy is in it.
     fn let_go_spare(&mut self) -> Option<Arc<Slab<H>>> {
         let now = self.now.take()?;
-        self.older.push(Arc::downgrade(&now));
+        self.older.push((Arc::downgrade(&now), now.slack.clone()));
         Some(now)
     }
 
     /// The heaps alive with ranges to zero (`dirty`), and the others, held to
     /// let go of after the lock (`gone`).
-    fn collect_dirty(&self, dirty: &mut Vec<Arc<Slab<H>>>, gone: &mut Vec<Arc<Slab<H>>>) {
-        let older = self.older.iter().filter_map(Weak::upgrade);
+    fn collect_dirty(&self, dirty: &mut Vec<Arc<Slab<H>>>, gone: &mut Deferred<H>) {
+        let older = self.older.iter().filter(|(_, slack)| slack.load(Relaxed) != 0).filter_map(|(w, _)| w.upgrade());
         for slab in self.now.iter().cloned().chain(older) {
             if lock(&slab.free).dirty.bytes > 0 {
                 dirty.push(slab);
@@ -560,7 +585,7 @@ impl<H: Clone> Slabs<H> {
 
     /// [`Self::place_with_gone`], `make` given the bytes of the heap to make.
     fn place_sized(&mut self, size: u64, want: Want, collect: bool, make: impl FnOnce(u64) -> Option<H>) -> Placing<H> {
-        let mut out = Placing { placed: None, gone: Vec::new(), dirty: Vec::new() };
+        let mut out = Placing { placed: None, gone: Deferred::new(), dirty: Vec::new() };
         if size == 0 || size > LARGEST {
             return out;
         }
@@ -572,7 +597,7 @@ impl<H: Clone> Slabs<H> {
         out
     }
 
-    fn find(&mut self, bytes: u64, want: Want, gone: &mut Vec<Arc<Slab<H>>>, make: impl FnOnce(u64) -> Option<H>) -> Option<(H, u64, Placed<H>)> {
+    fn find(&mut self, bytes: u64, want: Want, gone: &mut Deferred<H>, make: impl FnOnce(u64) -> Option<H>) -> Option<(H, u64, Placed<H>)> {
         // Best fit among the heap placed in last and the older ones while
         // copies hold them (their free ranges and what is left past their
         // bump cursors): the one with the fewest bytes left that holds the
@@ -580,38 +605,53 @@ impl<H: Clone> Slabs<H> {
         // GPL-3.0-or-later). The first that fits exactly, or that has at
         // most a quarter of its bytes left, ends the search: a load placing
         // thousands of copies a frame does not lock every heap for each.
-        self.older.retain(|w| w.strong_count() > 0);
+        self.older.retain(|(w, _)| w.strong_count() > 0);
         let mut best: Option<(u64, Arc<Slab<H>>)> = None;
-        let older = self.older.iter().filter_map(Weak::upgrade).inspect(|slab| {
-            // This may be the heap's last hold by the time it is let go.
-            gone.push(slab.clone());
-        });
+        let older = self.older.iter().filter(|(_, slack)| slack.load(Relaxed) >= bytes).filter_map(|(w, _)| w.upgrade());
         for slab in self.now.iter().cloned().chain(older) {
             let left = {
-                let free = lock(&slab.free);
-                if !free.holds(bytes, want) {
+                let mut free = lock(&slab.free);
+                let left = free.slack();
+                if left < bytes || best.as_ref().is_some_and(|&(most, _)| left >= most) {
+                    drop(free);
+                    gone.push(slab);
                     continue;
                 }
-                free.slack()
-            };
-            if best.as_ref().is_none_or(|&(most, _)| left < most) {
-                let enough = left == bytes || left <= slab.capacity / 4;
-                best = Some((left, slab));
-                if enough {
-                    break;
+                if self.older.is_empty() || left == bytes || left <= slab.capacity / 4 {
+                    let got = slab.take(&mut free, bytes, want);
+                    drop(free);
+                    let Some((at, dirty)) = got else {
+                        gone.push(slab);
+                        continue;
+                    };
+                    if let Some((_, old)) = best {
+                        gone.push(old);
+                    }
+                    return Some(self.hand(slab, at, bytes, dirty));
                 }
+                if !free.holds(bytes, want) {
+                    drop(free);
+                    gone.push(slab);
+                    continue;
+                }
+                left
+            };
+            // Keep every displaced candidate until after the producer lock.
+            if let Some((_, old)) = best.replace((left, slab)) {
+                gone.push(old);
             }
         }
         if let Some((_, slab)) = best {
             // Only placements take, under this lock: what held it still does.
-            let got = lock(&slab.free).take(bytes, want);
+            let got = slab.take(&mut lock(&slab.free), bytes, want);
             if let Some((at, dirty)) = got {
                 return Some(self.hand(slab, at, bytes, dirty));
             }
+            gone.push(slab);
         }
         // A new heap. The one placed in now stays where copies hold it.
         if let Some(old) = self.now.take() {
-            self.older.push(Arc::downgrade(&old));
+            self.older.push((Arc::downgrade(&old), old.slack.clone()));
             gone.push(old);
         }
         let counts = self.counts;
@@ -631,7 +671,8 @@ impl<H: Clone> Slabs<H> {
         counts.kept.fetch_add(capacity, Relaxed);
         let free = Free { next: end, capacity, ..Free::default() };
         let last_used = AtomicU64::new(crate::host::moment());
-        let slab = Arc::new(Slab { heap, counts, capacity, free: Mutex::new(free), last_used });
+        let slack = Arc::new(AtomicU64::new(free.slack()));
+        let slab = Arc::new(Slab { heap, counts, capacity, free: Mutex::new(free), slack, last_used });
         self.now = Some(slab.clone());
         Some(self.hand(slab, at, bytes, false))
     }
@@ -730,7 +771,7 @@ fn spare_idle(f: crate::cardmem::Figures, tight: bool, level: u32, recovering: b
         Some((0, 0))
     } else if level >= 1 || f.used >= f.target() {
         Some((1_000, 30))
-    } else if tight || crate::texheap::compact_budget(f.budget) {
+    } else if tight || crate::texheap::compact_budget(f.budget) || f.trim_cold() {
         Some((3_000, 90))
     } else {
         None
@@ -752,6 +793,11 @@ pub(crate) fn sweep() {
     for slabs in card {
         if let Ok(mut locked) = slabs.try_lock() {
             gone.extend(locked.take_idle(idle));
+        }
+        // Pace the additional preventive sweep even with all size bins
+        // enabled. The existing small-card and pressure sweeps stay full.
+        if ms == 3_000 && f.budget > 12 << 30 && gone.len() == 2 {
+            break;
         }
     }
     // The heaps go after the locks: a release may call into the driver.
@@ -871,7 +917,7 @@ pub(crate) fn flush_zeros() {
     if !enabled() || idle && COUNTS.dirty.load(Relaxed) == 0 || want(false) != Want::Zeroed {
         return;
     }
-    let (mut dirty, mut gone) = (Vec::new(), Vec::new());
+    let (mut dirty, mut gone) = (Vec::new(), Deferred::new());
     if idle {
         let card = [&SLABS.0, &UPLOADED.0].into_iter().chain(&OWNED_BINS).chain(&UPLOADED_BINS);
         for slabs in card {
@@ -1205,8 +1251,9 @@ impl Zeroer {
             }
             let taken = {
                 let mut f = lock(&slab.free);
+                let before = f.dirty.bytes;
                 let taken = f.dirty.take_front(left);
-                let bytes: u64 = taken.iter().map(|&(_, l)| l).sum();
+                let bytes = before - f.dirty.bytes;
                 f.zeroing += bytes;
                 slab.counts.dirty.fetch_sub(bytes, Relaxed);
                 left = left.saturating_sub(bytes);
@@ -1565,9 +1612,9 @@ mod tests {
         for at in [0, 2, 4, 6] {
             f.give(at * ALIGN, ALIGN);
         }
-        assert_eq!(f.take_front(2 * ALIGN), [(0, ALIGN), (2 * ALIGN, ALIGN)]);
+        assert_eq!(f.take_front(2 * ALIGN).as_slice(), [(0, ALIGN), (2 * ALIGN, ALIGN)]);
         // One range at least, even past the most.
-        assert_eq!(f.take_front(1), [(4 * ALIGN, ALIGN)]);
+        assert_eq!(f.take_front(1).as_slice(), [(4 * ALIGN, ALIGN)]);
         assert_eq!(f.take_ending_at(6 * ALIGN), None);
         assert_eq!(f.take_ending_at(7 * ALIGN), Some(6 * ALIGN));
         assert_eq!((f.ranges.len(), f.bytes), (0, 0));
@@ -1657,7 +1704,7 @@ mod tests {
             t
         };
         c.dirty.fetch_sub(2 * ALIGN, Relaxed);
-        assert_eq!(taken, [(2 * ALIGN, 2 * ALIGN)]);
+        assert_eq!(taken.as_slice(), [(2 * ALIGN, 2 * ALIGN)]);
         // Being zeroed: not handed out.
         let during = fill(&mut slabs, 1, ALIGN, Want::Any, &mut made).pop().unwrap();
         assert_eq!(during.1, 6 * ALIGN);
@@ -1719,7 +1766,7 @@ mod tests {
         assert_eq!(c.live.load(Relaxed), ALIGN);
         let next = fill(&mut slabs, 1, ALIGN, Want::Any, &mut made).pop().unwrap();
         assert_eq!((next.0, next.1), (2, ALIGN));
-        assert!(slabs.older.iter().all(|w| w.strong_count() == 0));
+        assert!(slabs.older.iter().all(|(w, _)| w.strong_count() == 0));
         drop((second, next));
     }
 
@@ -1739,6 +1786,52 @@ mod tests {
         assert_eq!((big.1, big.2.dirty), (4 * ALIGN, true));
         assert_eq!(lock(&slab.free).dirty.bytes, 0);
         drop((small, big));
+    }
+
+    #[test]
+    fn full_older_heaps_need_no_temporary_holds_until_a_lease_returns() {
+        let c = counts();
+        let mut slabs = Slabs::<u32>::card(c);
+        let mut made = 0;
+        let mut copies = fill(&mut slabs, 8 * 4 + 1, LARGEST, Want::Zeroed, &mut made);
+        assert_eq!(made, 9);
+        let (_, at, mut placed) = copies.remove(1);
+        let lease = placed.take_lease().unwrap();
+        drop(placed);
+        // Losing the shadow alone cannot make the live descriptor's bytes available.
+        // Keep more than one large slot free in heap 9 so its fresh tail
+        // does not tie the exact hole in heap 1 after retirement.
+        let out = slabs.place_with_gone(ALIGN, Want::Any, true, || unreachable!());
+        assert_eq!(out.placed.as_ref().unwrap().0, 9);
+        assert_eq!(out.gone.len(), 1, "only the current heap in collect_dirty");
+        assert!(!out.gone.spilled());
+        assert!(out.dirty.is_empty());
+        drop(lease);
+        let out = slabs.place_with_gone(LARGEST, Want::Zeroed, true, || unreachable!());
+        assert_eq!(out.placed.as_ref().unwrap().0, 9);
+        assert_eq!(out.dirty.len(), 1);
+        let (heap, offset, reused) = slabs.place_with_gone(LARGEST, Want::Any, false, || unreachable!()).placed.unwrap();
+        assert_eq!((heap, offset, reused.dirty), (1, at, true));
+        assert_eq!(slabs.older[0].1.load(Relaxed), 0);
+        assert_eq!((c.dirty.load(Relaxed), c.reserved.load(Relaxed)), (0, 9 * CARD_HEAP));
+    }
+
+    #[test]
+    fn fragmented_zero_batches_preserve_offsets_and_accounting_across_inline_limit() {
+        let mut free = FreeList::default();
+        for i in 0..9 {
+            assert!(free.give(i * 2 * ALIGN, ALIGN));
+        }
+        let first = free.take_front(4 * ALIGN);
+        assert!(!first.spilled());
+        assert_eq!(free.bytes, 5 * ALIGN);
+        let rest = free.take_front(ZERO_BATCH);
+        assert_eq!(free.bytes, 0);
+        assert!(free.ranges.is_empty());
+        assert_eq!(first.len() + rest.len(), 9);
+        for (i, range) in first.iter().chain(&rest).enumerate() {
+            assert_eq!(*range, (i as u64 * 2 * ALIGN, ALIGN));
+        }
     }
 
     #[test]
@@ -1795,6 +1888,10 @@ mod tests {
             let f = crate::cardmem::Figures { budget, system: budget, used: 0 };
             let policy = |used, level, recovery| spare_idle(crate::cardmem::Figures { used, ..f }, false, level, recovery);
             assert_eq!(policy(0, 0, false), (budget <= 12 << 30).then_some((3_000, 90)));
+            assert_eq!(policy(f.target() / 5 * 4, 0, false), Some((3_000, 90)));
+            if budget > 12 << 30 {
+                assert_eq!(policy(f.target() / 5 * 4 - 1, 0, false), None);
+            }
             assert_eq!(policy(0, 1, false), Some((1_000, 30)));
             assert_eq!(policy(f.target(), 0, false), Some((1_000, 30)));
             assert_eq!(policy(budget + 1, 0, false), Some((0, 0)));
@@ -2028,7 +2125,7 @@ mod tests {
         let lease = gone.take_lease().unwrap();
         drop(gone);
         drop(lease);
-        let slab = slabs.older.iter().find_map(Weak::upgrade).unwrap();
+        let slab = slabs.older.iter().find_map(|(w, _)| w.upgrade()).unwrap();
         let (dirty_at, len) = lock(&slab.free).dirty.take_front(u64::MAX)[0];
         assert_eq!((dirty_at, len), (at, ALIGN));
         lock(&slab.free).zeroed(at, ALIGN);
@@ -2116,7 +2213,7 @@ mod tests {
         let (_, _, mut a) = slabs.place(ALIGN, || Some(1)).unwrap();
         let kept = slabs.place(ALIGN, || unreachable!()).unwrap();
         drop(a.take_lease());
-        let (mut dirty, mut gone) = (Vec::new(), Vec::new());
+        let (mut dirty, mut gone) = (Vec::new(), Deferred::new());
         slabs.collect_dirty(&mut dirty, &mut gone);
         assert_eq!((dirty.len(), gone.len()), (1, 0));
         drop((a, dirty));

@@ -472,6 +472,7 @@ fn zero_run(mut bits: u64, n: u32) -> Option<u32> {
     None
 }
 
+#[cfg(test)]
 const CHANGE_RING_CAP: usize = 4096;
 
 #[derive(Default)]
@@ -482,81 +483,90 @@ struct ChangeSlot {
     seq_after: AtomicU64,
 }
 
-pub(crate) struct AtomicChangeRing {
-    slots: Box<[ChangeSlot]>,
+// The writer lock changes twice per event. Keep it and both independently
+// polled sequences on separate lines, away from the immutable slot pointers.
+#[repr(align(64))]
+struct Apart<T>(T);
+
+pub(super) struct AtomicChangeRing {
+    slots: OnceLock<Box<[ChangeSlot]>>,
     mask: usize,
-    write_lock: Mutex<()>,
-    head_seq: AtomicU64,
+    head_seq: Apart<AtomicU64>,
+}
+
+/// A buffer change belongs to both histories. One writer orders the pair,
+/// with the buffer sequence visible first. Readers never take this lock.
+pub(super) struct ChangeRings {
+    writer: Apart<Mutex<()>>,
+    pub(super) all: AtomicChangeRing,
+    pub(super) buffers: AtomicChangeRing,
+}
+
+impl ChangeRings {
+    pub(super) const fn new(cap: usize) -> Self {
+        Self {
+            writer: Apart(Mutex::new(())),
+            all: AtomicChangeRing::new(cap),
+            buffers: AtomicChangeRing::new(cap),
+        }
+    }
+
+    pub(super) fn push(&self, start: u64, end: u64, buffer: bool) -> u64 {
+        // Allocate before taking the lock, and only on the first write.
+        // With v2 off, makers consult the shared log but buffer caches
+        // still need their independent count.
+        let all = self.all.storage();
+        let buffers = (buffer && env_enabled()).then(|| self.buffers.storage());
+        let _writer = self.writer.0.lock().unwrap_or_else(|e| e.into_inner());
+        if buffer {
+            if let Some(slots) = buffers {
+                self.buffers.publish(slots, start, end);
+            } else {
+                self.buffers.head_seq.0.fetch_add(1, SeqCst);
+            }
+        }
+        self.all.publish(all, start, end)
+    }
+
+    #[cfg(test)]
+    pub(super) fn counts(&self) -> (u64, u64) {
+        let _writer = self.writer.0.lock().unwrap_or_else(|e| e.into_inner());
+        (self.all.seq(), self.buffers.seq())
+    }
 }
 
 impl AtomicChangeRing {
-    #[cfg(test)]
-    pub(crate) fn new() -> Self {
-        Self::with_capacity(CHANGE_RING_CAP)
+    const fn new(cap: usize) -> Self {
+        assert!(cap.is_power_of_two());
+        Self { slots: OnceLock::new(), mask: cap - 1, head_seq: Apart(AtomicU64::new(0)) }
     }
 
-    pub(crate) fn with_capacity(min_cap: usize) -> Self {
-        let cap = min_cap.max(CHANGE_RING_CAP).next_power_of_two();
-        Self {
-            slots: (0..cap).map(|_| ChangeSlot::default()).collect(),
-            mask: cap - 1,
-            write_lock: Mutex::new(()),
-            head_seq: AtomicU64::new(0),
-        }
+    fn storage(&self) -> &[ChangeSlot] {
+        self.slots.get_or_init(|| (0..=self.mask).map(|_| ChangeSlot::default()).collect())
     }
 
-    pub(crate) fn push(&self, start: u64, end: u64) -> u64 {
-        self.publish(start, end, None, None)
-    }
-
-    /// Publishes the legacy sequence under the same writer lock as the head.
-    pub(crate) fn push_with_seq(
-        &self,
-        start: u64,
-        end: u64,
-        published: &AtomicU64,
-        buffer: Option<&AtomicU64>,
-    ) {
-        self.publish(start, end, Some(published), buffer);
-    }
-
-    fn publish(
-        &self,
-        start: u64,
-        end: u64,
-        published: Option<&AtomicU64>,
-        buffer: Option<&AtomicU64>,
-    ) -> u64 {
-        let _writer = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(buffer) = buffer {
-            buffer.fetch_add(1, SeqCst);
-        }
-        let seq = self.head_seq.load(Relaxed) + 1;
-        let slot = &self.slots[seq as usize & self.mask];
+    /// Only under ChangeRings::writer. This head is also the stage cursor.
+    /// SeqCst pairs with the framed range checks in stage::invalidate.
+    fn publish(&self, slots: &[ChangeSlot], start: u64, end: u64) -> u64 {
+        let seq = self.head_seq.0.load(Relaxed) + 1;
+        let slot = &slots[seq as usize & self.mask];
         slot.seq_before.store(seq, Relaxed);
         fence(Release);
         slot.start.store(start, Relaxed);
         slot.end.store(end, Relaxed);
         slot.seq_after.store(seq, Release);
-        self.head_seq.store(seq, SeqCst);
-        if let Some(published) = published {
-            published.store(seq, SeqCst);
-        }
+        self.head_seq.0.store(seq, SeqCst);
         seq
     }
 
-    #[cfg(test)]
-    pub(super) fn snapshot<T>(&self, read: impl FnOnce() -> T) -> T {
-        let _writer = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        read()
+    #[inline]
+    pub(super) fn seq(&self) -> u64 {
+        self.head_seq.0.load(SeqCst)
     }
 
-    pub(crate) fn seq(&self) -> u64 {
-        self.head_seq.load(SeqCst)
-    }
-
-    fn read(&self, seq: u64) -> Option<(u64, u64)> {
-        let slot = &self.slots[seq as usize & self.mask];
+    #[inline]
+    fn read(&self, slots: &[ChangeSlot], seq: u64) -> Option<(u64, u64)> {
+        let slot = &slots[seq as usize & self.mask];
         if slot.seq_after.load(Acquire) != seq {
             return None;
         }
@@ -568,28 +578,33 @@ impl AtomicChangeRing {
         (slot.seq_before.load(Relaxed) == seq).then_some((start, end))
     }
 
-    pub(crate) fn met_since(&self, stamp: u64, range: (u64, u64)) -> bool {
-        let head = self.head_seq.load(Acquire);
+    pub(super) fn met_since(&self, stamp: u64, range: (u64, u64), limit: u64) -> bool {
+        let head = self.seq();
         if head <= stamp {
             return false;
         }
-        let cap = self.slots.len() as u64;
-        head - stamp >= cap
+        let Some(slots) = self.slots.get() else { return true };
+        head - stamp > limit.min(slots.len() as u64)
             || (stamp + 1..=head).rev().any(|seq| {
-                self.read(seq)
+                self.read(slots, seq)
                     .is_none_or(|(start, end)| start < range.1 && range.0 < end)
             })
     }
 
-    pub(crate) fn changes_in(&self, after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
+    pub(super) fn changes_in(&self, after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
         if upto <= after {
             return Some(Vec::new());
         }
-        let cap = self.slots.len() as u64;
-        if upto - after >= cap || upto > self.head_seq.load(Acquire) {
+        let head = self.head_seq.0.load(Acquire);
+        if upto > head || head - after > self.mask as u64 + 1 {
             return None;
         }
-        (after + 1..=upto).rev().map(|seq| self.read(seq)).collect()
+        let slots = self.slots.get()?;
+        let mut changes = Vec::with_capacity((upto - after) as usize);
+        for seq in (after + 1..=upto).rev() {
+            changes.push(self.read(slots, seq)?);
+        }
+        Some(changes)
     }
 }
 
@@ -782,13 +797,43 @@ mod tests {
     }
 
     #[test]
+    fn change_readers_keep_a_full_window_while_the_writer_is_locked() {
+        let rings = ChangeRings::new(4);
+        assert_eq!(rings.all.changes_in(0, 0), Some(vec![]));
+        assert!(!rings.all.met_since(0, (0, 1), 0));
+        assert!(rings.all.slots.get().is_none());
+        for i in 0..4 {
+            rings.push(i, i + 1, i % 2 == 0);
+        }
+        {
+            let _writer = rings.writer.0.lock().unwrap();
+            assert_eq!(rings.all.seq(), 4);
+            assert_eq!(rings.buffers.seq(), 2);
+            assert_eq!(rings.all.changes_in(0, 4), Some(vec![(3, 4), (2, 3), (1, 2), (0, 1)]));
+            assert_eq!(rings.all.changes_in(3, 5), None);
+            assert!(!rings.all.met_since(0, (4, 5), 4));
+            assert!(rings.all.met_since(0, (0, 1), 4));
+            if env_enabled() {
+                assert_eq!(rings.buffers.changes_in(0, 2), Some(vec![(2, 3), (0, 1)]));
+            } else {
+                assert!(rings.buffers.slots.get().is_none());
+            }
+        }
+        rings.push(4, 5, false);
+        assert_eq!(rings.all.changes_in(0, 1), None);
+        assert_eq!(rings.all.changes_in(1, 3), Some(vec![(2, 3), (1, 2)]));
+        assert!(rings.all.met_since(0, (5, 6), u64::MAX));
+    }
+
+    #[test]
     fn atomic_change_ring_8thread_no_missed_overlap_and_wrap_conservative() {
-        let ring = AtomicChangeRing::new();
+        let rings = ChangeRings::new(CHANGE_RING_CAP);
+        let ring = &rings.all;
         let stamp = ring.seq();
-        assert!(!ring.met_since(stamp, (0, 8)));
-        assert_eq!(ring.push(0, 8), stamp + 1);
-        assert_eq!(ring.push(16, 24), stamp + 2);
-        assert!(!ring.met_since(stamp, (8, 16)));
+        assert!(!ring.met_since(stamp, (0, 8), u64::MAX));
+        assert_eq!(rings.push(0, 8, false), stamp + 1);
+        assert_eq!(rings.push(16, 24, false), stamp + 2);
+        assert!(!ring.met_since(stamp, (8, 16), u64::MAX));
         assert_eq!(
             ring.changes_in(stamp, stamp + 2),
             Some(vec![(16, 24), (0, 8)])
@@ -797,21 +842,21 @@ mod tests {
         let barrier = Barrier::new(10);
         std::thread::scope(|scope| {
             for writer in 0..2 {
-                let (ring, barrier) = (&ring, &barrier);
+                let (rings, barrier) = (&rings, &barrier);
                 scope.spawn(move || {
                     barrier.wait();
                     for i in 0..CHANGE_RING_CAP as u64 {
                         let start = (i * 2 + writer + 2) * 16;
-                        ring.push(start, start + 8);
+                        rings.push(start, start + 8, true);
                     }
                 });
             }
             for _ in 0..8 {
-                let (ring, barrier) = (&ring, &barrier);
+                let barrier = &barrier;
                 scope.spawn(move || {
                     barrier.wait();
                     for _ in 0..2048 {
-                        assert!(ring.met_since(stamp, (1, 2)));
+                        assert!(ring.met_since(stamp, (1, 2), u64::MAX));
                         let head = ring.seq();
                         if let Some(changes) = ring.changes_in(head - 1, head) {
                             let [(start, end)] = changes[..] else {
@@ -819,31 +864,39 @@ mod tests {
                             };
                             assert_eq!(start % 16, 0);
                             assert_eq!(end, start + 8);
-                            assert!(ring.met_since(head - 1, (start, end)));
+                            assert!(ring.met_since(head - 1, (start, end), u64::MAX));
                         }
                     }
                 });
             }
         });
-        assert!(ring.met_since(stamp, (u64::MAX - 1, u64::MAX)));
+        assert_eq!(rings.counts(), (2 + 2 * CHANGE_RING_CAP as u64, 2 * CHANGE_RING_CAP as u64));
+        if env_enabled() {
+            let head = ring.seq();
+            let after = head - CHANGE_RING_CAP as u64;
+            let shared = ring.changes_in(after, head).unwrap();
+            assert_eq!(rings.buffers.changes_in(after - 2, head - 2), Some(shared));
+        }
+        assert!(ring.met_since(stamp, (u64::MAX - 1, u64::MAX), u64::MAX));
         assert_eq!(ring.changes_in(stamp, ring.seq()), None);
         assert_eq!(ring.changes_in(stamp, stamp + 1), None);
     }
 
     #[test]
     fn atomic_change_ring_with_capacity_retains_streaming_bursts() {
-        let ring = AtomicChangeRing::with_capacity(1 << 14);
+        let rings = ChangeRings::new(1 << 14);
+        let ring = &rings.all;
         let before = ring.seq();
         for i in 0..8192u64 {
             let start = (i + 1) * 64;
-            ring.push(start, start + 32);
+            rings.push(start, start + 32, false);
         }
         let after = ring.seq();
         let changes = ring
             .changes_in(before, after)
             .expect("burst within configured capacity must not overflow");
         assert_eq!(changes.len(), 8192);
-        assert!(!ring.met_since(before, (0, 64)));
-        assert!(ring.met_since(before, (64 * 4000, 64 * 4000 + 4)));
+        assert!(!ring.met_since(before, (0, 64), u64::MAX));
+        assert!(ring.met_since(before, (64 * 4000, 64 * 4000 + 4), u64::MAX));
     }
 }

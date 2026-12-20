@@ -2,19 +2,19 @@
 //! title's own compute passes write most of them; a pass we drop or
 //! translate wrongly leaves whatever the memory held, and a draw of four
 //! billion vertices or a dispatch past the host's limits runs until the
-//! host resets the display driver. So active records are copied and clamped
-//! on the GPU into a device-local scratch buffer, just before execution, by a
-//! compute shader of ours (HLSL compiled by the system's compiler; a 5.1
-//! shader with its root signature inside), leaving the title's argument and
-//! count buffers untouched.
+//! host resets the display driver. For the passes selected by
+//! `draw::State::execute_indirect`, a compute shader copies and bounds active
+//! records on the GPU just before execution, leaving the title's argument
+//! and count buffers untouched. The caller owns shadow resolution, command
+//! signatures and the subsequent title pipeline and descriptor heap bind.
 //!
 //! Each clamp of a recording writes a place of the list's scratch buffer
 //! of its own (`HostList::indirect_slot`), which stays in the common state
 //! as the host copies do: what orders the record's write before the
 //! clamp's read is the title's barrier to execute-indirect, widened to the
 //! clamp's compute read (`crate::barriers` `Read::widen`), and the clamp's
-//! write before the fetch one global barrier after it
-//! (`crate::barriers::Wait::ClampAfter`). The budget's words are touched
+//! write before the fetch one buffer barrier after it
+//! (`crate::barriers::clamp_after`). The budget's words are touched
 //! by atomics only (in the source below), between clamps unordered. The
 //! executions that read the scratch record no barrier of their own.
 //!
@@ -388,6 +388,7 @@ pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
 }
 
 fn make() -> windows::core::Result<Clamp> {
+    let _zone = larp_tracy::zone_fine!("indirect: create clamp pipeline");
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     make_for(device)
 }
@@ -682,9 +683,7 @@ pub(crate) fn bound_split(
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, PART_BYTES as u32, 1);
     let input = ClampInput::new(src, None, spec, split_flags(hash))?;
-    let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(SPLIT_BYTES)?;
-    clamp_into_at(list, c, (&dst, at), budget, input).then_some((dst, at))
+    clamp_into(list, input)
 }
 
 /// Bits of the clamp's `has_count`.
@@ -718,7 +717,7 @@ pub(crate) fn expand_rect_vertices(count: u32) -> u32 {
 /// Records, in `list`, a fast zero-GS compute pass that expands `TOPO(19)`
 /// indirect `DRAW` (`kind == 0`) or `DRAW_INDEXED` (`kind == 1`) argument
 /// records (`3 -> 6` vertices per rectangle) into device-local scratch memory
-/// followed by [`crate::barriers::Wait::ClampAfter`]. Returns the scratch
+/// followed by [`crate::barriers::clamp_after`]. Returns the scratch
 /// buffer, byte offset, and resulting `DRAW` record stride.
 pub(crate) fn expand_rect_draw(
     list: &HostList,
@@ -739,10 +738,8 @@ pub(crate) fn expand_rect_draw(
         return Some((src.0.clone(), src.1, dst_stride));
     }
     let input = ClampInput::new(src, count, spec, how)?;
-    let (c, budget) = (clamp()?, list.budget()?);
-    let dst_bytes = u64::from(dst_stride).checked_mul(u64::from(records))?;
-    let (dst, at) = list.indirect_slot(dst_bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, input).then_some((dst, at, dst_stride))
+    let (dst, at) = clamp_into(list, input)?;
+    Some((dst, at, dst_stride))
 }
 
 /// Why an indirect dispatch of a program with a group base is executed as
@@ -982,18 +979,58 @@ pub(crate) fn bound_guarded(
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, stride, records);
     let input = ClampInput::new(src, count, spec, 0)?;
-    let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(input.bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, input).then_some((dst, at))
+    clamp_into(list, input)
 }
+
+// One immutable lookup for both tables. Hash a prefix to choose a bucket,
+// but compare all 16 bytes before allowing either a split or an exemption.
+// Empty buckets terminate a probe, including for unknown programs.
+const BUCKETS: usize = 256;
+
+const fn bucket(hash: &[u8]) -> usize {
+    let prefix = u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]]);
+    (prefix.wrapping_mul(0x9e37_79b9) >> 24) as usize
+}
+
+static BOUNDS: [(&str, Option<Bound>); BUCKETS] = {
+    assert!(OVER.len() + BOUNDED.len() < BUCKETS);
+    let mut table = [("", None); BUCKETS];
+    let mut i = 0;
+    while i < OVER.len() + BOUNDED.len() {
+        let entry = if i < OVER.len() {
+            (OVER[i], None)
+        } else {
+            let (hash, bound) = BOUNDED[i - OVER.len()];
+            (hash, Some(bound))
+        };
+        assert!(entry.0.len() == 16);
+        let mut at = bucket(entry.0.as_bytes());
+        while !table[at].0.is_empty() {
+            at = (at + 1) % BUCKETS;
+        }
+        table[at] = entry;
+        i += 1;
+    }
+    table
+};
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
 /// made it, and why: every program but those of [`OVER`].
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
-        return None;
+    if hash.len() != 16 {
+        return Some(Bound::Unread);
     }
-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+    let mut at = bucket(hash.as_bytes());
+    loop {
+        let (candidate, bound) = BOUNDS[at];
+        if candidate.is_empty() {
+            return Some(Bound::Unread);
+        }
+        if candidate == hash {
+            return bound;
+        }
+        at = (at + 1) % BUCKETS;
+    }
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
@@ -1012,13 +1049,12 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     // SAFETY: a live D3D12 buffer resource.
     let base = unsafe { src.GetGPUVirtualAddress() };
     let Some((src_gpu, args_offset)) = clamp_address(base, src_offset, bytes) else { return false };
-    if !budget.is_multiple_of(4) {
+    if !valid_root(budget) {
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
     list.note_gpu_work();
-    list.flush_pending_barriers();
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -1047,34 +1083,129 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
 pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
-/// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
-/// the scratch stays common, nothing orders the clamp's write after earlier
-/// work (the title's barrier, widened, orders the record it reads), and one
-/// global barrier orders it before the fetch.
-fn clamp_into_at(
-    list: &HostList,
-    c: &Clamp,
-    dst: (&ID3D12Resource, u64),
-    budget: u64,
-    input: ClampInput,
-) -> bool {
-    list.flush_pending_barriers();
-    if !input.record(c, &list.list, dst, budget) {
-        return false;
+// Sixteen split dispatches or 72 packed rectangle draws. Large requests
+// still reserve their full maximum even if the GPU count turns out small.
+const BATCH_BYTES: u64 = 16 * SPLIT_BYTES;
+const HOT_BYTES: u64 = 64 << 10;
+
+struct Scratch {
+    buffer: ID3D12Resource,
+    gpu: u64,
+    free: std::ops::Range<u64>,
+}
+
+fn take_range(free: &mut std::ops::Range<u64>, bytes: u64) -> Option<u64> {
+    let at = free.start;
+    let end = at.checked_add(bytes)?;
+    if bytes == 0 || !bytes.is_multiple_of(4) || end > free.end {
+        return None;
     }
-    // The clamp's dispatch charges the budget: a primed one, left `COMMON`
-    // at the recording's start, is promoted by it (`crate::bubbles`).
-    list.budget_charged();
+    free.start = end;
+    Some(at)
+}
+
+fn reserve<T>(bytes: u64, batch: bool, mut allocate: impl FnMut(u64) -> Option<T>) -> Option<(T, u64)> {
+    if batch && bytes <= SPLIT_BYTES && let Some(slot) = allocate(BATCH_BYTES) {
+        return Some((slot, BATCH_BYTES));
+    }
+    // If growth failed, the exact request may still fit the old buffer.
+    Some((allocate(bytes)?, bytes))
+}
+
+// The exclusive recorder can move between workers. Reserve the entire
+// range through indirect_slot before caching any of it. Another worker
+// gets a disjoint range, and the list keeps even a replaced buffer alive
+// through execution. A reset/release gives the list a fresh id.
+struct Recording {
+    id: u64,
+    budget: u64,
+    batch: bool,
+    scratch: Option<Scratch>,
+}
+
+thread_local! {
+    static LAST: std::cell::Cell<Option<Recording>> = const { std::cell::Cell::new(None) };
+}
+
+impl Recording {
+    fn take(id: u64) -> Option<Self> {
+        LAST.take().filter(|r| r.id == id)
+    }
+
+    fn slot(&mut self, list: &HostList, bytes: u64, first: bool) -> Option<(ID3D12Resource, u64, u64)> {
+        if let Some(s) = &mut self.scratch
+            && let Some(at) = take_range(&mut s.free, bytes)
+        {
+            return Some((s.buffer.clone(), at, s.gpu + at));
+        }
+
+        let _zone = larp_tracy::zone_fine!("indirect: reserve scratch");
+        // Don't spend a batch on a one-off clamp or on every worker handoff.
+        let ((buffer, at), reserved) = reserve(bytes, !first && self.batch, |n| list.indirect_slot(n))?;
+        // SAFETY: the list owns the whole reservation in this live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let end = at.checked_add(reserved)?;
+        gpu.checked_add(end)?;
+        if !valid_root(gpu) || !at.is_multiple_of(4) {
+            return None;
+        }
+        if reserved > bytes {
+            // Never pin oversized allocations past the idle list pool's trim.
+            // SAFETY: the resource is live and its description is immutable.
+            self.batch = unsafe { buffer.GetDesc() }.Width <= HOT_BYTES;
+            if self.batch {
+                self.scratch = Some(Scratch { buffer: buffer.clone(), gpu, free: at + bytes..end });
+            }
+        }
+        // Use exact reservations near the end of the hot buffer.
+        self.batch &= end <= HOT_BYTES - BATCH_BYTES;
+        Some((buffer, at, gpu + at))
+    }
+}
+
+/// Only reuse addresses and unspent space. Never reuse a previous clamp's
+/// contents, pipeline bindings or UAV-to-indirect dependency.
+fn clamp_into(list: &HostList, input: ClampInput) -> Option<(ID3D12Resource, u64)> {
+    let _zone = larp_tracy::zone_fine!("indirect: clamp");
+    let c = clamp()?;
+    let id = list.id();
+    // No TLS borrow across a host allocation or driver call. Failure
+    // discards the cache, never publishing an uncharged budget as charged.
+    let cached = Recording::take(id);
+    let first = cached.is_none();
+    let mut recording = match cached {
+        Some(r) => r,
+        None => {
+            let _zone = larp_tracy::zone_fine!("indirect: list budget");
+            let budget = list.budget()?;
+            if !valid_root(budget) {
+                return None;
+            }
+            Recording { id, budget, batch: true, scratch: None }
+        }
+    };
+    let (dst, at, gpu) = recording.slot(list, input.output_bytes(), first)?;
+    // note_gpu_work flushes pending title barriers before the dispatch.
     list.note_gpu_work();
-    crate::barriers::clamp_after(list, dst.0);
-    true
+    input.record(c, &list.list, gpu, recording.budget);
+    if first {
+        // Promotion from COMMON to UAV lasts until close. The shader
+        // still charges the same budget with atomics on every dispatch.
+        list.budget_charged();
+    }
+    crate::barriers::clamp_after(list, &dst);
+    LAST.set(Some(recording));
+    Some((dst, at))
+}
+
+fn valid_root(address: u64) -> bool {
+    address != 0 && address.is_multiple_of(4)
 }
 
 /// Keep the root at the base when the shader's 32-bit offset spans the
 /// entire range. Otherwise move the root to the first word.
 fn clamp_address(base: u64, offset: u64, bytes: u64) -> Option<(u64, u32)> {
-    if !base.is_multiple_of(4) {
+    if !valid_root(base) || !offset.is_multiple_of(4) {
         return None;
     }
     let end = offset.checked_add(bytes)?;
@@ -1095,6 +1226,20 @@ struct ClampInput {
 }
 
 impl ClampInput {
+    // Scratch must cover the maximum the shader can write. The GPU count
+    // is unknown while recording. A split expands one record to six and
+    // an indexed rectangle becomes a packed, non-indexed draw.
+    fn output_bytes(&self) -> u64 {
+        let flags = self.constants[4];
+        if flags & IN_PARTS != 0 {
+            SPLIT_BYTES
+        } else if flags & RECT_EXPAND_INDEXED != 0 {
+            u64::from(self.constants[2]) * 16
+        } else {
+            self.bytes
+        }
+    }
+
     fn new(
         (src, offset): (&ID3D12Resource, u64),
         count: Option<(&ID3D12Resource, u64)>,
@@ -1130,16 +1275,9 @@ impl ClampInput {
         self,
         c: &Clamp,
         l: &ID3D12GraphicsCommandList,
-        (dst, at): (&ID3D12Resource, u64),
+        dst_gpu: u64,
         budget: u64,
-    ) -> bool {
-        // SAFETY: a live scratch buffer.
-        let Some(dst_gpu) = (unsafe { dst.GetGPUVirtualAddress() }).checked_add(at) else {
-            return false;
-        };
-        if !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
-            return false;
-        }
+    ) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
         // SAFETY: an open list, our root signature and pipeline, live
@@ -1155,7 +1293,6 @@ impl ClampInput {
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(self.constants[2].div_ceil(RECORDS_PER_GROUP), 1, 1);
         }
-        true
     }
 }
 
@@ -1164,9 +1301,90 @@ mod guarded_tests {
     use super::*;
 
     #[test]
+    fn scratch_covers_every_output_even_with_a_count_buffer() {
+        let input = |kind, stride, records, flags| ClampInput {
+            src_gpu: 0x1000,
+            count_gpu: 0x2000,
+            constants: [kind, stride, records, 0, flags, 0],
+            bytes: validate_layout((kind, stride, records), 0, Some(0)).unwrap(),
+        };
+        assert_eq!(input(2, 12, 1, IN_PARTS | FINAL_GATHER).output_bytes(), SPLIT_BYTES);
+        for count in [0, 1] {
+            for n in [1, 63, 64, 65, PART * RECORDS_PER_GROUP] {
+                let records = u64::from(n);
+                assert_eq!(input(2, 28, n, count).output_bytes(), records * 28);
+                assert_eq!(input(0, 32, n, RECT_EXPAND_DRAW | count).output_bytes(), records * 32);
+                assert_eq!(input(1, 24, n, RECT_EXPAND_INDEXED | count).output_bytes(), records * 16);
+            }
+        }
+    }
+
+    #[test]
+    fn batched_slots_are_disjoint_across_worker_handoffs() {
+        let mut cursor = 0;
+        let mut allocate = |bytes| {
+            let at = cursor;
+            cursor += bytes;
+            Some(at)
+        };
+        let (a, len) = reserve(SPLIT_BYTES, true, &mut allocate).unwrap();
+        let mut first = a..a + len;
+        assert_eq!(take_range(&mut first, SPLIT_BYTES), Some(0));
+        let (b, len) = reserve(16, true, &mut allocate).unwrap();
+        let mut second = b..b + len;
+        assert_eq!(first.end, second.start);
+        for i in 1..16 {
+            assert_eq!(take_range(&mut first, SPLIT_BYTES), Some(i * SPLIT_BYTES));
+        }
+        assert_eq!(take_range(&mut first, 4), None);
+        for i in 0..72 {
+            assert_eq!(take_range(&mut second, 16), Some(b + i * 16));
+        }
+        assert_eq!(take_range(&mut second, 16), None);
+        assert_eq!(cursor, 2 * BATCH_BYTES);
+    }
+
+    #[test]
+    fn failed_or_large_reservations_never_shorten_a_clamp() {
+        let mut requests = Vec::new();
+        let mut limited = |bytes| {
+            requests.push(bytes);
+            (bytes <= SPLIT_BYTES).then_some(128)
+        };
+        assert_eq!(reserve(16, true, &mut limited), Some((128, 16)));
+        assert_eq!(reserve(16, false, &mut limited), Some((128, 16)));
+        assert_eq!(reserve(BATCH_BYTES + 4, true, &mut limited), None);
+        assert_eq!(requests, [BATCH_BYTES, 16, 16, BATCH_BYTES + 4]);
+        assert_eq!(reserve::<()>(12, true, |_| None), None);
+        let mut free = 16..88;
+        for bad in [0, 1, 14, 76, u64::MAX - 3] {
+            assert_eq!(take_range(&mut free, bad), None);
+            assert_eq!(free, 16..88);
+        }
+        assert_eq!(take_range(&mut free, 72), Some(16));
+    }
+
+    #[test]
+    fn charged_budget_is_private_to_the_worker_and_recording() {
+        let id = crate::host::fresh_id();
+        let next = crate::host::fresh_id();
+        LAST.set(Some(Recording { id, budget: 0x4000, batch: true, scratch: None }));
+        std::thread::spawn(move || assert!(Recording::take(id).is_none())).join().unwrap();
+        let hit = Recording::take(id).unwrap();
+        assert_eq!(hit.budget, 0x4000);
+        // A failed setup would leave the cache empty here.
+        assert!(Recording::take(id).is_none());
+        LAST.set(Some(hit));
+        assert!(Recording::take(next).is_none());
+        assert!(Recording::take(id).is_none());
+    }
+
+    #[test]
     fn clamp_roots_rebase_only_ranges_crossing_the_shader_offset_limit() {
         let base = 0x4000;
         let boundary = 1u64 << 32;
+        assert_eq!(clamp_address(0, 4, 12), None);
+        assert_eq!(clamp_address(base, boundary + 2, 4), None);
         assert_eq!(clamp_address(base, boundary - 16, 12), Some((base, 0xfffffff0)));
         assert_eq!(clamp_address(base, boundary - 12, 12), Some((base + boundary - 12, 0)));
         assert_eq!(clamp_address(base, boundary + 4, 4), Some((base + boundary + 4, 0)));
@@ -1359,6 +1577,20 @@ mod tests {
         }
         for hash in ["9a33a94e28209a2f", "unknown"] {
             assert_eq!(active_parts(true, hash, Some([8, 4, 1]), |_| unreachable!()), SPLIT);
+        }
+    }
+
+    #[test]
+    fn indexed_bounds_match_both_tables_and_reject_prefix_collisions() {
+        for &(hash, bound) in BOUNDED {
+            assert_eq!(bounded(hash), Some(bound), "{hash}");
+        }
+        for hash in OVER.iter().copied().chain(BOUNDED.iter().map(|p| p.0)) {
+            let collision = format!("{}!", &hash[..15]);
+            assert_eq!(bounded(&collision), Some(Bound::Unread));
+        }
+        for hash in ["", "71883e40", "df3aef23e6df0b240", "DF3AEF23E6DF0B24"] {
+            assert_eq!(bounded(hash), Some(Bound::Unread));
         }
     }
 
@@ -1598,7 +1830,7 @@ mod tests {
                 (2, PART_BYTES as u32, 1),
                 split_flags("2dc364df5d3278b8"),
             ).unwrap();
-            assert!(input.record(&clamp, &list, (&dst, 0), budget.GetGPUVirtualAddress()));
+            input.record(&clamp, &list, dst.GetGPUVirtualAddress(), budget.GetGPUVirtualAddress());
             list.ResourceBarrier(&[
                 transition(&dst, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 transition(&budget, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -1672,6 +1904,55 @@ mod tests {
         clamp.release();
         copy.release();
         records
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 to read back consecutive clamped records"]
+    fn batched_clamps_preserve_records_across_refill_and_reset() {
+        use crate::hostmem::Pool;
+
+        const N: usize = 18;
+        let host = host().expect("D3D12 host");
+        let (src, data) = host.upload_buffer(Pool::Upload, N as u64 * PART_BYTES).unwrap();
+        let back = host.read_back_buffer(Pool::ReadBack, N as u64 * SPLIT_BYTES).unwrap();
+        let list = host.new_list().unwrap();
+        for round in 0..2 {
+            if round != 0 {
+                list.reset();
+            }
+            let mut slots = Vec::new();
+            for i in 0..N {
+                let groups = PART + 1 + i as u32 + round;
+                // SAFETY: one distinct mapped record, previous submission complete.
+                unsafe { data.cast::<[u32; 3]>().add(i).write_unaligned([groups, 1, 1]) };
+                let slot = bound_split(&list, (&src, i as u64 * PART_BYTES), "test").unwrap();
+                assert_eq!(slot.1, i as u64 * SPLIT_BYTES);
+                slots.push(slot);
+            }
+            list.close();
+            host.execute(&[&list]);
+            let copy = host.new_list().unwrap();
+            for (i, (dst, at)) in slots.iter().enumerate() {
+                // SAFETY: copy each full output after the clamp submission completed.
+                unsafe { copy.list.CopyBufferRegion(&back, i as u64 * SPLIT_BYTES, dst, *at, SPLIT_BYTES) };
+            }
+            copy.note_gpu_work();
+            copy.close();
+            host.execute(&[&copy]);
+            // SAFETY: execute waited for all N copies. No generated work is executed.
+            let records = unsafe {
+                let mut mapped = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut mapped)).unwrap();
+                let data = mapped.cast::<[[[u32; 3]; SPLIT as usize]; N]>().read_unaligned();
+                back.Unmap(0, Some(&D3D12_RANGE::default()));
+                data
+            };
+            for (i, parts) in records.into_iter().enumerate() {
+                assert_eq!(parts, [PART, 1 + i as u32 + round, 0, 0, 0, 0].map(|x| [x, 1, 1]));
+            }
+            copy.release();
+        }
+        list.release();
     }
 
     #[test]

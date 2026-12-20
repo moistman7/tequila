@@ -343,7 +343,7 @@ static GIVEN_FG: AtomicBool = AtomicBool::new(false);
 
 /// Whether the Streamline frame generation state differs from now while on.
 fn fg_stale(wanted: u8) -> bool {
-    wanted != Mode::Off as u8 && crate::streamline::active() && GIVEN_FG.load(Relaxed) != streamline_fg_now()
+    wanted != Mode::Off as u8 && crate::streamline::active() && GIVEN_FG.load(Relaxed) != crate::dlssfg::dlss_wanted()
 }
 
 /// The driver's `minimum_interval_us` for a pacer interval.
@@ -554,8 +554,10 @@ fn unlocker_active() -> bool {
 }
 
 fn sl_sleep_now() -> bool {
-    let running = dlss_running();
-    should_sl_sleep(sl_sleep_policy(), running, running && unlocker_active(), GIVEN_LIMIT_US.load(Relaxed) != 0)
+    let policy = sl_sleep_policy();
+    let limited = GIVEN_LIMIT_US.load(Relaxed) != 0;
+    let running = policy == SlSleep::Auto && !limited && dlss_running();
+    should_sl_sleep(policy, running, running && unlocker_active(), limited)
 }
 
 /// `LARP_REFLEX_CPU_SLEEP`: the driver's sleep while the processor limits
@@ -1505,11 +1507,12 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
 /// [`Frames::pace`] as things stand: the activation, `None` with the mode
 /// off, and whether its ticks sleep.
 fn pace_now(api: &Api) -> (Option<u64>, bool) {
-    let held = sleep_held();
+    let policy = cpu_sleep_policy();
+    let held = policy != CpuSleep::Always && sleep_held();
     let mut frames = frames();
     // [`give`] changes it under this lock.
     let boost = GIVEN.load(Relaxed) == Mode::Boost as u8;
-    let sleeps = frames.pace(api, boost, cpu_sleep_policy(), CPU_BOUND.load(Relaxed), held);
+    let sleeps = frames.pace(api, boost, policy, CPU_BOUND.load(Relaxed), held);
     (frames.tick_activation(), sleeps)
 }
 
@@ -1518,7 +1521,11 @@ fn pace_now(api: &Api) -> (Option<u64>, bool) {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let (activation, sleeps) = match api {
-        Backend::Streamline => (frames().tick_activation(), sl_sleep_now()),
+        Backend::Streamline => {
+            // Release the marker lock before querying the generator and loader.
+            let activation = frames().tick_activation();
+            (activation, sl_sleep_now())
+        }
         Backend::Nvapi(api) => pace_now(api),
     };
     let Some(activation) = activation else { return };

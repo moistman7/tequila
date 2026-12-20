@@ -16,9 +16,8 @@ pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
 
 // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
-// Start from SDR. Leave gamma and HDR calibration at the title's defaults.
+// 0.5.1: the player's display settings stay as they are ([`DISPLAY_KEYS`]).
 const PS5_PRO_PRESET: &[(&str, &str)] = &[
-    ("hdr", "off"),
     ("upscaler", "dlss"),
     ("upscaler_mode", "quality"),
     ("ray_reconstruction", "on"),
@@ -29,9 +28,12 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("motion_blur", "off"),
     ("reflex", "on"),
     ("draw_scale", "100%"),
-    ("bvh_quality", "high"),
+    // 0.5.1: as VODKA and LMB ship it (ultra structures, ray-traced shadows of distant
+    // lights, long shadows below); the guarded options stay off (screen-space sun
+    // shadows 0, VRS, tree tessellation, unclamped volumetrics: larp-hle clamps them).
+    ("bvh_quality", "ultra"),
     ("rt_directional_shadows", "low"),
-    ("rt_lod_light_shadows", "off"),
+    ("rt_lod_light_shadows", "on"),
     ("rt_dynamic_shadows", "on"),
     // Ultra GI produces white outdoor fog (see larp-hle's clamp_gi_ultra).
     ("global_illumination_quality", "high"),
@@ -66,7 +68,7 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("shadow_alpha_shadow_quality", "high"),
     ("shadow_alpha_tinted_shadows", "on"),
     ("shadow_grass_shadows", "high"),
-    ("shadow_long_shadows", "off"),
+    ("shadow_long_shadows", "on"),
     ("shadow_particle_shadows", "on"),
     ("tree_tessellation_enabled", "off"),
     ("vehicle_max_texture_quality", "ultra"),
@@ -338,19 +340,46 @@ fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
     values
 }
 
+/// The screen's settings a preset never changes: HDR on or off and its
+/// calibration, gamma, and the display mode (Tequila 0.5.1).
+const DISPLAY_KEYS: &[&str] = &[
+    "hdr",
+    "hdr_peak_brightness",
+    "hdr_black_level",
+    "hdr_brightness",
+    "hdr_paper_white",
+    "gamma",
+    "display_mode",
+];
+
 fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
     let current = path(data_dir);
-    // A preset is a replacement. Merging could retain duplicate overrides,
-    // HDR calibration, or experimental effects from a different GPU.
-    let after = rewrite("", &ps5_pro_values_for(gpu))?;
     let before = match fs::read(&current) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error).with_context(|| format!("Reading {}", current.display())),
     };
+    // A preset is a replacement. Merging could retain duplicate overrides or
+    // experimental effects from a different GPU. The screen's settings are the
+    // player's and are carried over.
+    let mut values = ps5_pro_values_for(gpu);
+    let kept = parse(&String::from_utf8_lossy(&before));
+    for key in DISPLAY_KEYS {
+        if let Some(value) = kept.get(*key).filter(|value| *value != DEFAULT && valid_display(key, value)) {
+            values.insert((*key).into(), value.clone());
+        }
+    }
+    let after = rewrite("", &values)?;
     atomic_write(&backup_path(data_dir), &before)?;
     atomic_write(&current, after.as_bytes())?;
     Ok(parse(&after))
+}
+
+fn valid_display(key: &str, value: &str) -> bool {
+    SETTINGS
+        .iter()
+        .find(|def| def.key == key && !def.ini_only() && !def.at_launch())
+        .is_some_and(|def| def.choices.iter().any(|choice| choice.text == value))
 }
 
 /// Keys a settings file may carry between PCs: every key the launcher
@@ -380,6 +409,72 @@ pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
     atomic_write(&backup_path(data_dir), &before)?;
     atomic_write(&current, after.as_bytes())?;
     Ok(parse(&after))
+}
+
+/// Keys of the PS5 Pro preset the console presets leave as the player set them:
+/// display, input and upscaler choices, not graphics quality.
+const CONSOLE_KEEPS: &[&str] = &[
+    "upscaler",
+    "frame_generation",
+    "frame_generator",
+    "frame_rate",
+    "first_person",
+    "motion_blur",
+    "reflex",
+    "draw_scale",
+];
+
+/// What Series X keeps above the console on a PC: the finest textures of cars, people
+/// and decals (memory, not GPU time; Series X runs with the 6236 MiB texture pool).
+const SERIES_X_TEXTURES: &[(&str, &str)] = &[
+    ("texture_quality", "high"),
+    ("vehicle_max_texture_quality", "ultra"),
+    ("ped_max_texture_quality", "high"),
+    ("ped_prop_max_texture_quality", "high"),
+    ("decal_quality", "high"),
+];
+
+/// The console presets (Tequila 0.5.1, after VODKA's console profiles and
+/// larp-more-better's `series-s` / `series-x`, GPL-3.0-or-later): every graphics
+/// quality the PS5 Pro preset sets goes back to the title's own default, which the
+/// title picks for the console it runs as, so the three choices differ.
+/// - Series S: DLSS Balanced, no Ray Reconstruction: really asks less of the GPU.
+/// - Series X: DLSS Quality and the finest textures of cars, people and decals.
+///
+/// Merged into the player's file (`save_with_backup`), so the ↺ button restores it.
+fn console_values(console: &str) -> Values {
+    let mut values: Values = PS5_PRO_PRESET
+        .iter()
+        .filter(|(key, _)| !CONSOLE_KEEPS.contains(key))
+        .map(|&(key, _)| (key.into(), DEFAULT.into()))
+        .collect();
+    if console == "series-x" {
+        values.insert("upscaler_mode".into(), "quality".into());
+        values.extend(SERIES_X_TEXTURES.iter().map(|&(key, value)| (key.into(), value.into())));
+    } else {
+        values.insert("upscaler_mode".into(), "balanced".into());
+        values.insert("ray_reconstruction".into(), "off".into());
+    }
+    values
+}
+
+pub fn apply_console_preset(data_dir: &Path, console: &str) -> Result<Values> {
+    ensure!(matches!(console, "series-s" | "series-x"), "Choose a console");
+    save_with_backup(data_dir, &console_values(console))
+}
+
+/// Whether a card with `vram_bytes` of dedicated memory starts on Series X: from
+/// 12 GB-class cards (the same ~11 GiB floor as Ray Reconstruction in the PS5 Pro
+/// preset). Smaller ones start on Series S, whose texture pool (3977 MiB instead
+/// of 6236) leaves an 8-10 GB card room for the rest.
+pub fn series_x_for_vram(vram_bytes: u64) -> bool {
+    vram_bytes >= RR_PRESET_MIN_VRAM_BYTES
+}
+
+/// The dedicated memory of the card the presets go by; 0 when unknown.
+pub fn detected_vram() -> u64 {
+    static VRAM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VRAM.get_or_init(|| detect_gpu().map_or(0, |gpu| gpu.vram_bytes))
 }
 
 /// The values the PS5 Pro preset writes on this PC, as `load` reads them back.
@@ -542,13 +637,42 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn console_presets_reset_quality_and_keep_display_choices() {
+        let values = console_values("series-s");
+        assert_eq!(values["upscaler_mode"], "balanced");
+        assert_eq!(values["ray_reconstruction"], "off");
+        assert_eq!(values["vehicle_max_texture_quality"], DEFAULT);
+        assert_eq!(values["bvh_quality"], DEFAULT);
+        let x = console_values("series-x");
+        assert_eq!(x["upscaler_mode"], "quality");
+        assert_eq!(x["ray_reconstruction"], DEFAULT);
+        assert_eq!(x["vehicle_max_texture_quality"], "ultra");
+        assert_eq!(x["bvh_quality"], DEFAULT);
+        for key in CONSOLE_KEEPS {
+            assert!(!values.contains_key(*key) && !x.contains_key(*key), "{key}");
+        }
+        // Every key and value is one rewrite accepts, and the three presets differ.
+        rewrite("", &values).unwrap();
+        rewrite("", &x).unwrap();
+        assert_ne!(parse(&rewrite("", &x).unwrap()), parse(&rewrite("", &ps5_pro_values()).unwrap()));
+        // Merged into a player's file: quality overrides go, other lines stay.
+        let before = "hdr = on\r\nbvh_quality = ultra\r\nupscaler_mode = quality\r\n";
+        let after = parse(&rewrite(before, &values).unwrap());
+        assert_eq!(after.get("hdr").map(String::as_str), Some("on"));
+        assert_eq!(after.get("upscaler_mode").map(String::as_str), Some("balanced"));
+        assert!(after.get("bvh_quality").is_none_or(|v| v == DEFAULT));
+        assert!(series_x_for_vram(12 << 30) && series_x_for_vram(11 << 30));
+        assert!(!series_x_for_vram(10 << 30) && !series_x_for_vram(8 << 30) && !series_x_for_vram(0));
+    }
+
     use super::*;
 
     #[test]
     fn ps5_pro_preset_matches_title_choices_and_round_trips() {
         let changes = ps5_pro_values();
         assert_eq!(changes.len(), PS5_PRO_PRESET.len(), "duplicate preset key");
-        assert_eq!(changes["hdr"], "off");
+        assert!(!changes.contains_key("hdr"));
         assert_eq!(changes["global_illumination_quality"], "high");
         assert_eq!(changes["timecycle_quality"], "medium");
         assert_eq!(changes["volumetrics_quality"], "medium");
@@ -620,9 +744,15 @@ mod tests {
                 vram_bytes,
             });
             let values = apply_ps5_pro_preset_for(dir, gpu).unwrap();
-            assert_eq!(values, ps5_pro_values_for(gpu));
             assert_eq!(values, load(dir).unwrap());
-            assert_eq!(values["hdr"], "off");
+            // 0.5.1: the player's HDR and its calibration and gamma are kept.
+            assert_eq!(values["hdr"], "on");
+            for key in ["hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "gamma"] {
+                assert!(values.contains_key(key), "{key}");
+            }
+            let mut graphics = values.clone();
+            graphics.retain(|key, _| !DISPLAY_KEYS.contains(&key.as_str()));
+            assert_eq!(graphics, ps5_pro_values_for(gpu));
             assert_eq!(values["upscaler"], backend);
             assert_eq!(values["frame_generator"], backend);
             assert_eq!(values["ray_reconstruction"], rr);
@@ -638,8 +768,6 @@ mod tests {
             let text = read_optional(&path(dir)).unwrap();
             assert_eq!(text.lines().filter_map(entry).count(), values.len());
             for key in [
-                "hdr_",
-                "gamma",
                 "exposure",
                 "neural_rendering",
                 "graphics_quality_preset",
@@ -716,7 +844,9 @@ mod tests {
             vendor_id: VENDOR_NVIDIA,
             vram_bytes: 16 * 1024 * 1024 * 1024,
         });
-        assert_eq!(apply_ps5_pro_preset_for(dir, nv16).unwrap(), ps5_pro_values());
+        let mut expected = ps5_pro_values();
+        expected.insert("hdr".into(), "on".into()); // the player's HDR is kept
+        assert_eq!(apply_ps5_pro_preset_for(dir, nv16).unwrap(), expected);
         assert!(has_settings_backup(dir).unwrap());
         assert_eq!(fs::read(&backup).unwrap(), original.as_bytes());
 
@@ -728,7 +858,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             picture.lines().count() + untested.lines().count(),
-            PS5_PRO_PRESET.len()
+            PS5_PRO_PRESET.len() + 1
         );
         for &(key, value) in PS5_PRO_PRESET {
             let def = SETTINGS.iter().find(|def| def.key == key).unwrap();

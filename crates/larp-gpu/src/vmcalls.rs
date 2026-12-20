@@ -298,15 +298,22 @@ pub(crate) fn aliases_released(opened: usize) {
 pub(crate) struct Entered(#[cfg(feature = "diagnostics")] u8);
 
 #[cfg(feature = "diagnostics")]
+#[inline]
 fn switch_to(p: u8) -> u8 {
     use std::sync::atomic::Ordering::Relaxed;
-    let now = std::time::Instant::now();
     stats::NOW.with(|n| {
         let (was, since) = n.get();
+        if was == p {
+            return was;
+        }
+        let now = std::time::Instant::now();
         if let Some(since) = since
             && was != 0
         {
-            stats::WALL[was as usize].fetch_add((now - since).as_micros() as u64, Relaxed);
+            let us = (now - since).as_micros() as u64;
+            if us != 0 {
+                stats::WALL[was as usize].fetch_add(us, Relaxed);
+            }
         }
         n.set((p, Some(now)));
         was
@@ -314,7 +321,7 @@ fn switch_to(p: u8) -> u8 {
 }
 
 /// The submitting thread enters phase `p` until the result is dropped.
-#[inline]
+#[inline(always)]
 pub(crate) fn enter(p: Phase) -> Entered {
     #[cfg(feature = "diagnostics")]
     {
@@ -336,10 +343,46 @@ pub(crate) fn set(p: Phase) {
     let _ = p;
 }
 
+#[cfg(feature = "diagnostics")]
 impl Drop for Entered {
+    #[inline]
     fn drop(&mut self) {
-        #[cfg(feature = "diagnostics")]
         switch_to(self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(feature = "diagnostics"))]
+    #[test]
+    fn phase_guard_has_no_storage_or_drop_glue() {
+        let guard = enter(Phase::HeapPass);
+        assert_eq!(std::mem::size_of_val(&guard), 0);
+        assert!(!std::mem::needs_drop::<Entered>());
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn nested_phases_preserve_same_phase_timer_and_restore_after_set() {
+        let previous = stats::NOW.get().0;
+        {
+            let _outer = enter(Phase::HeapPass);
+            let started = stats::NOW.get();
+            {
+                let _inner = enter(Phase::HeapPass);
+                assert_eq!(stats::NOW.get(), started);
+            }
+            assert_eq!(stats::NOW.get(), started);
+            {
+                let _inner = enter(Phase::HeapPass);
+                set(Phase::Steps);
+                assert_eq!(stats::NOW.get().0, Phase::Steps as u8);
+            }
+            assert_eq!(stats::NOW.get().0, Phase::HeapPass as u8);
+        }
+        assert_eq!(stats::NOW.get().0, previous);
     }
 }
 

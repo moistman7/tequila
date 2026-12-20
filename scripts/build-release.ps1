@@ -323,7 +323,9 @@ foreach ($source in $rawSources) {
         ($latestInclude -and $raw.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc)) {
         throw "Shader output '$rawPath' is incomplete or stale. Rebuild before packaging."
     }
-    $shaderFiles["raw/$name"] = $raw
+    # 0.5.1: built into tequila.exe (apps/larp/build.rs built_in_raw), not shipped as files: the
+    # 0.4.3 updater refuses any shader-replace/raw/ entry and so the whole update. Still checked
+    # fresh above, as tequila.exe embeds these outputs.
 }
 
 $package = 'tequila-win64'

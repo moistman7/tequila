@@ -319,7 +319,7 @@ fn readback_write_ranges_on_hardware() {
         let before = counts();
         let number = 2 * i as u64 + 1;
         run_writes(host, &queue, &shadow, writes, number, || {
-            assert_eq!(rb.in_air.lock().unwrap().len(), 1);
+            assert_eq!(rb.in_air.load(Relaxed), 1);
             guest.fill(cpu_range, 0x7e)
         });
         check(
@@ -330,7 +330,7 @@ fn readback_write_ranges_on_hardware() {
             [bytes, bytes, 1, 1, 1, 0],
             &mut errors,
         );
-        assert!(rb.in_air.lock().unwrap().is_empty());
+        assert_eq!(rb.in_air.load(Relaxed), 0);
         assert_eq!(rb.sent.load(Relaxed), 1);
         assert_eq!(rb.seq.load(Relaxed), seq + 2);
         // SAFETY: delivery has ended and ptr still owns SIZE guest bytes.
@@ -359,7 +359,7 @@ fn readback_write_ranges_on_hardware() {
     let seq = old_rb.seq.load(Relaxed);
     let mut new = None;
     run_writes(host, &queue, &old, same_list, 7, || {
-        assert_eq!(old_rb.in_air.lock().unwrap().len(), 1);
+        assert_eq!(old_rb.in_air.load(Relaxed), 1);
         guest.release();
         guest.fill(0..SIZE, 0xa5);
         new = Some(guest.create());
@@ -370,7 +370,7 @@ fn readback_write_ranges_on_hardware() {
     assert!(!Arc::ptr_eq(new_rb, old_rb));
     assert_eq!(new_rb.sent.load(Relaxed), 0);
     assert_eq!(new_rb.landed_sent.load(Relaxed), 0);
-    assert!(old_rb.in_air.lock().unwrap().is_empty());
+    assert_eq!(old_rb.in_air.load(Relaxed), 0);
     assert_eq!(old_rb.sent.load(Relaxed), 1);
     assert_eq!(old_rb.landed_sent.load(Relaxed), 0);
     assert_eq!(old_rb.seq.load(Relaxed), seq);

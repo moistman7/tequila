@@ -6,7 +6,6 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -19,7 +18,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated};
-use crate::host::host;
+use crate::host::{FastMap, host};
 
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
@@ -1023,6 +1022,7 @@ impl HostPipeline {
     /// the twin when it is decided by root constants alone and every one
     /// holds its assumed value, else the base. A twin with a constant-view
     /// word is never picked here: see [`super::dual::Twin::capture`].
+    #[inline]
     pub(crate) fn pso_for_roots<'a>(
         &self,
         constants: impl FnMut(u8) -> Option<&'a [u32]>,
@@ -1137,7 +1137,8 @@ impl HostPipeline {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
-        super::blobs::label(format!("{shaders:?}"));
+        let shader_name = format!("{shaders:?}");
+        super::blobs::label(shader_name.clone());
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -1858,7 +1859,7 @@ impl HostPipeline {
                 Err(e) => return rejected("compute", e),
             };
             tracing::trace!(?shaders, "host pipeline: made");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name(&pso, || shader_name.clone());
             let group_base = bound.first().and_then(|stage| {
                 let (param, _) = stage.user_data?;
                 let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
@@ -1885,7 +1886,7 @@ impl HostPipeline {
                 layer_constants,
                 static_data_params: crate::draw::static_data_params(&bound),
                 stages: bound,
-                name: format!("{shaders:?}").into(),
+                name: shader_name.into(),
                 slots: 0,
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
@@ -1940,7 +1941,7 @@ impl HostPipeline {
                 Err(e) => return rejected("mesh", e),
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name(&pso, || shader_name.clone());
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
@@ -1958,7 +1959,7 @@ impl HostPipeline {
                 layer_constants,
                 static_data_params: crate::draw::static_data_params(&bound),
                 stages: bound,
-                name: format!("{shaders:?}").into(),
+                name: shader_name.into(),
                 slots: 0,
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
@@ -2083,7 +2084,7 @@ impl HostPipeline {
             Err(e) => return rejected("graphics", e),
         };
         tracing::trace!(?shaders, "host pipeline: made");
-        crate::host::name(&pso, || format!("{shaders:?}"));
+        crate::host::name(&pso, || shader_name.clone());
         tracing::trace!(
             ?shaders,
             depth = ?g.depth,
@@ -2140,7 +2141,7 @@ impl HostPipeline {
             layer_constants,
             static_data_params: crate::draw::static_data_params(&bound),
             stages: bound,
-            name: format!("{shaders:?}").into(),
+            name: shader_name.into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
             inputs,
             input_ranges,
@@ -2463,7 +2464,7 @@ struct StaticSamplerKey {
     vis: i32,
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Default, Hash, PartialEq, Eq)]
 struct RootKey {
     device: usize,
     flags: i32,
@@ -2477,15 +2478,27 @@ unsafe impl Send for CachedRoot {}
 // SAFETY: as above.
 unsafe impl Sync for CachedRoot {}
 
-static ROOT_CACHE: RwLock<Option<HashMap<RootKey, CachedRoot>>> = RwLock::new(None);
+static ROOT_CACHE: std::sync::LazyLock<RwLock<FastMap<RootKey, CachedRoot>>> =
+    std::sync::LazyLock::new(RwLock::default);
+
+// Reuse only the lookup buffers. No thread-local COM references or
+// borrowed descriptor pointers survive a lookup. Misses move the complete
+// key into the map, where equality still checks every field.
+thread_local! {
+    static ROOT_SCRATCH: std::cell::Cell<RootKey> = std::cell::Cell::default();
+}
 
 fn root_key(
-    device: &ID3D12Device,
+    device: usize,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> RootKey {
-    let params = params
+    let mut key = ROOT_SCRATCH.take();
+    key.device = device;
+    key.flags = flags.0;
+    key.params.clear();
+    key.params.extend(params
         .iter()
         .map(|p| {
             // SAFETY: union arm matches `p.ParameterType`; single-range tables
@@ -2525,9 +2538,9 @@ fn root_key(
                     }
                 }
             }
-        })
-        .collect();
-    let samplers = samplers
+        }));
+    key.samplers.clear();
+    key.samplers.extend(samplers
         .iter()
         .map(|s| StaticSamplerKey {
             filter: s.Filter.0,
@@ -2541,9 +2554,8 @@ fn root_key(
             reg: s.ShaderRegister,
             space: s.RegisterSpace,
             vis: s.ShaderVisibility.0,
-        })
-        .collect();
-    RootKey { device: device.as_raw() as usize, flags: flags.0, params, samplers }
+        }));
+    key
 }
 
 /// The size of a root signature of `params`, in DWORDs: a value of root
@@ -2567,13 +2579,9 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
-    let key = root_key(device, params, samplers, flags);
-    if let Some(cached) = ROOT_CACHE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|map| map.get(&key))
-    {
+    let key = root_key(device.as_raw() as usize, params, samplers, flags);
+    if let Some(cached) = ROOT_CACHE.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        ROOT_SCRATCH.set(key);
         return Ok((cached.0.clone(), cached.1.clone()));
     }
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
@@ -2611,7 +2619,7 @@ fn root_signature(
         (super::roots::get(device, bytes)?, Arc::<[u8]>::from(bytes))
     };
     let mut cache = ROOT_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    let entry = cache.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| CachedRoot(root, bytes));
+    let entry = cache.entry(key).or_insert_with(|| CachedRoot(root, bytes));
     Ok((entry.0.clone(), entry.1.clone()))
 }
 
@@ -3302,6 +3310,24 @@ mod tests {
         assert_eq!(root_param_dwords(&full), larp_shader::emit::ROOT_SIGNATURE_DWORDS);
         let over = [constants(60), descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV), descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV), table(&range)];
         assert!(root_param_dwords(&over) > larp_shader::emit::ROOT_SIGNATURE_DWORDS);
+    }
+
+    #[test]
+    fn root_lookup_reuses_storage_but_clears_previous_layout() {
+        let params = [layer_constants_param(D3D12_SHADER_VISIBILITY_PIXEL)];
+        let samplers = [D3D12_STATIC_SAMPLER_DESC::default()];
+        let key = root_key(1, &params, &samplers, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+        let storage = (key.params.as_ptr(), key.samplers.as_ptr());
+        ROOT_SCRATCH.set(key);
+        let flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        let empty = root_key(2, &[], &[], flags);
+        assert_eq!((empty.device, empty.flags), (2, flags.0));
+        assert!(empty.params.is_empty() && empty.samplers.is_empty());
+        assert_eq!((empty.params.as_ptr(), empty.samplers.as_ptr()), storage);
+        ROOT_SCRATCH.set(empty);
+        let again = root_key(1, &params, &samplers, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+        assert_eq!((again.params.as_ptr(), again.samplers.as_ptr()), storage);
+        assert!(again == root_key(1, &params, &samplers, D3D12_ROOT_SIGNATURE_FLAG_NONE));
     }
 
     #[test]

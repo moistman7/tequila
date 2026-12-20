@@ -24,14 +24,6 @@ pub(crate) const MAX_ROOT_PARAMS: usize = 64;
 pub(crate) const MAX_ROOT_DWORDS: usize = 64;
 pub(crate) const MAX_RTVS: usize = 8;
 
-fn range_mask(base: usize, len: usize) -> u64 {
-    match len {
-        0 => 0,
-        64 => u64::MAX,
-        _ => ((1 << len) - 1) << base,
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct SentPoint {
     param_valid: u64,
@@ -39,7 +31,6 @@ pub(crate) struct SentPoint {
     slot_kinds: [u8; MAX_ROOT_PARAMS],
     slot_values: [u64; MAX_ROOT_PARAMS],
     const_values: [u32; MAX_ROOT_DWORDS],
-    const_valid: u64,
     const_base: [u8; MAX_ROOT_PARAMS],
     const_len: [u8; MAX_ROOT_PARAMS],
     const_cursor: u8,
@@ -52,7 +43,6 @@ impl SentPoint {
         slot_kinds: [0; MAX_ROOT_PARAMS],
         slot_values: [0; MAX_ROOT_PARAMS],
         const_values: [0; MAX_ROOT_DWORDS],
-        const_valid: 0,
         const_base: [0; MAX_ROOT_PARAMS],
         const_len: [0; MAX_ROOT_PARAMS],
         const_cursor: 0,
@@ -61,7 +51,6 @@ impl SentPoint {
     pub(crate) fn clear(&mut self) {
         self.param_valid = 0;
         self.const_alloc = 0;
-        self.const_valid = 0;
         self.const_cursor = 0;
     }
 
@@ -82,23 +71,12 @@ impl SentPoint {
         }
     }
 
-    pub(crate) fn forget(&mut self, param: u32, const_kind: u8) {
+    pub(crate) fn forget(&mut self, param: u32) {
         let p = param as usize;
-        if p < MAX_ROOT_PARAMS && self.param_valid & (1 << p) != 0 {
+        if p < MAX_ROOT_PARAMS {
+            // Keep the slice for reuse. Only whole blocks are accepted,
+            // so validity belongs to the parameter, never individual words.
             self.param_valid &= !(1 << p);
-            if self.slot_kinds[p] == const_kind && self.const_alloc & (1 << p) != 0 {
-                // Keep const_base/const_len allocated so repeated forget + re-set
-                // reuses the same slice instead of advancing const_cursor.
-                self.const_valid &=
-                    !range_mask(self.const_base[p] as usize, self.const_len[p] as usize);
-            }
-        }
-    }
-
-    fn clear_constants(&mut self, p: usize) {
-        if self.const_alloc & (1 << p) != 0 {
-            self.const_valid &=
-                !range_mask(self.const_base[p] as usize, self.const_len[p] as usize);
         }
     }
 
@@ -108,11 +86,8 @@ impl SentPoint {
             return true;
         }
         let bit = 1 << p;
-        if self.param_valid & bit != 0 {
-            if self.slot_kinds[p] == kind && self.slot_values[p] == value {
-                return false;
-            }
-            self.clear_constants(p);
+        if self.param_valid & bit != 0 && self.slot_kinds[p] == kind && self.slot_values[p] == value {
+            return false;
         }
         self.param_valid |= bit;
         self.slot_kinds[p] = kind;
@@ -135,64 +110,34 @@ impl SentPoint {
             return Some((0, len));
         }
         let bit = 1u64 << p;
-        let valid = self.param_valid & bit != 0;
-        let allocated = self.const_alloc & bit != 0;
-        if valid
-            && allocated
-            && self.slot_kinds[p] == const_kind
-            && self.const_len[p] as usize == len
-        {
+        if self.const_alloc & bit != 0 && self.const_len[p] as usize == len {
             let base = self.const_base[p] as usize;
-            let known = self.const_valid >> base;
-            let mut diff = 0u64;
-            for (i, (&old, &value)) in self.const_values[base..base + len]
-                .iter()
-                .zip(values)
-                .enumerate()
-            {
-                if known & (1 << i) == 0 || old != value {
-                    diff |= 1 << i;
-                }
+            if self.param_valid & bit != 0 && self.slot_kinds[p] == const_kind {
+                let old = &mut self.const_values[base..base + len];
+                // Scan only the equal edges. The middle is sent as one
+                // span regardless of how many of its words changed.
+                let mut changes = old.iter().zip(values).enumerate().filter(|(_, (a, b))| a != b);
+                let first = changes.next()?.0;
+                let last = changes.next_back().map_or(first, |(i, _)| i);
+                old[first..=last].copy_from_slice(&values[first..=last]);
+                return Some((first, last - first + 1));
             }
-            if diff == 0 {
-                return None;
+        } else {
+            let base = self.const_cursor as usize;
+            if len > MAX_ROOT_DWORDS - base {
+                self.param_valid &= !bit;
+                return Some((0, len));
             }
-            let first = diff.trailing_zeros() as usize;
-            let last = 63 - diff.leading_zeros() as usize;
-            let count = last - first + 1;
-            self.const_values[base + first..=base + last].copy_from_slice(&values[first..=last]);
-            self.const_valid |= range_mask(base + first, count);
-            return Some((first, count));
+            self.const_cursor = (base + len) as u8;
+            self.const_base[p] = base as u8;
+            self.const_len[p] = len as u8;
+            self.const_alloc |= bit;
         }
-
-        if allocated && self.const_len[p] as usize == len {
-            let base = self.const_base[p] as usize;
-            self.param_valid |= bit;
-            self.slot_kinds[p] = const_kind;
-            self.slot_values[p] = 0;
-            self.const_values[base..base + len].copy_from_slice(values);
-            self.const_valid |= range_mask(base, len);
-            return Some((0, len));
-        }
-
-        if allocated {
-            self.clear_constants(p);
-            self.const_alloc &= !bit;
-        }
-        let base = self.const_cursor as usize;
-        if len > MAX_ROOT_DWORDS - base {
-            self.param_valid &= !bit;
-            return Some((0, len));
-        }
-        self.const_cursor = (base + len) as u8;
-        self.const_base[p] = base as u8;
-        self.const_len[p] = len as u8;
-        self.const_alloc |= bit;
+        let base = self.const_base[p] as usize;
         self.param_valid |= bit;
         self.slot_kinds[p] = const_kind;
         self.slot_values[p] = 0;
         self.const_values[base..base + len].copy_from_slice(values);
-        self.const_valid |= range_mask(base, len);
         Some((0, len))
     }
 }
@@ -342,13 +287,22 @@ impl FastSent {
         self.points[usize::from(compute)].slot(param)
     }
 
+    pub(crate) fn compute_constant(&self, param: u32, kind: u8, word: u32) -> Option<u32> {
+        let point = &self.points[1];
+        let p = param as usize;
+        if point.slot(param)?.0 != kind || point.const_alloc & (1 << p) == 0 || word >= u32::from(point.const_len[p]) {
+            return None;
+        }
+        Some(point.const_values[point.const_base[p] as usize + word as usize])
+    }
+
     #[cfg(test)]
     pub(crate) fn current_cbv(&self, compute: bool, param: u32, cbv_kind: u8) -> Option<u64> {
         self.points[usize::from(compute)].current_cbv(param, cbv_kind)
     }
 
-    pub(crate) fn forget(&mut self, compute: bool, param: u32, const_kind: u8) {
-        self.points[usize::from(compute)].forget(param, const_kind);
+    pub(crate) fn forget(&mut self, compute: bool, param: u32) {
+        self.points[usize::from(compute)].forget(param);
     }
 
     pub(crate) fn check_and_update_slot(
@@ -386,6 +340,59 @@ impl FastSent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_spans_match_every_pair_of_changed_edges() {
+        let mut point = SentPoint::EMPTY;
+        let mut words = [0; MAX_ROOT_DWORDS];
+        for len in [1, 2, 3, 7, 16, 31, 32, 63, 64] {
+            point.clear();
+            assert_eq!(point.check_and_update_constants(63, 5, &words[..len]), Some((0, len)));
+            for first in 0..len {
+                for last in first..len {
+                    words[first] ^= u32::MAX;
+                    words[last] ^= 1;
+                    assert_eq!(
+                        point.check_and_update_constants(63, 5, &words[..len]),
+                        Some((first, last - first + 1))
+                    );
+                    assert_eq!(point.check_and_update_constants(63, 5, &words[..len]), None);
+                    assert_eq!(&point.const_values[..len], &words[..len]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn constant_storage_survives_forget_but_never_claims_stale_words() {
+        let mut sent = FastSent::new();
+        let (constants, table) = (5, 4);
+        assert_eq!(sent.check_and_update_constants(true, 0, constants, &[9; 60]), Some((0, 60)));
+        let words = [3, 0, 5, 6];
+        for _ in 0..4 {
+            assert_eq!(sent.check_and_update_constants(true, 63, constants, &words), Some((0, 4)));
+            assert_eq!(sent.compute_constant(63, constants, 1), Some(0));
+            assert_eq!(sent.compute_constant(63, constants, 3), Some(6));
+            assert_eq!(sent.compute_constant(63, constants, 4), None);
+            assert_eq!(sent.compute_constant(64, constants, 0), None);
+            assert!(sent.check_and_update_slot(true, 63, table, 0));
+            assert_eq!(sent.compute_constant(63, constants, 1), None);
+            assert_eq!(sent.check_and_update_constants(true, 63, constants, &words), Some((0, 4)));
+            sent.forget(true, 63);
+            assert_eq!(sent.compute_constant(63, constants, 1), None);
+            assert_eq!(sent.check_and_update_constants(true, 0, constants, &[9; 60]), None);
+        }
+        // No space for a different length. The old value cannot be a hit
+        // when the original size returns, even though the storage fits.
+        assert_eq!(sent.check_and_update_constants(true, 63, constants, &words), Some((0, 4)));
+        assert_eq!(sent.check_and_update_constants(true, 63, constants, &[0; 5]), Some((0, 5)));
+        assert_eq!(sent.compute_constant(63, constants, 1), None);
+        assert_eq!(sent.check_and_update_constants(true, 63, constants, &words), Some((0, 4)));
+        sent.begin(false);
+        assert_eq!(sent.compute_constant(63, constants, 1), Some(0));
+        sent.begin(true);
+        assert_eq!(sent.compute_constant(63, constants, 1), None);
+    }
 
     #[test]
     fn fast_sent_dedups_slots_and_partial_constants_zero_alloc() {
@@ -429,7 +436,7 @@ mod tests {
         );
         // Repeated forget + re-set reuses the allocated constant slice without exhausting const_cursor.
         for _ in 0..32 {
-            sent.forget(false, 4, constants);
+            sent.forget(false, 4);
             assert_eq!(
                 sent.check_and_update_constants(false, 4, constants, &words),
                 Some((0, 6))
@@ -439,7 +446,7 @@ mod tests {
                 None
             );
         }
-        sent.forget(false, 1, constants);
+        sent.forget(false, 1);
         assert!(sent.check_and_update_slot(false, 1, cbv, 256));
 
         let rt_a = OmTargetKey {

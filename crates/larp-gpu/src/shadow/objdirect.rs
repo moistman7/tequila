@@ -30,7 +30,7 @@
 //! architectures keep the `SeqCst` fence.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use super::{OWNED_SENDS, Shadow};
 
@@ -46,29 +46,59 @@ pub(super) struct Direct {
     /// newest write in place.
     marks: [AtomicU64; 2],
     /// Held while bytes are written in place (and by the check), so two
-    /// closes write in turn. Taken with `OWNED_SENDS` held, in that order only.
+    /// closes write in turn. When both are held, take `OWNED_SENDS` first.
     lock: Mutex<()>,
+    #[cfg(feature = "diagnostics")]
+    watched: std::sync::atomic::AtomicBool,
 }
 
 impl Direct {
     pub(super) fn new(map: *mut u8) -> Direct {
-        Direct { map: map as usize, marks: [AtomicU64::new(0), AtomicU64::new(0)], lock: Mutex::new(()) }
+        Direct {
+            map: map as usize,
+            marks: [AtomicU64::new(0), AtomicU64::new(0)],
+            lock: Mutex::new(()),
+            #[cfg(feature = "diagnostics")]
+            watched: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
-    /// Called under OWNED_SENDS. A queued fallback must also take this
-    /// lock before reading, so it cannot pass an unfinished first write.
+    /// A queued fallback takes this under OWNED_SENDS before reading.
+    /// A contended direct writer waits here with OWNED_SENDS released.
     pub(super) fn lock(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn reserve(&self, finished: u64, cut: u64, post_cut: bool) -> Option<MutexGuard<'_, ()>> {
-        if post_cut
-            || !crate::heapfeed::direct_may_write(self.marks[0].load(Relaxed), self.marks[1].load(Relaxed), finished, cut)
-        {
-            return None;
+    // Never wait for title reads while holding up unrelated sends or a cut.
+    // A busy writer has not granted us a reservation or an epoch yet.
+    fn try_write(&self) -> Option<MutexGuard<'_, ()>> {
+        match self.lock.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
         }
-        self.marks[1].fetch_max(cut + 1, Relaxed);
-        Some(self.lock())
+    }
+
+    /// Under OWNED_SENDS and the writer lock. Execution and completion
+    /// can advance independently, but all mark changes require OWNED_SENDS.
+    /// Give a transient collision one fresh snapshot before staging. A
+    /// pending copy cannot be taken while we hold the lock.
+    fn reserve_now(&self, mut snapshot: impl FnMut() -> (u64, u64, bool)) -> bool {
+        let copy = self.marks[0].load(Relaxed);
+        if copy == PENDING {
+            return false;
+        }
+        let direct = self.marks[1].load(Relaxed);
+        for _ in 0..2 {
+            let (finished, cut, post_cut) = snapshot();
+            if !post_cut && crate::heapfeed::direct_may_write(copy, direct, finished, cut) {
+                if direct <= cut {
+                    self.marks[1].store(cut + 1, Relaxed);
+                }
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -110,24 +140,41 @@ pub(super) struct Write<'a> {
 pub(super) fn begin(shadow: &Arc<Shadow>, why: crate::bufobj::Sent) -> Option<Write<'_>> {
     let direct = shadow.object_direct.as_deref()?;
     let object = shadow.uploaded.as_deref()?;
-    let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    let (finished, cut) = (crate::host::finished(), crate::heapfeed::direct_cut());
-    let Some(writing) = direct.reserve(finished, cut, crate::heapfeed::post_cut()) else {
-        if matches!(why, crate::bufobj::Sent::Close) {
-            COUNTS[2].fetch_add(1, Relaxed);
-            COUNTS[3].fetch_add(shadow.len, Relaxed);
+    loop {
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(writing) = direct.try_write() else {
+            drop(sends);
+            // Wait without either global lock. Never reacquire OWNED_SENDS
+            // holding the writer lock: queued snapshots take them in order.
+            drop(direct.lock());
+            continue;
+        };
+        if !direct.reserve_now(|| {
+            let cut = crate::heapfeed::direct_cut();
+            let post_cut = crate::heapfeed::post_cut();
+            (crate::host::finished(), cut, post_cut)
+        }) {
+            drop(writing);
+            drop(sends);
+            if matches!(why, crate::bufobj::Sent::Close) {
+                COUNTS[2].fetch_add(1, Relaxed);
+                COUNTS[3].fetch_add(shadow.len, Relaxed);
+            }
+            return None;
         }
-        return None;
-    };
-    let epoch = crate::heapfeed::direct_write_enter(1);
-    Some(Write { shadow, object, direct, why, _writing: writing, epoch })
+        let epoch = crate::heapfeed::direct_write_enter(1);
+        return Some(Write { shadow, object, direct, why, _writing: writing, epoch });
+    }
 }
 
 impl Write<'_> {
     /// No table or send lock is held over the title read.
     pub(super) fn finish(self) {
         #[cfg(feature = "diagnostics")]
-        check::written(self.shadow);
+        if !self.direct.watched.load(Relaxed) {
+            check::written(self.shadow);
+            self.direct.watched.store(true, Relaxed);
+        }
         // SAFETY: the copy is mapped whole and held alive by shadow.
         // The per-copy lock excludes any overlapping writes.
         let into = unsafe { std::slice::from_raw_parts_mut(self.direct.map as *mut u8, self.shadow.len as usize) };
@@ -161,8 +208,8 @@ pub(crate) mod check {
     /// Copies written in place checked a submission at most.
     pub(crate) const EACH: usize = 16;
 
-    /// The copies written in place so far, by address.
-    static COPIES: Mutex<Vec<(usize, Weak<Shadow>)>> = Mutex::new(Vec::new());
+    /// Registered once per mapping under its writer lock.
+    static COPIES: Mutex<Vec<Weak<Shadow>>> = Mutex::new(Vec::new());
     static NEXT: AtomicU64 = AtomicU64::new(0);
     /// Since the last line: re-checked, passed over (a lock open, left, or an
     /// upload pending); direct copies are never read back over PCIe.
@@ -170,25 +217,24 @@ pub(crate) mod check {
 
     /// `shadow` was written in place: watched from now on.
     pub(super) fn written(shadow: &Arc<Shadow>) {
-        let at = Arc::as_ptr(shadow) as usize;
         let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
-        if !copies.iter().any(|(a, w)| *a == at && w.strong_count() > 0) {
-            copies.retain(|(_, w)| w.strong_count() > 0);
-            copies.push((at, Arc::downgrade(shadow)));
+        if copies.len() == copies.capacity() {
+            copies.retain(|w| w.strong_count() > 0);
         }
+        copies.push(Arc::downgrade(shadow));
     }
 
     /// At a submission: the next copies' guard conditions re-checked. The
     /// card's bytes are deliberately NOT read: write-combined card memory
     /// must never be read back over PCIe ([`super`]).
     pub(crate) fn sweep() {
-        let picked: Vec<Arc<Shadow>> = {
+        let picked: smallvec::SmallVec<[Arc<Shadow>; EACH]> = {
             let copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
             if copies.is_empty() {
                 return;
             }
             let from = NEXT.fetch_add(EACH as u64, Relaxed) as usize;
-            (0..EACH.min(copies.len())).filter_map(|k| copies[(from + k) % copies.len()].1.upgrade()).collect()
+            (0..EACH.min(copies.len())).filter_map(|k| copies[(from + k) % copies.len()].upgrade()).collect()
         };
         let finished = crate::host::finished();
         for copy in picked {
@@ -259,28 +305,73 @@ mod tests {
     fn mapped_first_write_serializes_closes_and_marks_the_next_cut() {
         let mut byte = 0u8;
         let direct = Direct::new(&raw mut byte);
-        let first = direct.reserve(8, 10, false).expect("the new mapping has no pending copies");
+        let first = direct.try_write().unwrap();
+        assert!(direct.reserve_now(|| (8, 10, false)));
         assert_eq!(direct.marks[1].load(Relaxed), 11);
-        assert!(direct.lock.try_lock().is_err());
+        assert!(direct.try_write().is_none());
         drop(first);
         // A later close before the cut can replace the same bytes. Once
         // the cut has seen them, the GPU must finish before the next one.
-        assert!(direct.reserve(8, 10, false).is_some());
-        assert!(direct.reserve(10, 11, false).is_none());
-        assert!(direct.reserve(11, 11, false).is_some());
+        let _writer = direct.try_write().unwrap();
+        assert!(direct.reserve_now(|| (8, 10, false)));
+        assert!(!direct.reserve_now(|| (10, 11, false)));
+        assert!(direct.reserve_now(|| (11, 11, false)));
         assert_eq!(direct.marks[1].load(Relaxed), 12);
+    }
+
+    #[test]
+    fn contended_writer_cannot_reuse_a_pre_cut_decision() {
+        let mut byte = 0u8;
+        let direct = Direct::new(&raw mut byte);
+        let first = direct.try_write().unwrap();
+        assert!(direct.reserve_now(|| (5, 5, false)));
+        let busy = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(direct.try_write().is_none());
+                busy.wait();
+                drop(direct.lock());
+                let _writer = direct.try_write().unwrap();
+                assert!(!direct.reserve_now(|| (5, 6, false)));
+                assert_eq!(direct.marks[1].load(Relaxed), 6);
+            });
+            busy.wait();
+            drop(first);
+        });
+    }
+
+    #[test]
+    fn transient_collision_rechecks_every_guard_before_writing() {
+        let mut byte = 0u8;
+        let direct = Direct::new(&raw mut byte);
+        let _writer = direct.try_write().unwrap();
+        direct.marks[0].store(PENDING, Relaxed);
+        assert!(!direct.reserve_now(|| unreachable!("pending under the send lock")));
+        direct.marks[0].store(7, Relaxed);
+        let mut progress = [(6, 7, false), (7, 7, false)].into_iter();
+        assert!(direct.reserve_now(|| progress.next().unwrap()));
+        assert_eq!(direct.marks[1].load(Relaxed), 8);
+        for second in [(7, 8, false), (8, 9, true)] {
+            let mut progress = [(7, 8, true), second].into_iter();
+            assert!(!direct.reserve_now(|| progress.next().unwrap()));
+            assert_eq!(direct.marks[1].load(Relaxed), 8);
+        }
+        let mut progress = [(8, 9, true), (8, 9, false)].into_iter();
+        assert!(direct.reserve_now(|| progress.next().unwrap()));
+        assert_eq!(direct.marks[1].load(Relaxed), 10);
     }
 
     #[test]
     fn mapped_first_write_falls_back_across_a_cut_or_queued_copy() {
         let mut byte = 0u8;
         let direct = Direct::new(&raw mut byte);
-        assert!(direct.reserve(4, 5, true).is_none());
+        let _writer = direct.try_write().unwrap();
+        assert!(!direct.reserve_now(|| (4, 5, true)));
         direct.marks[0].store(PENDING, Relaxed);
-        assert!(direct.reserve(5, 5, false).is_none());
+        assert!(!direct.reserve_now(|| (5, 5, false)));
         direct.marks[0].store(6, Relaxed);
-        assert!(direct.reserve(5, 6, false).is_none());
+        assert!(!direct.reserve_now(|| (5, 6, false)));
         assert_eq!(direct.marks[1].load(Relaxed), 0);
-        assert!(direct.reserve(6, 6, false).is_some());
+        assert!(direct.reserve_now(|| (6, 6, false)));
     }
 }

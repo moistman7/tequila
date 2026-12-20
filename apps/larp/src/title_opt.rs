@@ -106,6 +106,9 @@ unsafe extern "win64" fn scan(scheduler: *mut u8) -> u64 {
                         Err(actual) => {
                             #[cfg(test)]
                             CAS_RETRIES.fetch_add(1, Ordering::Relaxed);
+                            // Match the job pop hook. Only contested retries
+                            // pause, never a successful pop or empty scan.
+                            std::hint::spin_loop();
                             cursor = actual;
                         }
                     }
@@ -114,6 +117,7 @@ unsafe extern "win64" fn scan(scheduler: *mut u8) -> u64 {
                 } else {
                     #[cfg(test)]
                     AHEAD_RETRIES.fetch_add(1, Ordering::Relaxed);
+                    std::hint::spin_loop();
                     cursor = read.load(Ordering::Relaxed);
                 }
             }
@@ -357,6 +361,13 @@ mod tests {
         let i = cursor as usize & (RING_SIZE - 1);
         queue[1 + i / 2] |= u64::from(sequence) << ((i % 2) * 32);
         queue[VALUE_OFFSET / 8 + i] = value;
+    }
+
+    #[test]
+    fn native_scan_drains_wrapped_ring_once_per_item() {
+        let ring = concurrent_ring(scan);
+        let end = (u32::MAX - 617).wrapping_add(65_536);
+        assert_eq!(ring[0], u64::from(end) | (u64::from(end) << 32));
     }
 
     fn concurrent_ring(scan: Scan) -> Vec<u64> {
@@ -1128,8 +1139,7 @@ impl PsoCache {
     }
 
     #[inline(always)]
-    fn lookup(&mut self, key: &PsoKey) -> usize {
-        let set_idx = key.set_index();
+    fn lookup(&mut self, set_idx: usize, key: &PsoKey) -> usize {
         let set = &self.sets[set_idx];
         if key.matches(&set[0]) {
             self.lru[set_idx] = 1;
@@ -1143,8 +1153,7 @@ impl PsoCache {
     }
 
     #[inline(always)]
-    fn insert(&mut self, key: &PsoKey, pso: usize) {
-        let set_idx = key.set_index();
+    fn insert(&mut self, set_idx: usize, key: &PsoKey, pso: usize) {
         let way = if key.matches(&self.sets[set_idx][0]) {
             0
         } else if key.matches(&self.sets[set_idx][1]) {
@@ -1349,7 +1358,10 @@ where
         return orig(desc, sync_compile);
     };
 
-    let hit = cache.try_with_cache(|c| c.lookup(&key)).unwrap_or(0);
+    // The validated key fixes the set even if orig re-enters the hook.
+    // Choose the replacement way only on return, after revalidation.
+    let set = key.set_index();
+    let hit = cache.try_with_cache(|c| c.lookup(set, &key)).unwrap_or(0);
     if hit != 0 {
         // Recheck generation after hit so a concurrent teardown entry invalidates before return.
         if load_pso_gen(pso_gen) == gen_before {
@@ -1381,7 +1393,7 @@ where
             && let Some(key_after) = (unsafe { tables.extract_key(desc, gen_after) })
             && key_after == key
         {
-            let _ = cache.try_with_cache(|c| c.insert(&key, pso));
+            let _ = cache.try_with_cache(|c| c.insert(set, &key, pso));
         }
     }
     pso

@@ -134,6 +134,8 @@ export default {
   "PC Setup": "PC 설정",
   "PS5 Pro Preset": "PS5 Pro 프리셋",
   "PS5 Pro Preset applied (previous settings backed up to settings-old.ini)": "PS5 Pro 프리셋 적용됨 (이전 설정은 settings-old.ini에 백업됨)",
+  "Series S Preset applied (previous settings backed up to settings-old.ini)": "Series S 프리셋 적용됨 (이전 설정은 settings-old.ini에 백업됨)",
+  "Series X Preset applied (previous settings backed up to settings-old.ini)": "Series X 프리셋 적용됨 (이전 설정은 settings-old.ini에 백업됨)",
   "Path to tequila.exe": "tequila.exe 경로",
   "Pause Menu": "일시정지 메뉴",
   "Performance Overlay": "성능 오버레이",

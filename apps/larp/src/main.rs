@@ -256,9 +256,12 @@ enum Console {
     SeriesS,
 }
 
+include!(concat!(env!("OUT_DIR"), "/raw_shadow_programs.rs"));
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
+    larp_gpu::shader_replace::set_built_in_raw(RAW_SHADOW_PROGRAMS);
     larp_core::logging::init();
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {

@@ -120,7 +120,7 @@ fn trim_idle() {
     let mut copy = pass.copy.lock().unwrap_or_else(|e| e.into_inner());
     // A request stores its frame before taking the lock: one under way keeps it.
     if idle_since(LAST_REQUEST.load(Relaxed), crate::frame::current())
-        && let Some((target, _)) = copy.take()
+        && let Some(target) = copy.take()
     {
         drop(copy);
         // Recorded lists hold their own references.
@@ -546,6 +546,14 @@ fn source(mode: Mode, hdr: bool, tile_opt_in: bool) -> String {
     )
 }
 
+// The scratch texture's dimensions and format are immutable. Keep them with
+// the owning reference so a cache hit needs no GetDesc under the mutex.
+struct Scratch {
+    texture: ID3D12Resource,
+    shape: (u64, u32, DXGI_FORMAT),
+    checked: Mode,
+}
+
 /// What the pass records with: the heap of its views, the root signature,
 /// pipelines for `(RCAS|CAS|NIS) x (SDR|HDR)`, and our scratch texture.
 struct Pass {
@@ -560,7 +568,7 @@ struct Pass {
     // Lazy so a sampler/signature failure affects only NIS, never RCAS replay.
     nis_root: OnceLock<windows::core::Result<ID3D12RootSignature>>,
     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 6],
-    copy: Mutex<Option<(ID3D12Resource, Mode)>>,
+    copy: Mutex<Option<Scratch>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -739,17 +747,16 @@ impl Pass {
             give_up(mode, format!("the output is no plain 2D texture ({desc:?})"));
             return None;
         }
-        if let Some((c, checked)) = copy.as_mut() {
-            // SAFETY: a live resource.
-            let d = unsafe { c.GetDesc() };
-            if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
+        let shape = (desc.Width, desc.Height, desc.Format);
+        if let Some(c) = copy.as_mut() {
+            if c.shape == shape {
                 // Revalidate on live filter changes without reallocating the scratch texture.
-                if *checked != mode && !usable_for(device, desc.Format, mode) {
+                if c.checked != mode && !usable_for(device, desc.Format, mode) {
                     give_up(mode, format!("unsupported output format {}", desc.Format.0));
                     return None;
                 }
-                *checked = mode;
-                return Some(c.clone());
+                c.checked = mode;
+                return Some(c.texture.clone());
             }
         }
         if !usable_for(device, desc.Format, mode) {
@@ -795,7 +802,9 @@ impl Pass {
             "sharpening: {} on the upscaled picture; scratch target made",
             mode.label(),
         );
-        *copy = Some((made.clone(), mode));
+        let old = copy.replace(Scratch { texture: made.clone(), shape, checked: mode });
+        drop(copy);
+        drop(old);
         Some(made)
     }
 }

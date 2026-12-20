@@ -420,9 +420,12 @@ static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// the pool.
 /// `casts`: the formats a texture's host copy is made castable to.
 pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) {
+    if crate::cardmem::alias_disabled() {
+        return;
+    }
     let Some((placement, range)) = pool_at(address) else { return };
     let mut g = state();
-    if end > range.1 || pool_at(address) != Some((placement, range)) {
+    if crate::cardmem::alias_disabled() || end > range.1 || pool_at(address) != Some((placement, range)) {
         return;
     }
     let member = Member { object, placement, layout: None, end, desc, casts };
@@ -431,6 +434,17 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
 
 /// Resource::drop calls us before descriptor::forget invalidates the views.
 pub(crate) fn gone(object: usize, address: usize) {
+    if crate::cardmem::alias_disabled() {
+        // Only a permanently disabled pool can take this path. It never
+        // published a layout. Discard any pre-decision registrations
+        // once, then avoid STATE on every resource destruction.
+        static CLEARED: std::sync::Once = std::sync::Once::new();
+        CLEARED.call_once(|| {
+            let early = state().take();
+            drop(early);
+        });
+        return;
+    }
     let id = state().as_mut().and_then(|s| s.remove_member(object, address));
     let Some(id) = id.filter(|_| let_go()) else { return };
     // Never take the view table lock under STATE.
@@ -509,6 +523,9 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 }
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
+    if crate::cardmem::alias_disabled() {
+        return None;
+    }
     let (placement, range) = pool_at(address)?;
     if !crate::cardmem::share_pool() {
         return None;

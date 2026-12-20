@@ -470,6 +470,18 @@ mod tests {
     }
 
     #[test]
+    fn p11_only_inherits_its_waiting_consumers_cost_until_release() {
+        assert_eq!(p11_producer_weight(5_000, 9_000, false), 9_000);
+        assert_eq!(p11_producer_weight(5_000, 9_000, true), 5_000);
+        assert_eq!(p11_producer_weight(9_000, 5_000, false), 9_000);
+        let mut out = [0; 3];
+        // Only the producer is now ready. B stays blocked at zero weight.
+        let tasks = [(1, 7_000, 0), (2, p11_producer_weight(2_000, 8_000, false), 1), (3, 0, 2)];
+        assert_eq!(lpt_schedule_wave(&tasks, LptMode::Dynamic, 1, &mut out), 1);
+        assert_eq!(out, [2, 1, 3]);
+    }
+
+    #[test]
     fn bounded_wave_matches_stable_heavy_sort_across_the_full_ring() {
         let tasks: Vec<_> = (0..128).map(|i| (i, ((i * 13) % 17) as u32 * 500, i as u8)).collect();
         for limit in [0, 1, 4, 7, 128] {
@@ -500,8 +512,11 @@ mod tests {
         }
         assert!(ema <= 4_050 && ema >= 4_000);
 
-        // Extreme spike is clamped to 50 ms before blending.
-        assert_eq!(ema_blend(8_000, u32::MAX), 29_000);
+        // A clipped wall-time sample uses ordinary smoothing. One hitch
+        // must not make an 8 ms phase outrank a sustained 15 ms phase.
+        for spike in [78_800, 220_700, 279_600, u32::MAX] {
+            assert_eq!(ema_blend(8_000, spike), 13_250);
+        }
         assert_eq!(ema_blend(2_000, 3_999), 2_249);
         let burst = ema_blend(400, 8_000);
         assert!(burst >= DYN_HEAVY_US);
@@ -866,6 +881,50 @@ mod tests {
         d.finish_hoisted();
         d.finish_hoisted();
         assert_eq!(d.active(), 0);
+    }
+
+    #[test]
+    fn tail_pick_matches_fifo_ties_and_remaining_max_for_every_readiness_mask() {
+        let weights = [800, 7_000, 1_200, 7_000, 4_000, 0, 9_000];
+        for mask in 0..1usize << weights.len() {
+            let mut tail = TailPick::default();
+            for (i, &weight) in weights.iter().enumerate() {
+                tail.consider(i + 1, 100 + i, mask & (1 << i) != 0, weight);
+            }
+            let best = weights.iter().enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, &w)| w).max().unwrap_or(0);
+            let winner = (0..weights.len()).find(|&i| best > 0 && weights[i] == best && mask & (1 << i) != 0);
+            assert_eq!(tail.weight, best);
+            assert_eq!(tail.index, winner.map_or(0, |i| i + 1));
+            assert_eq!(tail.phase, winner.map_or(0, |i| i + 100));
+            for head in [500, 12_000] {
+                for picked in 0..=weights.len() {
+                    let actual = std::iter::once(head).chain(weights).enumerate()
+                        .filter(|&(i, _)| i != picked)
+                        .map(|(_, w)| w).max().unwrap();
+                    let bound = tail.remaining_bound(picked, head);
+                    if picked == 0 || picked == tail.index {
+                        assert_eq!(bound, actual);
+                    } else {
+                        // Lighting may redirect a hoist to a lighter producer.
+                        assert!(bound >= actual);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotating_the_only_heavy_task_allows_fast_fifo_pops() {
+        let mut tail = TailPick::default();
+        for i in 1..120 {
+            tail.consider(i, i, true, if i == 119 { 24_000 } else { 700 });
+        }
+        assert_eq!(tail.index, 119);
+        assert!(tail.remaining_bound(tail.index, 900) < DYN_HEAVY_US);
+        // A blocked old head stays queued and can become runnable at any time.
+        assert_eq!(tail.remaining_bound(tail.index, 14_000), 14_000);
     }
 
     #[test]
@@ -2827,6 +2886,10 @@ static LPT_WAVE_POPS: AtomicU32 = AtomicU32::new(0);
 #[repr(align(64))]
 struct CacheLine<T>(T);
 static ACTIVE_DYN_HOISTED: CacheLine<AtomicU32> = CacheLine(AtomicU32::new(0));
+// Diagnostic counters are serialized by queue_mutex. Stop updating all
+// three after the last report, including on the worker pop path.
+const LAST_DEP_REPORT: u32 = 2000;
+static DEP_LOG_N: AtomicU32 = AtomicU32::new(0);
 static DYN_HOIST_COUNT: AtomicU64 = AtomicU64::new(0);
 static DYN_UNREADY_SKIP: AtomicU64 = AtomicU64::new(0);
 
@@ -3094,6 +3157,43 @@ fn pop_credit(pop_idx: u32, initial: u32, workers: u32, reserve: u32, active: u3
     }
 }
 
+/// Track the best runnable tail task separately from everything left behind.
+/// A blocked task can become ready without changing the EMA revision.
+#[derive(Default)]
+struct TailPick {
+    index: usize,
+    phase: usize,
+    weight: u32,
+    rest: u32,
+}
+
+impl TailPick {
+    #[inline]
+    fn consider(&mut self, index: usize, phase: usize, hoistable: bool, weight: u32) {
+        let retained = if hoistable && weight > self.weight {
+            self.index = index;
+            self.phase = phase;
+            std::mem::replace(&mut self.weight, weight)
+        } else {
+            weight
+        };
+        self.rest = self.rest.max(retained);
+    }
+
+    #[inline]
+    fn remaining_bound(&self, picked: usize, head_weight: u32) -> u32 {
+        // A rotation leaves the old head in the ring. A lighting override
+        // may also leave the winner there, so keep both in that case.
+        if picked == 0 {
+            self.rest.max(self.weight)
+        } else if picked == self.index {
+            self.rest.max(head_weight)
+        } else {
+            self.rest.max(self.weight).max(head_weight)
+        }
+    }
+}
+
 fn segment_prefix_bound(cached: u64, wave: u64, head: usize) -> Option<u32> {
     if cached == 0 || cached >> 30 != wave {
         return None;
@@ -3173,14 +3273,15 @@ fn lpt_dynamic_pop_enabled() -> bool {
 
 /// Track a sudden heavy phase on its next occurrence. Only accelerate
 /// upward steps of at least 2x and 1.2 ms. Keep the 7/8 filter for
-/// ordinary jitter and decay, including after a scope view disappears.
+/// ordinary jitter, decay and clipped samples. A long deschedule or a
+/// pipeline wait is wall time, not evidence of twice the recording work.
 /// Cold start (`old == 0`) seeds directly with the clamped sample.
 #[inline]
 fn ema_blend(old: u32, dt_us: u32) -> u32 {
     let clamped = dt_us.min(LPT_EMA_CLAMP_US);
     if old == 0 {
         clamped
-    } else if clamped >= DYN_HEAVY_US && clamped.saturating_sub(old) >= old.max(LPT_HEAVY_US) {
+    } else if dt_us <= LPT_EMA_CLAMP_US && clamped >= DYN_HEAVY_US && clamped.saturating_sub(old) >= old.max(LPT_HEAVY_US) {
         old.midpoint(clamped)
     } else {
         ((old as u64 * 7 + clamped as u64) >> 3) as u32
@@ -3313,6 +3414,42 @@ fn lpt_resolve_weight(
     }
 }
 
+/// A split P11 A releases B on entry, after passing the title semaphore.
+/// Once A becomes runnable, account for the longer of the two parallel
+/// parts until B is released. Never hoist a blocked A or add their times.
+#[inline]
+fn p11_producer_weight(a: u32, b: u32, released: bool) -> u32 {
+    if released { a } else { a.max(b) }
+}
+
+#[inline]
+fn recording_weight(kind: PhaseSeedKind, use_ema: bool, pid: u32, fn_rva: usize) -> u32 {
+    let ema = if use_ema {
+        LPT_EMA_US[lpt_ema_slot(kind, fn_rva, pid)].load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    let weight = if ema != 0 {
+        ema
+    } else {
+        lpt_resolve_weight(
+            0,
+            kind,
+            SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+            SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+            P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+            pid,
+            fn_rva,
+        )
+    };
+    if kind != PhaseSeedKind::P11A {
+        return weight;
+    }
+    let b = if use_ema { LPT_EMA_US[EMA_P11_B].load(Ordering::Relaxed) } else { 0 };
+    let b = lpt_resolve_weight(b, PhaseSeedKind::P11B, false, false, true, pid, fn_rva);
+    p11_producer_weight(weight, b, P11_READY_FAST.load(Ordering::Acquire))
+}
+
 #[inline]
 fn phase_seed_kind(phase: usize) -> PhaseSeedKind {
     if phase == PART_A2_PHASE.addr() {
@@ -3440,7 +3577,6 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let limit = initial_hoist_limit(mode, cap_hoist, room);
                 let p11_split = P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
                 let mut dep_total = 0u32;
-                let mut dep_ready = 0u32;
                 let mut dep_neg = 0u32;
                 let mut dep_zero = 0u32;
                 let mut dep_pos = 0u32;
@@ -3458,7 +3594,6 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                                 let sem_val = (*(dep_sem as *const AtomicI32)).load(Ordering::Acquire);
                                 if sem_val < 0 {
                                     dep_neg += 1;
-                                    dep_ready += 1;
                                     allow_dep
                                 } else if sem_val == 0 {
                                     dep_zero += 1;
@@ -3476,24 +3611,10 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                                 } else {
                                     let fn_rva = fn_ptr.wrapping_sub(base);
                                     let kind = phase_seed_kind(phase);
-                                    let ema = if use_ema {
-                                        let slot = lpt_ema_slot(kind, fn_rva, pid);
-                                        LPT_EMA_US[slot].load(Ordering::Relaxed)
-                                    } else {
-                                        0
-                                    };
                                     if a1_first && kind == PhaseSeedKind::LightA {
                                         a1 = Some(ptr);
                                     }
-                                    lpt_resolve_weight(
-                                        ema,
-                                        kind,
-                                        split_3way,
-                                        split_4way,
-                                        p11_split,
-                                        pid,
-                                        fn_rva,
-                                    )
+                                    recording_weight(kind, use_ema, pid, fn_rva)
                                 }
                             } else {
                                 0
@@ -3506,12 +3627,13 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                     };
                     tasks[j] = (ptr, weight, j as u8);
                 }
-                static DEP_LOG_N: AtomicU64 = AtomicU64::new(0);
-                if dep_total > 0 {
-                    let n = DEP_LOG_N.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n == 1 || n == 5 || n == 200 || n == 2000 {
+                let reports = DEP_LOG_N.load(Ordering::Relaxed);
+                if dep_total > 0 && reports < LAST_DEP_REPORT {
+                    let n = reports + 1;
+                    DEP_LOG_N.store(n, Ordering::Relaxed);
+                    if matches!(n, 1 | 5 | 200 | LAST_DEP_REPORT) {
                         tracing::info!(
-                            "subrender LPT dep_sem stats (wave {n}): count={count} dep_total={dep_total} neg={dep_neg} zero={dep_zero} pos={dep_pos} ready={dep_ready} p11_split={p11_split} mode={dep_mode_name} dyn_hoists={} unready_skips={}",
+                            "subrender LPT dep_sem stats (wave {n}): count={count} dep_total={dep_total} neg={dep_neg} zero={dep_zero} pos={dep_pos} ready={dep_neg} p11_split={p11_split} mode={dep_mode_name} dyn_hoists={} unready_skips={}",
                             DYN_HOIST_COUNT.load(Ordering::Relaxed),
                             DYN_UNREADY_SKIP.load(Ordering::Relaxed),
                         );
@@ -3628,22 +3750,7 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
         let pid = ((phase + 0x1C) as *const u32).read();
         let fn_rva = fn_ptr.wrapping_sub(base);
         let kind = phase_seed_kind(phase);
-        if use_ema {
-            let slot = lpt_ema_slot(kind, fn_rva, pid);
-            let ema = LPT_EMA_US[slot].load(Ordering::Relaxed);
-            if ema != 0 {
-                return (ready, hoistable, ema);
-            }
-        }
-        let w = lpt_resolve_weight(
-            0,
-            kind,
-            SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            pid,
-            fn_rva,
-        );
+        let w = recording_weight(kind, use_ema, pid, fn_rva);
         (ready, hoistable, w)
     }
 }
@@ -3668,7 +3775,6 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     // SAFETY: we exclusively hold `queue_mutex` right before `0x43c42b1` pops `ring[(read_idx + 1) % 128]`.
     unsafe {
         let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
-        let fast = fast_pop_enabled();
         if count == 0 {
             return res;
         }
@@ -3699,6 +3805,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             PopCredit::MayHoist => {}
         }
 
+        let fast = fast_pop_enabled();
         let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
         let (allow_dep, _, _) = hoist_dep_cfg();
         let head_phase = (head_ptr as *const usize).read();
@@ -3723,12 +3830,9 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             return res;
         }
 
-        let mut best_j = 0usize;
-        let mut best_w = 0u32;
-        let mut bound = 0u32;
+        let mut tail = TailPick::default();
         let mut segment_end = (slot0 + count) & 127;
         let mut producer_j = None;
-        let mut best_phase = 0;
         for j in 1..count {
             let ptr = ring.add((read_idx + 1 + j) & 127).read();
             if ptr == 0 {
@@ -3737,33 +3841,27 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             }
             let phase = (ptr as *const usize).read();
             let (_, hoistable, w) = lpt_eval_phase(phase, base, use_ema, fast, allow_dep);
-            bound = bound.max(w);
-            if hoistable {
-                if order.as_ref().is_some_and(|order| phase == order.producer) {
-                    producer_j = Some(j);
-                }
-                if w > best_w {
-                    best_phase = phase;
-                    best_w = w;
-                    best_j = j;
-                }
+            tail.consider(j, phase, hoistable, w);
+            if hoistable && order.as_ref().is_some_and(|order| phase == order.producer) {
+                producer_j = Some(j);
             }
+        }
+        let mut best_j = tail.index;
+        if head_ready && (tail.weight < DYN_HEAVY_US || tail.weight <= head_w) {
+            best_j = 0;
+        }
+        if let Some(order) = order {
+            best_j = order.worker_pick(head_ready.then_some(head_phase), tail.phase, best_j, producer_j);
         }
         if stable_bound
             && revision == WEIGHT_REVISION.0.load(Ordering::Acquire)
-            && let Ok(bound) = u16::try_from(bound)
+            && let Ok(bound) = u16::try_from(tail.remaining_bound(best_j, head_w))
         {
             // A later pop must still be inside the same scanned segment.
             let packed = stamp << 30 | (slot0 as u64) << 23 | (segment_end as u64) << 16 | u64::from(bound);
             SEGMENT_BOUND.store(packed, Ordering::Relaxed);
         }
 
-        if head_ready && (best_w < DYN_HEAVY_US || best_w <= head_w) {
-            best_j = 0;
-        }
-        if let Some(order) = order {
-            best_j = order.worker_pick(head_ready.then_some(head_phase), best_phase, best_j, producer_j);
-        }
         if best_j > 0 {
             let best_ptr = ring.add((read_idx + 1 + best_j) & 127).read();
             // Rotate ring[0..=best_j] right by 1 so all remaining tasks preserve exact FIFO order.
@@ -3775,10 +3873,9 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             ring.add(slot0).write(best_ptr);
             ACTIVE_DYN_HOISTED.0.fetch_add(1, Ordering::AcqRel);
             TLS_DYN_HOISTED.with(|c| c.set(true));
-            if !head_ready {
-                DYN_UNREADY_SKIP.fetch_add(1, Ordering::Relaxed);
-            } else {
-                DYN_HOIST_COUNT.fetch_add(1, Ordering::Relaxed);
+            if DEP_LOG_N.load(Ordering::Relaxed) < LAST_DEP_REPORT {
+                let counter = if head_ready { &DYN_HOIST_COUNT } else { &DYN_UNREADY_SKIP };
+                counter.store(counter.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
             }
         }
     }

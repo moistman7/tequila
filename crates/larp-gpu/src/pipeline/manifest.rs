@@ -92,6 +92,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_STREAM_YIELD",
     "LARP_THIN_TRACE_MS",
     "LARP_THIN_QUANTUM",
+    "LARP_THIN_BACKLOG",
     // The indirect clamp is compiled at run time (indirect.rs), not a title pipeline blob.
     "LARP_INDIRECT_HEADROOM",
     "LARP_CULL_TRACE",
@@ -500,6 +501,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_COMMIT_GIVE_BACK",
     "LARP_DLSS_MASK_COMBINE",
     "LARP_FAST_HEAP_PASS",
+    "LARP_PARALLEL_HEAP_PASS",
+    "LARP_HEAP_PASS_TRACE_MS",
     "LARP_HEAP_HELD_SNAP",
     "LARP_SLOW_SUBMIT_MS",
     "LARP_TWIN_BATCH_BARRIERS",
@@ -1475,7 +1478,7 @@ mod tests {
             "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
             "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
             "LARP_THIN_STREAM_YIELD", "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
-            "LARP_THIN_QUANTUM", "LARP_INDIRECT_HEADROOM", "LARP_CULL_TRACE",
+            "LARP_THIN_QUANTUM", "LARP_THIN_BACKLOG", "LARP_INDIRECT_HEADROOM", "LARP_CULL_TRACE",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
             "LARP_CAPTURE", "LARP_CAPTURE_FULLRES", "LARP_CAPTURE_WORLD", "LARP_CAPTURE_WORLD_EVERY",
             "LARP_CAPTURE_FRAMES",
@@ -1536,6 +1539,7 @@ mod tests {
             "LARP_RT_COLLECTOR_PREFETCH", "LARP_FAST_SCAN_4D9D9F0", "LARP_FAST_SCAN_4DA9EC0",
             "LARP_DIV4_PATCH", "LARP_FAST_TANF", "LARP_ANIM_LPT_PRIO", "LARP_STREAM_BIT_TEST_OR",
             "LARP_RECORD_POOL",
+            "LARP_PARALLEL_HEAP_PASS", "LARP_HEAP_PASS_TRACE_MS",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -1599,6 +1603,7 @@ mod tests {
             "LARP_SHORT_SLEEP_HIRES", "LARP_DS_SPEAKER", "LARP_CS_SPIN_FLOOR", "LARP_WAIT_SPIN_US",
             "LARP_AUDIO_PACER_HIRES", "LARP_JOB_FUTEX", "LARP_TTAS_SPINFIX", "LARP_JOIN_WAKE",
             "LARP_JOINWAKE_5DF640", "LARP_PHASE_AWARE_SPIN", "LARP_SYSDEP_LINKED_RECHECK",
+            "LARP_PARALLEL_HEAP_PASS", "LARP_HEAP_PASS_TRACE_MS",
         ] {
             assert!(RUNTIME_ONLY.contains(&knob), "{knob} must be runtime-only");
         }

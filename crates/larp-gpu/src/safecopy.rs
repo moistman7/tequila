@@ -10,18 +10,12 @@
 //! 75.9 ms with their bytes, and under Wine each one also takes the lock
 //! over the process's memory map.
 //!
-//! Here the bytes are copied by bounded loads and stores, only where the source is
-//! known readable from our own notes, decided before the copy
-//! (`crate::watch::read_only_why`): every 64 KiB block of the range is
-//! view memory we made read-only ourselves and the runtime has not remapped
-//! since, and the copy runs while the runtime cannot remap it
-//! (`crate::watch::title_memory_reading_now`). Only into memory of ours
-//! (`crate::host::read_to`). Anything else (write-watched heaps, whose
-//! protection is the title's; blocks open for writing; memory that is no
-//! title memory, such as the thread stack beside title memory that one run
-//! read through its guard page) goes through the kernel, as before.
+//! Bounded loads and stores are safe for known present view blocks
+//! (`crate::watch::read_only_why`) while the runtime cannot remap them
+//! (`crate::watch::title_memory_reading_now`). Unknown windows, including
+//! ones that may reach a thread stack's guard page, stay with the kernel.
 //!
-//! Two kinds of memory are read in place with the guards not asked:
+//! Other sources that can be read in place:
 //! - a range that lies whole in one of the title's heaps committed at their
 //!   reservation, the write-combined heap and the coherent heaps
 //!   (`crate::regions::in_committed_heap`), with nothing asked at all: the
@@ -31,6 +25,8 @@
 //!   title has no call that changes a protection, and it frees them only as
 //!   it ends. Buffer objects' and taken buffers' bytes are read from them
 //!   at every close of a lock;
+//! - private read-write pages of the permanent graphics heap, verified
+//!   separately from its placeholders and views ([`private_heap_span`]);
 //! - a range that views the runtime mapped show whole
 //!   (`crate::titleviews::shown`), asked while the mapping holds still, for
 //!   every reader ([`read`] says why such a view is readable).
@@ -350,7 +346,7 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn install() {
+fn install() -> bool {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
@@ -387,12 +383,10 @@ fn install() {
             EXCEPTION_CONTINUE_SEARCH
         }
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // SAFETY: the handler reads the exception and moves only a thread that
     // faulted inside a copy range to that routine's failure return.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_fault));
-    });
+    *INSTALLED.get_or_init(|| unsafe { !AddVectoredExceptionHandler(1, Some(on_fault)).is_null() })
 }
 
 /// Since the last frame-rate line, reads of title memory that went through
@@ -437,8 +431,10 @@ pub(crate) mod how {
     /// mode).
     #[cfg(feature = "diagnostics")]
     pub(crate) const NONE: u8 = 8;
+    /// In place in a verified private part of the graphics heap.
+    pub(crate) const PRIVATE: u8 = 9;
     #[cfg(feature = "diagnostics")]
-    pub(crate) const N: usize = 9;
+    pub(crate) const N: usize = 10;
 }
 
 /// Outside a step.
@@ -534,13 +530,14 @@ pub(crate) fn steps_line(frames: f64) {
         };
         tracing::debug!(
             "  copy and fill steps per frame, {}: {steps:.0} steps, {mb:.2} MB; in place by the runtime's views {}, \
-             by the guards' rule {}, in a heap committed at its reservation {}; on the card {}; through the kernel {kernel:.0}: the destination title memory {}, \
+             by the guards' rule {}, in a heap committed at its reservation {}, private graphics heap {}; on the card {}; through the kernel {kernel:.0}: the destination title memory {}, \
              views not showing every byte {}, the runtime changing the mapping {}, the copy in place faulted {}; \
              no read {}",
             from.name(),
             f(how::VIEWS),
             f(how::GUARDS),
             f(how::HEAPS),
+            f(how::PRIVATE),
             f(how::CARD),
             f(how::TITLE_DST),
             f(how::NOT_SHOWN),
@@ -603,7 +600,9 @@ pub(crate) fn prefetch_range(src: *const u8, len: usize) {
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install();
+        if !install() || (src as usize).checked_add(len).is_none() {
+            return false;
+        }
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
         unsafe { read_in_place(dst, src, len) == 0 }
@@ -613,6 +612,65 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
         let _ = (src, dst, len);
         false
     }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    static PRIVATE_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A successful GetWriteWatch alone proves neither commitment nor the
+/// absence of PAGE_GUARD. Query protection on a cold miss, then reuse only
+/// the exact private RW run. Never infer protection before the query
+/// address, across a hole, or for a neighbouring allocation.
+#[cfg(target_arch = "x86_64")]
+fn private_heap_span(at: usize) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
+    };
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let size = size_of_val(&info);
+    #[cfg(test)]
+    PRIVATE_QUERIES.set(PRIVATE_QUERIES.get() + 1);
+    let n = crate::vmcalls::timed(
+        // SAFETY: the query only inspects the address and fills a local structure.
+        || unsafe { VirtualQuery(at as *const _, &mut info, size) },
+        |_| crate::vmcalls::Vm::Query,
+    );
+    if n != size || info.State != MEM_COMMIT || info.Type != MEM_PRIVATE || info.Protect != PAGE_READWRITE {
+        return None;
+    }
+    let base = info.BaseAddress as usize;
+    Some((base, base.checked_add(info.RegionSize)?))
+}
+
+/// Only for the run-long reservations described by `regions::graphics_heap`.
+/// XMem uses private MEM_WRITE_WATCH memory for non-placeholder heaps.
+/// These private allocations cannot be replaced by physical-page views,
+/// and the title has no protection-changing call. Never cache a mapped
+/// view or an arbitrary window, even one that is readable right now.
+#[cfg(target_arch = "x86_64")]
+fn private_graphics_heap(at: usize, end: usize, in_heap: impl FnOnce(usize, usize) -> bool) -> bool {
+    if at >= end || !in_heap(at, end) {
+        return false;
+    }
+    thread_local! {
+        static RUNS: std::cell::Cell<[(usize, usize); 4]> = const { std::cell::Cell::new([(0, 0); 4]) };
+    }
+    RUNS.with(|cache| {
+        let mut runs = cache.get();
+        if runs.iter().any(|&(base, limit)| base <= at && end <= limit) {
+            return true;
+        }
+        let Some((base, limit)) = private_heap_span(at) else { return false };
+        if at < base || end > limit {
+            return false;
+        }
+        runs.rotate_right(1);
+        runs[0] = (base, limit);
+        cache.set(runs);
+        true
+    })
 }
 
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
@@ -640,9 +698,17 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// faults, the vectored handler sends it to the failure return, and the
 /// kernel reads the range (counted as "the copy faulted").
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    read_with_heap(src, dst, len, crate::regions::in_graphics_heap)
+}
+
+#[inline]
+fn read_with_heap(src: *const u8, dst: *mut u8, len: usize, in_heap: impl FnOnce(usize, usize) -> bool) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install();
+        if !install() || (src as usize).checked_add(len).is_none() {
+            step_read(how::FAULTED);
+            return false;
+        }
         // A heap the title committed at its reservation: no view of the
         // runtime's, so nothing there is remapped or guarded and neither is
         // asked.
@@ -669,6 +735,8 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         let shown = crate::titleviews::shown(src as usize, len);
         let taken = if shown {
             how::VIEWS
+        } else if private_graphics_heap(src as usize, src as usize + len, in_heap) {
+            how::PRIVATE
         } else {
             // Known readable (0 = read-only by us, 4 = committed non-absent title view
             // memory open for writing; guaranteed never a thread stack guard page).
@@ -681,7 +749,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             how::GUARDS
         };
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
-        // bytes; the source's pages are committed title view memory (never a stack
+        // bytes; the source's pages are committed title views or heap pages (never a stack
         // guard page), stay mapped while `_held` is held, and any unexpected page
         // fault is caught by the VEH backstop.
         let done = crate::vmcalls::timed(
@@ -693,7 +761,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (src, dst, len);
+        let _ = (src, dst, len, in_heap);
         false
     }
 }
@@ -793,12 +861,16 @@ mod copy_tests {
 
     impl Fenced {
         fn new(pages: usize) -> Self {
+            Self::with_flags(pages, 0)
+        }
+
+        fn with_flags(pages: usize, flags: u32) -> Self {
             use windows_sys::Win32::System::Memory::{
                 MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
             };
             let all = (pages + 1) * PAGE;
             // SAFETY: request a fresh mapping with a final page for the fault tests.
-            let base = unsafe { VirtualAlloc(std::ptr::null(), all, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+            let base = unsafe { VirtualAlloc(std::ptr::null(), all, MEM_RESERVE | MEM_COMMIT | flags, PAGE_READWRITE) } as *mut u8;
             assert!(!base.is_null());
             let mut old = 0;
             // SAFETY: the final page lies within this allocation.
@@ -830,6 +902,90 @@ mod copy_tests {
 
     fn has_avx2() -> bool {
         std::arch::is_x86_feature_detected!("avx2")
+    }
+
+    #[test]
+    fn overlapping_heap_reads_reuse_one_protection_query() {
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let mut heap = Fenced::with_flags(16, MEM_WRITE_WATCH);
+        let at = heap.base as usize;
+        let registered = |start, end| at <= start && end <= at + 16 * PAGE;
+        let source = pattern(16 * PAGE);
+        heap.open().copy_from_slice(&source);
+        let mut bytes = vec![0; 25_100];
+        let before = PRIVATE_QUERIES.get();
+        for i in 0..506 {
+            let offset = i * 79;
+            let src = heap.base.wrapping_add(offset);
+            assert!(read_with_heap(src, bytes.as_mut_ptr(), bytes.len(), registered));
+            assert_eq!(bytes, &source[offset..offset + bytes.len()]);
+        }
+        assert_eq!(PRIVATE_QUERIES.get() - before, 1);
+    }
+
+    #[test]
+    fn private_heap_reads_preserve_write_watch_and_fail_closed_at_boundaries() {
+        use windows_sys::Win32::System::Memory::{
+            GetWriteWatch, MEM_DECOMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, ResetWriteWatch,
+            VirtualFree, VirtualProtect, VirtualQuery,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let heap = Fenced::with_flags(4, MEM_WRITE_WATCH);
+        let at = heap.base as usize;
+        // Model a run-long registration without leaving a test address in REGIONS.
+        let registered = |start, end| at <= start && end <= at + 5 * PAGE;
+        let guard = heap.base.wrapping_add(3 * PAGE);
+        let mut old = 0;
+        // SAFETY: the fourth page belongs to this allocation. Nothing touches it.
+        assert_ne!(unsafe { VirtualProtect(guard.cast(), PAGE, PAGE_GUARD | PAGE_READWRITE, &mut old) }, 0);
+        // A first read of a demand-zero page can itself show up in the
+        // kernel's answer. Establish a resident, clean test prefix first.
+        // SAFETY: only the first three RW pages, before any other reader.
+        unsafe {
+            heap.base.write_bytes(0, 3 * PAGE);
+            assert_eq!(ResetWriteWatch(heap.base.cast(), 3 * PAGE), 0);
+        }
+        // SAFETY: both bytes lie in private committed read-write pages.
+        unsafe {
+            heap.base.add(7).write_volatile(41);
+            heap.base.add(2 * PAGE + 7).write_volatile(42);
+        }
+        let mut bytes = vec![0; 3 * PAGE];
+        let dst = bytes.as_mut_ptr();
+        assert!(!read(heap.base, dst, 64)); // no registration
+        let step = step();
+        assert!(read_with_heap(heap.base, dst, 3 * PAGE, registered));
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(step.how(), how::PRIVATE);
+        drop(step);
+        assert_eq!((bytes[7], bytes[2 * PAGE + 7]), (41, 42));
+        assert!(read_with_heap(heap.base.wrapping_add(7), dst, 257, registered));
+        assert!(!read_with_heap(heap.base, dst, 257, |_, _| false));
+        assert!(!read_with_heap(guard.wrapping_sub(16), dst, 32, registered));
+        assert!(!read_with_heap(guard, dst, 1, registered));
+        assert!(!read_with_heap(heap.ending(0), dst, 1, registered));
+        assert!(!read_with_heap(usize::MAX as *const u8, dst, 2, registered));
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: metadata query only, including the guard bit.
+        assert_ne!(unsafe { VirtualQuery(guard.cast(), &mut info, size_of_val(&info)) }, 0);
+        assert_ne!(info.Protect & PAGE_GUARD, 0);
+        let mut found = [0usize; 3];
+        let mut count = found.len();
+        let mut gran = 0;
+        // SAFETY: room for every page in the queried prefix.
+        assert_eq!(unsafe {
+            GetWriteWatch(0, heap.base.cast(), 3 * PAGE, found.as_mut_ptr().cast(), &mut count, &mut gran)
+        }, 0);
+        found[..count].sort_unstable();
+        assert_eq!(&found[..count], &[at, at + 2 * PAGE]);
+        let changing = crate::watch::title_memory_remapping(at, PAGE);
+        assert!(!read_with_heap(heap.base, dst, 64, registered));
+        drop(changing);
+        // Deliberately break the lifetime assumption after the cache hits.
+        // SAFETY: decommit a single owned page. The reservation remains live.
+        assert_ne!(unsafe { VirtualFree(heap.base.wrapping_add(PAGE).cast(), PAGE, MEM_DECOMMIT) }, 0);
+        assert!(!read_with_heap(heap.base, dst, PAGE + 1, registered));
+        assert!(read_with_heap(heap.base, dst, PAGE, registered));
     }
 
     #[test]
@@ -877,7 +1033,7 @@ mod copy_tests {
 
     #[test]
     fn all_copy_paths_respect_unaligned_ranges_and_tails() {
-        install();
+        assert!(install());
         let source = pattern(2 * PAGE);
         for len in (0..=700).chain([1023, 1024, 1025, PAGE - 1, PAGE, PAGE + 1, 6000]) {
             for (name, copy) in paths(len) {
@@ -897,7 +1053,7 @@ mod copy_tests {
 
     #[test]
     fn all_copy_paths_stop_at_protected_pages_and_recover_after_faults() {
-        install();
+        assert!(install());
         let mut from = Fenced::new(2);
         let mut to = Fenced::new(2);
         let bytes = pattern(2 * PAGE);

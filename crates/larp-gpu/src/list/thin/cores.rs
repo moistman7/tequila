@@ -159,7 +159,8 @@ pub(super) enum CoresMode {
 
 /// Bound fast processors from which `auto` keeps the translators on them:
 /// at least 24 P-threads (12+ P-cores with HT). On 8P+8E (16 P-threads, e.g.
-/// i9-12900K) and 6P+8E (12 P-threads), subrender + wide + audio + submit
+/// i9-12900K), 8P+16E (16 P-threads, e.g. i9-13900K/14900K), and 6P+8E
+/// (12 P-threads, e.g. i5-14600KF), subrender + wide + audio + submit
 /// already fill the P-core pool; pinning `larp-list-*` there hurts steady
 /// pacing (p95 Δ 2.14 -> 8.74 ms), whereas leaving translators free on all
 /// cores paired with [`TakeoverMode::Auto`] avoids both P-core oversubscription
@@ -259,6 +260,13 @@ impl TakeoverMode {
             Self::Always => true,
             Self::Auto => worker_slow,
         }
+    }
+
+    /// Whether a thread of ours gives up a single-list serial tail requested
+    /// by a submitter on a fast core (so a preempted P-core worker on a hybrid
+    /// host yields its tail without ever pulling P-core work onto an E-core).
+    pub(super) fn give_tail(self) -> bool {
+        matches!(self, Self::Auto | Self::Always)
     }
 
     pub(super) fn label(self) -> &'static str {
@@ -388,6 +396,9 @@ mod tests {
         assert!(!auto.give(false));
         assert!(!TakeoverMode::Off.ask(true, false));
         assert!(!TakeoverMode::Off.give(true));
+        assert!(!TakeoverMode::Off.give_tail());
+        assert!(TakeoverMode::Auto.give_tail());
+        assert!(TakeoverMode::Always.give_tail());
         assert!(TakeoverMode::Always.ask(false, true));
         assert!(TakeoverMode::Always.give(false));
     }

@@ -869,11 +869,32 @@ impl Stream {
             }
         }
         let samples = (give - zeros) * channels;
-        let values = converter.output.range(..samples).enumerate();
         if deinterleaved {
-            values.for_each(|(i, &v)| write(zeros + i / 2 + (i % 2) * chunk, v));
-        } else {
-            values.for_each(|(i, &v)| write(zeros * channels + i, v));
+            for (i, &v) in converter.output.range(..samples).enumerate() {
+                write(zeros + i / 2 + (i % 2) * chunk, v);
+            }
+        } else if samples != 0 {
+            let (front, back) = converter.output.as_slices();
+            let front = &front[..samples.min(front.len())];
+            let back = &back[..samples - front.len()];
+            // SAFETY: room covers the silent prefix and both slices. The
+            // private queue is disjoint from the unaligned guest buffer.
+            #[cfg(target_endian = "little")]
+            unsafe {
+                let dst = output.add(zeros * channels * 4);
+                std::ptr::copy_nonoverlapping(front.as_ptr().cast::<u8>(), dst, size_of_val(front));
+                if !back.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        back.as_ptr().cast::<u8>(),
+                        dst.add(size_of_val(front)),
+                        size_of_val(back),
+                    );
+                }
+            }
+            #[cfg(target_endian = "big")]
+            for (i, &v) in front.iter().chain(back).enumerate() {
+                write(zeros * channels + i, v);
+            }
         }
         converter.output.drain(..samples);
         let left = ready - give;
@@ -975,6 +996,17 @@ impl Converter {
             self.pitch
         };
         let ramp = ramp.abs();
+        if frames > 1 && self.pos == 0.0 && self.pitch == 1.0 && target == 1.0 {
+            // At unity every frame has t = 0. Keep the interpolation itself
+            // for signed zero, nonfinite samples and overflowing differences.
+            // Zip across channels in one pass, retaining the last frame.
+            self.output.extend(
+                active.iter().zip(&active[channels..]).map(|(&a, &b)| a + (b - a) * 0.0),
+            );
+            self.input_head += (frames - 1) * channels;
+            self.compact_input();
+            return frames - 1;
+        }
         while (self.pos as usize) + 1 < frames {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
@@ -1486,6 +1518,31 @@ mod tests {
     }
 
     #[test]
+    fn unity_conversion_keeps_interpolation_and_lookahead_across_packets() {
+        let samples = [
+            -0.0, -0.0, 0.0, 0.5, -0.75, f32::MAX, f32::MAX, -f32::MAX,
+            f32::INFINITY, f32::NAN, 0.25, -0.25,
+        ];
+        for channels in [1, 2] {
+            let mut c = Converter::new(channels, 1.0);
+            for packet in samples.chunks_exact(6) {
+                let frames = c.input_frames() + packet.len() / channels;
+                c.input.extend_from_slice(packet);
+                assert_eq!(c.run(1.0, 0.25), frames - 1);
+                assert_eq!(c.input_frames(), 1);
+                assert_eq!((c.pitch, c.pos), (1.0, 0.0));
+            }
+            assert_eq!(c.output.len(), samples.len() - channels);
+            for (i, &actual) in c.output.iter().enumerate() {
+                let a = samples[i];
+                let expected = a + (samples[i + channels] - a) * 0.0;
+                assert!(actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan()));
+            }
+            assert_eq!(&c.input[c.input_head..], &samples[samples.len() - channels..]);
+        }
+    }
+
+    #[test]
     fn the_converter_follows_its_pitch() {
         // Pitch 1: the input as it is (behind by the one frame it needs).
         let mut c = Converter::new(1, 1.0);
@@ -1609,6 +1666,43 @@ mod tests {
             assert_eq!(connection.shared.owed.load(Ordering::Acquire), 0);
         }
         assert!(held.unwrap().dispatched.get().is_some());
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn wrapped_output_copies_only_the_requested_unaligned_prefix() {
+        let (handle, base) = connect(CONVERT_PCM, 256, 0);
+        let start = activate(0, 1, 1.0);
+        let error = run(handle, (&raw const start).cast()).error;
+        assert_eq!(error, S_OK);
+        {
+            // SAFETY: the connection remains live and activation completed.
+            let mut slot = unsafe { &*handle }.shared.streams[0].lock().unwrap();
+            let c = slot.as_mut().unwrap().converter.as_mut().unwrap();
+            c.output.reserve(8);
+            c.output.resize(c.output.capacity(), 1.0);
+            c.output.drain(..c.output.len() - 1);
+            c.output.extend([2.0, 3.0, 4.0]);
+            assert!(!c.output.as_slices().1.is_empty());
+            c.silent_frames = 1;
+        }
+        let mut cmd = Process {
+            id: id(PROCESS, 0),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: 0,
+            input_length: 0,
+            input: std::ptr::null(),
+            output_length: 16,
+            output: base.wrapping_add(1),
+        };
+        cmd.id.options = FLUSH;
+        let result = run(handle, (&raw const cmd).cast());
+        assert_eq!((result.frames, result.state_data & 0xffff), (4, 1));
+        // SAFETY: the connection has room for these four unaligned samples.
+        let samples = unsafe { base.add(1).cast::<[f32; 4]>().read_unaligned() };
+        assert_eq!(samples, [0.0, 1.0, 2.0, 3.0]);
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
 

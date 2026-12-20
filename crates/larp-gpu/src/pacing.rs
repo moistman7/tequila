@@ -329,17 +329,18 @@ pub fn policy_generated(
     asked: u32,
     min_base_fps: u32,
 ) -> u32 {
-    let policy = CapPolicy::default();
-    if min_base_fps == 0 || resolve_cap(request, refresh, 1, policy).is_err() {
+    if min_base_fps == 0 || asked == 0 {
         return asked;
     }
+    let Ok(single) = resolve_cap(request, refresh, 1, CapPolicy::default()) else {
+        return asked;
+    };
+    // The floor is in whole FPS. For Auto, floor(x / m) >= floor_fps
+    // iff floor(x) >= m * floor_fps. Manual caps obey the same inequality
+    // in millihertz. A larger multiplier can only lower the validated base.
     let floor = u64::from(min_base_fps) * 1000;
-    (1..=asked.min(MAX_MULTIPLIER - 1))
-        .rev()
-        .find(|&g| {
-            resolve_cap(request, refresh, g + 1, policy).is_ok_and(|r| r.base_millihz >= floor)
-        })
-        .unwrap_or(0)
+    let max_m = (single.base_millihz / floor).min(u64::from(MAX_MULTIPLIER));
+    asked.min(max_m.saturating_sub(1) as u32)
 }
 
 pub fn plan(request: CapRequest, seen: Observed, epoch: u64, policy: CapPolicy) -> CapPlan {
@@ -1489,6 +1490,29 @@ mod tests {
         );
         assert_eq!(last_reflex_cap_fps(), 0);
         testing::reset();
+    }
+
+    #[test]
+    fn generated_policy_matches_search_across_fractional_caps_and_floors() {
+        let policy = CapPolicy::default();
+        for request in [CapRequest::Off, CapRequest::Auto, CapRequest::ShownMilliHz(119_999),
+            CapRequest::ShownMilliHz(120_000), CapRequest::ShownMilliHz(u32::MAX)] {
+            for refresh in [None, Some(Refresh::hz(144)), Some(Refresh { num: 60000, den: 1001 })] {
+                for asked in [0, 1, 3, 5, u32::MAX] {
+                    for floor in [0, 1, 20, 30, 40, 60, u32::MAX] {
+                        let expected = if floor == 0 || resolve_cap(request, refresh, 1, policy).is_err() {
+                            asked
+                        } else {
+                            (1..=asked.min(MAX_MULTIPLIER - 1)).rev().find(|&g| {
+                                resolve_cap(request, refresh, g + 1, policy)
+                                    .is_ok_and(|r| r.base_millihz >= u64::from(floor) * 1000)
+                            }).unwrap_or(0)
+                        };
+                        assert_eq!(policy_generated(request, refresh, asked, floor), expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

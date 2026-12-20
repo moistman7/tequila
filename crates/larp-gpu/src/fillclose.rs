@@ -50,9 +50,15 @@ fn add(i: usize, n: u64) {
 type Fill = (usize, usize, usize);
 
 // Adapted from SnakeD's larpcity/larp #5409 (07309a08, GPL-3.0-or-later).
-// Only consecutive fills whose sources touch or overlap can share a check.
-// The union stays a single interval, so no unrelated mapping is held across
-// a gap. Keep recording order, including when scratch destinations overlap.
+// Constant buffers can leave padding up to the next 256-byte boundary.
+// Only bridge such padding within one 4 KiB page. Prove the entire span
+// readable, but never copy padding or reorder overlapping destinations.
+#[cfg(any(not(feature = "diagnostics"), test))]
+#[inline]
+fn separated(end: usize, next: usize) -> bool {
+    next > end && (next & 255 != 0 || next - end >= 256 || next & 4095 == 0)
+}
+
 #[cfg(any(not(feature = "diagnostics"), test))]
 fn copy_fills<G>(
     mut fills: &[Fill],
@@ -66,7 +72,7 @@ fn copy_fills<G>(
         if len != 0 && let Some(mut end) = start.checked_add(len) {
             for &(_, src, bytes) in &fills[1..] {
                 let Some(stop) = src.checked_add(bytes) else { break };
-                if bytes == 0 || src > end || stop < start {
+                if bytes == 0 || separated(end, src) || separated(stop, start) {
                     break;
                 }
                 start = start.min(src);
@@ -144,13 +150,21 @@ impl AtClose {
     /// The held fills, done now on this thread: at the list's close, or
     /// (`closed` false) by the submission for a list that came to it
     /// without one.
+    #[inline]
     pub(crate) fn run(&mut self, closed: bool) {
-        if self.fills.is_empty() {
-            return;
+        if !self.fills.is_empty() {
+            self.run_pending(closed);
         }
+    }
+
+    fn run_pending(&mut self, closed: bool) {
         let _zone = larp_tracy::zone!("list: fills of table constant views at the close");
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let before = self.kept.len();
+        #[cfg(feature = "diagnostics")]
+        self.copied.reserve(self.fills.len());
         #[cfg(feature = "diagnostics")]
         for &(dst, src, len) in &self.fills {
             // Its source in place where views the runtime mapped show it
@@ -168,11 +182,11 @@ impl AtClose {
             }
             crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
             drop(read);
-            add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
         }
         #[cfg(feature = "diagnostics")]
         {
             let n = self.fills.len() as u64;
+            add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, (self.kept.len() - before) as u64);
             if closed {
                 add(at::DONE, n);
                 add(at::CLOSES, 1);
@@ -206,19 +220,20 @@ impl AtClose {
             return;
         }
         static SAID: AtomicU64 = AtomicU64::new(0);
-        let mut now: Vec<u8> = Vec::new();
+        // Use the tail of the retained allocation as comparison scratch.
+        let kept_len = self.kept.len();
         for &(src, len, offset) in &self.copied {
-            now.clear();
-            now.resize(len, 0);
+            self.kept.truncate(kept_len);
+            self.kept.resize(kept_len + len, 0);
+            let (kept, now) = self.kept.split_at_mut(kept_len);
             // Read as the fill at submission reads it.
             let read = crate::safecopy::step();
             crate::host::copy_mapped(now.as_mut_ptr(), src as *const u8, len, false);
             drop(read);
-            add(at::COMPARED, 1);
-            let then = &self.kept[offset..offset + len];
-            if then != now.as_slice() {
-                let differ = then.iter().zip(&now).filter(|(a, b)| a != b).count();
-                let first = then.iter().zip(&now).position(|(a, b)| a != b).unwrap_or(0);
+            let then = &kept[offset..offset + len];
+            if then != now {
+                let differ = then.iter().zip(now.iter()).filter(|(a, b)| a != b).count();
+                let first = then.iter().zip(now.iter()).position(|(a, b)| a != b).unwrap_or(0);
                 add(at::DIFFERENT, 1);
                 add(at::DIFFERENT_BYTES, differ as u64);
                 if SAID.fetch_add(1, Relaxed) < 16 {
@@ -230,6 +245,7 @@ impl AtClose {
                 }
             }
         }
+        add(at::COMPARED, self.copied.len() as u64);
         self.kept.clear();
         self.copied.clear();
     }
@@ -284,6 +300,41 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::copy_fills;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn empty_closes_leave_storage_untouched() {
+        let mut close = super::AtClose::default();
+        for _ in 0..200 {
+            close.run(true);
+            close.run(false);
+        }
+        assert_eq!(close.fills.capacity(), 0);
+        close.fills.reserve(16);
+        let capacity = close.fills.capacity();
+        close.run(true);
+        assert_eq!(close.fills.capacity(), capacity);
+    }
+
+    #[test]
+    fn aligned_padding_shares_a_check_but_never_crosses_a_page_gap() {
+        let fills = [(0, 512, 48), (1, 256, 80), (2, 768, 32), (3, 3840, 80), (4, 4096, 32)];
+        for allow in [true, false] {
+            let mut checks = Vec::new();
+            let mut copied = Vec::new();
+            let mut mapped = Vec::new();
+            copy_fills(&fills, |start, len| {
+                checks.push((start, len));
+                allow.then_some(())
+            }, |fill| {
+                copied.push(fill);
+                true
+            }, |fill| mapped.push(fill));
+            assert_eq!(checks, [(256, 544)]);
+            let n = if allow { 3 } else { 0 };
+            assert_eq!(copied, fills[..n]);
+            assert_eq!(mapped, fills[n..]);
+        }
+    }
 
     #[test]
     fn batches_match_scalar_copies_even_after_a_partial_read_or_refused_span() {

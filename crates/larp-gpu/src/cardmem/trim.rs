@@ -1,6 +1,8 @@
 //! The background VRAM trimmer (`LARP_VRAM_TRIM`, default on): a
 //! `larp-vram-trim` thread at below-normal priority looks at the card's
-//! last figures every 250 ms and, at 88% of the budget and past it, gives
+//! last figures every 250 ms. Above 80% of target on larger cards it
+//! retires bounded batches of cold, unused mip textures. At 88% of
+//! the budget and past it, the worker gives
 //! back what the layer holds only as caches (empty small-buffer heaps, cold
 //! empty card heaps, RT spare slabs past the budget) before WDDM paging
 //! forces it. Never the title's memory. Once a second it also lets the
@@ -38,7 +40,7 @@ fn on() -> bool {
         let on = parse_trim_enabled(std::env::var("LARP_VRAM_TRIM").ok().as_deref());
         tracing::info!(
             on,
-            "card memory: background VRAM trim (LARP_VRAM_TRIM: under 88% of the budget nothing; from 88% empty \
+            "card memory: background VRAM trim (LARP_VRAM_TRIM: cold mips from 80% of target above 12 GiB; from 88% empty \
              heaps and spare caches go back on a 1 to 30 s cooldown; past the budget at once)"
         );
         on
@@ -212,12 +214,18 @@ fn figures_readonly(fresh: bool) -> Option<super::Figures> {
 }
 
 fn live_tick(at_once: bool, tiered: bool, said: &mut Said) {
-    let load = figures_readonly(at_once).map(|f| Load { used: f.used, budget: f.budget });
+    let figures = figures_readonly(at_once);
+    let load = figures.map(|f| Load { used: f.used, budget: f.budget });
     let tick = {
         let mut state = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         step(&mut state, load, &mut Live, tiered)
     };
     let tier = tick.tier.unwrap_or(Tier::Calm);
+    // Commit refusals can wake this thread repeatedly within one frame.
+    // Only the regular worker tick does preventive cache maintenance.
+    if tiered && !at_once && let Some(f) = figures.filter(super::Figures::trim_cold) {
+        crate::mips::trim_cold(f);
+    }
     TIER.store(tier as u8, Ordering::Relaxed);
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     COUNTS[1].fetch_add(u64::from(at_once), Ordering::Relaxed);

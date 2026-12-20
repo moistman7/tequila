@@ -298,12 +298,7 @@ impl Front {
         }
         // Only this unfinished chunk is still ours. Handed-off chunks move
         // out of self.words and their uploads belong to the translator.
-        for (op, args) in commands(&self.words) {
-            if op == UPLOAD {
-                // SAFETY: allocate_upload records each owned box exactly once.
-                unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
-            }
-        }
+        discard_uploads(&self.words);
         self.words.clear();
         self.clear_refs();
     }
@@ -405,21 +400,36 @@ impl Front {
         if translate_inline(deferring(), REWRITING.get(), stream_pressure)
             || close_inline(tiny_at_close(), REWRITING.get(), self.closed && !self.handed_any, word_count)
         {
-            recording.clone().run_guarded();
+            recording.run_guarded();
             return;
         }
-        let wake = {
+        let (wake, inline) = {
             let mut ready = held(&READY);
-            if recording.required.load(Acquire) {
-                ready.queue.push_front(recording.clone());
+            if !self.closed
+                && !REWRITING.get()
+                && !recording.required.load(Acquire)
+                && backpressure_active(ready.idle, ready.queue.len(), backlog_limit())
+            {
+                (0, true)
             } else {
-                ready.queue.push_back(recording.clone());
+                if recording.required.load(Acquire) {
+                    mark_required_gen();
+                    ready.queue.push_front(recording.clone());
+                } else {
+                    ready.queue.push_back(recording.clone());
+                }
+                // One enqueue adds at most one wake, even if background
+                // work has stacked up behind the streaming cap.
+                let needed = ready.queue.len().min(ready.waking + 1);
+                (ready.reserve_wakes(needed), false)
             }
-            ready.idle != 0
         };
-        if wake {
-            WORK.notify_one();
+        if inline {
+            BACKPRESSURE_INLINE.fetch_add(1, Relaxed);
+            recording.run_guarded();
+            return;
         }
+        wake_workers(wake);
     }
 
     fn close(&mut self) {
@@ -563,11 +573,27 @@ fn give_back_to(mut streams: impl AsMut<[Vec<u64>]>, pool: &Mutex<Pool>) {
 struct ReadyQueue {
     queue: VecDeque<Arc<Recording>>,
     idle: usize,
+    // Workers already notified but still counted as idle until they
+    // reacquire READY. Re-promoting the same work needs no extra wake.
+    waking: usize,
 }
 
 impl ReadyQueue {
     const fn new() -> Self {
-        Self { queue: VecDeque::new(), idle: 0 }
+        Self { queue: VecDeque::new(), idle: 0, waking: 0 }
+    }
+
+    fn reserve_wakes(&mut self, needed: usize) -> usize {
+        let new = needed.min(self.idle).saturating_sub(self.waking);
+        self.waking += new;
+        new
+    }
+
+    fn resumed(&mut self) {
+        self.idle -= 1;
+        // A timeout or spurious return can also take work. Consuming a
+        // reservation then can only cause an extra notify, never lose one.
+        self.waking = self.waking.saturating_sub(1);
     }
 }
 
@@ -586,8 +612,10 @@ static WORK: Condvar = Condvar::new();
 // `try_lock`s `READY` (never blocks) and scans a queue of at most a few dozen
 // entries. Required lists, which are the submitter's critical path, never take
 // this branch.
+#[cfg(test)]
 const WORKER_QUANTUM: usize = 4;
 
+#[cfg(test)]
 fn parse_quantum(asked: Option<&str>) -> usize {
     asked
         .and_then(|raw| raw.trim().parse::<usize>().ok())
@@ -595,10 +623,53 @@ fn parse_quantum(asked: Option<&str>) -> usize {
         .unwrap_or(WORKER_QUANTUM)
 }
 
-fn worker_quantum() -> usize {
-    static QUANTUM: OnceLock<usize> = OnceLock::new();
-    *QUANTUM.get_or_init(|| parse_quantum(std::env::var("LARP_THIN_QUANTUM").ok().as_deref()))
+fn quantum_override() -> Option<usize> {
+    static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_THIN_QUANTUM")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|n| (1..=64).contains(n))
+    })
 }
+
+/// Generation counters avoiding O(N) `take_required` scans of `READY` when no
+/// `required` recording is queued. Every `required` transition or push bumps
+/// `REQUIRED_GEN`; `take_required_global` advances `SEEN_REQUIRED_GEN` under
+/// `READY` only after confirming zero `required` entries remain.
+static REQUIRED_GEN: AtomicU64 = AtomicU64::new(0);
+static SEEN_REQUIRED_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn mark_required_gen() {
+    REQUIRED_GEN.fetch_add(1, AcqRel);
+}
+
+#[inline]
+fn required_queued() -> bool {
+    REQUIRED_GEN.load(Acquire) != SEEN_REQUIRED_GEN.load(Acquire)
+}
+
+/// Max queued recordings before an open-list chunk handover translates that
+/// chunk inline on the recording thread instead of piling onto a saturated
+/// `READY` queue (`LARP_THIN_BACKLOG`, default `(threads() * 4).max(32)`;
+/// `0` disables inline backpressure).
+fn backlog_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("LARP_THIN_BACKLOG")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| (threads() * 4).max(32))
+    })
+}
+
+#[inline]
+fn backpressure_active(idle: usize, queued: usize, limit: usize) -> bool {
+    limit != 0 && idle == 0 && queued >= limit
+}
+
+static BACKPRESSURE_INLINE: AtomicU64 = AtomicU64::new(0);
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn default_on_flag(asked: Option<&str>) -> bool {
@@ -872,8 +943,37 @@ fn take_required(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<
     ready.remove(index)
 }
 
+fn take_required_with_gen(
+    ready: &mut VecDeque<Arc<Recording>>,
+    by_size: bool,
+    req_gen: &AtomicU64,
+    seen_gen: &AtomicU64,
+) -> Option<Arc<Recording>> {
+    let epoch = req_gen.load(Acquire);
+    if epoch == seen_gen.load(Relaxed) {
+        return None;
+    }
+    let found = take_required(ready, by_size);
+    if found.is_none() {
+        seen_gen.store(epoch, Release);
+    }
+    found
+}
+
+fn take_required_global(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<Arc<Recording>> {
+    take_required_with_gen(ready, by_size, &REQUIRED_GEN, &SEEN_REQUIRED_GEN)
+}
+
+#[cfg(test)]
 fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool, by_size: bool) -> Option<Arc<Recording>> {
     if submitting && let Some(required) = take_required(ready, by_size) {
+        return Some(required);
+    }
+    ready.pop_front()
+}
+
+fn take_ready_global(ready: &mut VecDeque<Arc<Recording>>, submitting: bool, by_size: bool) -> Option<Arc<Recording>> {
+    if submitting && let Some(required) = take_required_global(ready, by_size) {
         return Some(required);
     }
     ready.pop_front()
@@ -896,14 +996,14 @@ fn handoff(
 }
 
 /// Translator priority policy (`LARP_THIN_PRIORITY`):
-/// - `Demand` (`demand` / `auto`): steady-state `NORMAL` (0) so idle or
+/// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
 ///   background list translation never preempts title job/recording threads on busy
-///   6C/8C CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
+///   6C/8C/hybrid CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
 ///   only while translating a `required` recording for a blocked submission (or a
 ///   recording a waiter is actively blocked on).
 /// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
 /// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with the default power request.
-/// - `AboveNormal` (default / `1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
+/// - `AboveNormal` (`1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
     Normal,
@@ -921,7 +1021,7 @@ impl PriorityMode {
                 | "ALWAYS",
             ) => Self::AboveNormal,
             Some(s) if s.eq_ignore_ascii_case("normal-unthrottled") => Self::NormalUnthrottled,
-            None => Self::AboveNormal,
+            None => Self::Demand,
             _ => Self::Demand,
         }
     }
@@ -1284,12 +1384,8 @@ fn boost_owner(rec: &Recording, blocked: bool) {
     }
 }
 
-/// Wakes `wake_count` idle workers: one `notify_one` each, never
-/// `notify_all`. The count is at most the idle workers seen under [`READY`]
-/// (`promote_pending`), so each wake lands on a distinct parked worker (a
-/// woken one no longer waits); waking every idle worker for two promoted
-/// lists made the rest re-lock `READY`, find nothing and park again: a
-/// thundering herd on the submitter's critical path.
+/// Notify only the additional workers reserved under [`READY`]. A broadcast
+/// would make the rest re-lock the queue, find nothing and park again.
 fn wake_workers(wake_count: usize) {
     wake_with(wake_count, || WORK.notify_one());
 }
@@ -1315,33 +1411,139 @@ fn trace_us() -> u64 {
 
 
 /// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
-/// `BACKS_MOST * 2 <= 384` total (NOT Whiskey's 512) so idle lists never hoard
+/// `backs_most() * 2 <= 384` total so idle lists never hoard
 /// much `Pool::Bind` / allocator VRAM. At 48 an ADS burst (180-225 lists a
 /// frame) dropped the lists past 48 at the frame's end and made them again
 /// next frame: `CreateCommandList` + `CreateCommandAllocator` on the
-/// translating threads in the middle of the burst. 192 covers a frame's lists.
+/// translating threads in the middle of the burst. Released overflow can
+/// still return through the host idle pool.
 fn backs_most() -> usize {
-    (std::thread::available_parallelism().map_or(16, |n| n.get()) * 12).clamp(48, 192)
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| (std::thread::available_parallelism().map_or(16, |n| n.get()) * 12).clamp(48, 192))
+}
+
+/// A cached back-list plus the oversized indirect scratch bytes it counts
+/// against [`BackPool::indirect`].
+struct BackEntry {
+    ptr: usize,
+    indirect_excess: u64,
+}
+
+/// Cap on oversized (> `INDIRECT_HOT_MIN`) indirect scratch bytes kept inside
+/// [`BACKS`] per list type, keeping `BACKS` from bypassing `list.rs`'s
+/// `IDLE_INDIRECT_CAP` (8 MiB/type on standard GPUs, 4 MiB/type on tight
+/// budgets, `0` disables when `LARP_IDLE_INDIRECT_CAP_MB=0`).
+fn backs_indirect_cap() -> u64 {
+    super::idle_indirect_cap() / 4
+}
+
+fn over_backs_indirect_cap(retained: u64, bytes: u64, cap: u64) -> bool {
+    super::over_indirect_cap(retained, bytes, cap)
 }
 
 /// Lists of ours no recording uses, split by host command list type:
 /// `[0]` direct, `[1]` compute (`kind == 2`).
-static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
+static BACKS: [BackPool; 2] = [const { BackPool::new() }; 2];
+
+// One submitter can return a whole frame while eight workers are taking
+// lists. Spread returns across lanes, but let every thread drain every lane
+// before going to the driver. No thread-local lists or extra capacity.
+const BACK_LANES: usize = 8;
+
+#[repr(align(64))]
+struct BackLane {
+    entries: Mutex<Vec<BackEntry>>,
+    len: AtomicUsize,
+}
+
+struct BackPool {
+    lanes: [BackLane; BACK_LANES],
+    indirect: AtomicU64,
+}
+
+impl BackPool {
+    const fn new() -> Self {
+        Self {
+            lanes: [const { BackLane { entries: Mutex::new(Vec::new()), len: AtomicUsize::new(0) } }; BACK_LANES],
+            indirect: AtomicU64::new(0),
+        }
+    }
+
+    // Only oversized scratch competes for shared headroom. Reserve it
+    // before publication so neither a host lock nor Release runs in a lane.
+    fn reserve_indirect(&self, bytes: u64, cap: u64) -> bool {
+        self.indirect.fetch_update(Relaxed, Relaxed, |held| {
+            (!over_backs_indirect_cap(held, bytes, cap)).then(|| held + bytes)
+        }).is_ok()
+    }
+
+    fn unreserve(&self, bytes: u64) {
+        if bytes != 0 {
+            self.indirect.fetch_sub(bytes, Relaxed);
+        }
+    }
+
+    fn put(&self, entry: BackEntry, limit: usize) -> bool {
+        thread_local! {
+            static NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        let first = NEXT.get();
+        for offset in 0..BACK_LANES {
+            let i = (first + offset) % BACK_LANES;
+            let lane = &self.lanes[i];
+            let capacity = limit / BACK_LANES + usize::from(i < limit % BACK_LANES);
+            if lane.len.load(Relaxed) >= capacity {
+                continue;
+            }
+            let mut entries = held(&lane.entries);
+            if entries.len() < capacity {
+                entries.push(entry);
+                lane.len.store(entries.len(), Relaxed);
+                NEXT.set((i + 1) % BACK_LANES);
+                return true;
+            }
+        }
+        self.unreserve(entry.indirect_excess);
+        false
+    }
+
+    fn take(&self, first: usize) -> Option<usize> {
+        for offset in 0..BACK_LANES {
+            let lane = &self.lanes[(first + offset) % BACK_LANES];
+            if lane.len.load(Relaxed) == 0 {
+                continue;
+            }
+            let mut entries = held(&lane.entries);
+            if let Some(entry) = entries.pop() {
+                lane.len.store(entries.len(), Relaxed);
+                drop(entries);
+                self.unreserve(entry.indirect_excess);
+                return Some(entry.ptr);
+            }
+        }
+        None
+    }
+}
+
+const TAKEOVER_NONE: u8 = 0;
+const TAKEOVER_SLOW: u8 = 1;
+const TAKEOVER_TAIL: u8 = 2;
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
 pub(crate) struct Recording {
     kind: u32,
     inner: Mutex<Inner>,
-    /// Translated to its end.
+    /// Translated to its end, elided, or discarded before starting.
     done: AtomicBool,
     /// Set before submission closes this recording. A reset gets a fresh one.
     required: AtomicBool,
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
     /// `Condvar::notify_all()` on every chunk when no submitter is waiting.
     waiters: std::sync::atomic::AtomicU32,
-    /// Mirror of `inner.back` for lock-free reads once created.
-    back_ptr: std::sync::atomic::AtomicUsize,
+    /// Owned until the last Arc drops. Only the scheduled translator
+    /// publishes it, before any chunk can complete or change hands.
+    back_ptr: AtomicUsize,
     /// Told when chunks are translated and when it is done.
     moved: Condvar,
     abandoned: AtomicBool,
@@ -1355,29 +1557,15 @@ pub(crate) struct Recording {
     /// this recording (0 when none), for instant priority inheritance.
     owner: AtomicU64,
     /// A submitter sleeping on this recording asks for it
-    /// (`LARP_THIN_TAKEOVER`): its thread of ours gives it up at the next
-    /// chunk ([`Inner::yielded`]) when [`cores::TakeoverMode::give`] says so.
-    takeover: AtomicBool,
+    /// (`LARP_THIN_TAKEOVER`): `TAKEOVER_NONE`, `TAKEOVER_SLOW` (give up on a
+    /// slower core or under `Always`), or `TAKEOVER_TAIL` (single-list serial
+    /// tail requested by a fast-core submitter).
+    takeover: std::sync::atomic::AtomicU8,
     /// A thread of ours translates it on one of a hybrid host's slower
     /// cores, or gave it up to a submitter ([`Inner::yielded`]) and nobody
     /// has taken it yet: the submitter asks for it before one on a fast core
     /// ([`takeover_target`]).
     running_slow: AtomicBool,
-}
-
-/// Clears [`Recording::running_slow`] when a run of it ends, unless the run
-/// gave it up to a submitter (`keep`).
-struct SlowMark<'a> {
-    flag: &'a AtomicBool,
-    keep: bool,
-}
-
-impl Drop for SlowMark<'_> {
-    fn drop(&mut self) {
-        if !self.keep {
-            self.flag.store(false, Release);
-        }
-    }
 }
 
 #[derive(Default)]
@@ -1392,8 +1580,6 @@ struct Inner {
     refs: Vec<usize>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
-    /// The list of ours (0: none yet).
-    back: usize,
     /// External calls need intermediate progress. Submitters only need CLOSE.
     /// Registered and checked under the same lock as the translated count.
     progress_waiters: usize,
@@ -1478,6 +1664,14 @@ impl Inner {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WaitOutcome {
+    Notified,
+    TimedOut,
+    // The waking thread claimed the yielded recording under the wait lock.
+    Takeover,
+}
+
 impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
@@ -1489,7 +1683,7 @@ impl Recording {
             done: AtomicBool::new(false),
             required: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
-            back_ptr: std::sync::atomic::AtomicUsize::new(0),
+            back_ptr: AtomicUsize::new(0),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
@@ -1497,7 +1691,7 @@ impl Recording {
             handed_words: AtomicU64::new(0),
             translated_words: AtomicU64::new(0),
             owner: AtomicU64::new(0),
-            takeover: AtomicBool::new(false),
+            takeover: std::sync::atomic::AtomicU8::new(TAKEOVER_NONE),
             running_slow: AtomicBool::new(false),
         }
     }
@@ -1521,7 +1715,7 @@ impl Recording {
     /// No chunk escaped the front. A null back is omitted by submitted().
     fn mark_empty_done(&self) {
         let mut inner = held(&self.inner);
-        debug_assert!(!inner.scheduled && inner.back == 0 && inner.chunks.is_empty());
+        debug_assert!(!inner.scheduled && self.back().is_null() && inner.chunks.is_empty());
         inner.closed = true;
         self.done.store(true, Release);
         let wake = inner.needs_wake(true, &self.waiters);
@@ -1533,11 +1727,7 @@ impl Recording {
 
     /// The list of ours it went to (null: none yet).
     fn back(&self) -> This {
-        let p = self.back_ptr.load(Acquire);
-        if p != 0 {
-            return p as This;
-        }
-        held(&self.inner).back as This
+        self.back_ptr.load(Acquire) as This
     }
 
     /// Takes it out of [`READY`] if no thread has taken it yet: the caller
@@ -1580,7 +1770,9 @@ impl Recording {
                 continue;
             }
             // A claim can race the worker that takes the next chunk.
-            self.wait_for_change(inner, whole, std::time::Duration::from_millis(2));
+            if self.wait_for_change(inner, whole, std::time::Duration::from_millis(2)) == WaitOutcome::Takeover {
+                self.run_guarded();
+            }
         }
     }
 
@@ -1589,7 +1781,7 @@ impl Recording {
         mut inner: std::sync::MutexGuard<'_, Inner>,
         whole: bool,
         timeout: std::time::Duration,
-    ) -> bool {
+    ) -> WaitOutcome {
         if !whole {
             inner.progress_waiters += 1;
         }
@@ -1602,7 +1794,15 @@ impl Recording {
         if !whole {
             inner.progress_waiters -= 1;
         }
-        !result.timed_out()
+        // Claim immediately while holding the lock reacquired by the condvar.
+        // In particular, don't rescan READY or the batch before resuming it.
+        if inner.take_yielded() {
+            WaitOutcome::Takeover
+        } else if result.timed_out() {
+            WaitOutcome::TimedOut
+        } else {
+            WaitOutcome::Notified
+        }
     }
 
     fn run_guarded(self: &Arc<Self>) {
@@ -1623,6 +1823,31 @@ impl Recording {
     /// Translates what there is. Combines recording the previous chunk's
     /// completion with taking the next chunk under a single `self.inner` lock.
     fn run_inner(self: &Arc<Self>, worker: bool, mut active: Option<&mut ActiveWorker>) -> Option<Arc<Self>> {
+        let mut back = self.back();
+        if back.is_null() && self.abandoned.load(Acquire) {
+            // The front left before the first translator arrived. No further
+            // append or submission is possible, and there is no host to close.
+            // Retire the queued words without a CreateCommandList or RESET.
+            let mut inner = held(&self.inner);
+            debug_assert_eq!(inner.finished, 0);
+            let chunks = inner.take_all();
+            let refs = std::mem::take(&mut inner.refs);
+            inner.scheduled = false;
+            self.translated_words.store(self.handed_words.load(Relaxed), Release);
+            self.translated.store(self.handed.load(Relaxed), Release);
+            self.done.store(true, Release);
+            let wake = inner.needs_wake(true, &self.waiters);
+            drop(inner);
+            if wake {
+                self.moved.notify_all();
+            }
+            for chunk in &chunks {
+                discard_uploads(chunk);
+            }
+            give_back(chunks);
+            release_refs(refs);
+            return None;
+        }
         let slot = active.as_ref().map(|worker| worker.slot);
         let mode = priority_mode();
         let demand_prio = slot.is_some() && mode == PriorityMode::Demand;
@@ -1647,17 +1872,26 @@ impl Recording {
         // A thread of ours marks where it runs (a submitter that asks for a
         // list prefers one on a slower core); an inline caller is where the
         // submitter is, so marks none.
-        self.running_slow.store(worker && on_slow_core(), Release);
-        let mut slow_mark = SlowMark { flag: &self.running_slow, keep: false };
+        // Clear this mark before releasing ownership under inner/READY.
+        // A guard dropped after unlocking could clear a successor's mark.
+        let mut slow = worker && on_slow_core();
+        self.running_slow.store(slow, Release);
 
         let by_size = largest_first();
         let mut completed = 0usize;
         let mut prev: Option<(Vec<u64>, bool)> = None;
         let mut tracing = false;
         let mut timing = None;
-        let mut back: This = std::ptr::null();
         loop {
-            let (chunk, wake_done, need_back) = {
+            // Check migration once per boundary outside the front's lock.
+            if worker && let Some((_, false)) = &prev {
+                let now_slow = on_slow_core();
+                if slow != now_slow {
+                    slow = now_slow;
+                    self.running_slow.store(slow, Release);
+                }
+            }
+            let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
                 if let Some((done_chunk, closed)) = prev.take() {
                     if let Some(t) = inner.trace_mut() && let Some(sample) = timing.take() {
@@ -1676,6 +1910,7 @@ impl Recording {
                         let kept = inner.take_finished();
                         let next_chunk = inner.next_chunk();
                         let refs = if next_chunk.is_none() {
+                            self.running_slow.store(false, Release);
                             inner.scheduled = false;
                             std::mem::take(&mut inner.refs)
                         } else {
@@ -1692,16 +1927,9 @@ impl Recording {
                         if !refs.is_empty() {
                             release_refs(refs);
                         }
-                        (next_chunk?, false, false)
+                        (next_chunk?, false)
                     } else {
                         completed += 1;
-                        // The OS may have moved this thread between chunks.
-                        if worker {
-                            let slow = on_slow_core();
-                            if slow != self.running_slow.load(Relaxed) {
-                                self.running_slow.store(slow, Release);
-                            }
-                        }
                         // When a burst starts mid-recording, return excess
                         // background work at a chunk boundary. Keep scheduled
                         // set and never surrender a recording with a waiter.
@@ -1714,39 +1942,43 @@ impl Recording {
                                 && let Ok(mut ready) = READY.try_lock()
                                 && active.yield_excess(limit)
                             {
+                                self.running_slow.store(false, Release);
                                 ready.queue.push_back(self.clone());
                                 return None;
                             }
                         }
                         if worker
                             && SUBMITTING.load(Acquire) != 0
-                            && completed.is_multiple_of(worker_quantum())
+                            && completed.is_multiple_of(quantum_override().unwrap_or(1))
                             && !self.required.load(Acquire)
                             && inner.has_pending()
                             && !wake
+                            && required_queued()
                             && let Ok(mut ready) = READY.try_lock()
                             && let Some(next) = handoff(&mut ready.queue, self, by_size)
                         {
                             // Exchange one active recording for one queued one.
                             // The number of runnable jobs has not changed.
+                            self.running_slow.store(false, Release);
                             if let Some(t) = inner.trace_mut() {
                                 t.queued = Some(std::time::Instant::now());
                                 t.handoffs += 1;
                             }
                             return Some(next);
                         }
-                        // A submitter sleeps on this list and runs on a better
-                        // core than this thread: give it the rest.
+                        // A submitter sleeps on this list and asks for it: yield
+                        // on a slow core, under `Always`, or for a fast-core
+                        // submitter's single-list serial tail.
+                        let takeover_req = self.takeover.load(Acquire);
                         if worker
-                            && self.takeover.load(Acquire)
+                            && takeover_req != TAKEOVER_NONE
                             && inner.pending_chunks() >= TAKEOVER_MIN_CHUNKS
-                            && give_takeover()
+                            && give_takeover_for(takeover_req, slow)
                         {
                             inner.yielded = true;
                             // Given up and not taken yet: the submitter looks
                             // for it first.
                             self.running_slow.store(true, Release);
-                            slow_mark.keep = true;
                             if let Some(t) = inner.trace_mut() {
                                 t.queued = Some(std::time::Instant::now());
                                 t.handoffs += 1;
@@ -1757,6 +1989,7 @@ impl Recording {
                         }
                         let next_chunk = inner.next_chunk();
                         if next_chunk.is_none() {
+                            self.running_slow.store(false, Release);
                             inner.scheduled = false;
                             drop(inner);
                             if wake {
@@ -1764,10 +1997,11 @@ impl Recording {
                             }
                             return None;
                         }
-                        (next_chunk.unwrap(), wake, false)
+                        (next_chunk.unwrap(), wake)
                     }
                 } else {
                     let Some(chunk) = inner.next_chunk() else {
+                        self.running_slow.store(false, Release);
                         inner.scheduled = false;
                         let wake = self.waiters.load(Acquire) != 0;
                         drop(inner);
@@ -1780,11 +2014,7 @@ impl Recording {
                         tracing = true;
                         t.resume(std::time::Instant::now());
                     }
-                    let existing_back = inner.back;
-                    if existing_back != 0 {
-                        back = existing_back as This;
-                    }
-                    (chunk, false, existing_back == 0)
+                    (chunk, false)
                 }
             };
             if wake_done {
@@ -1792,11 +2022,9 @@ impl Recording {
             }
             // Allocate/pop the host back-list off `self.inner` so recording and
             // submitting threads never stall behind `BACKS` or `CreateCommandList`.
-            if need_back {
-                let b = back_list(self.kind) as usize;
-                self.back_ptr.store(b, Release);
-                held(&self.inner).back = b;
-                back = b as This;
+            if back.is_null() {
+                back = back_list(self.kind);
+                self.back_ptr.store(back as usize, Release);
             }
             if mode.peak_priority() > 0 && let Some((s, ep)) = active_epoch {
                 let slot = &WORKER_SLOTS[s];
@@ -1824,60 +2052,109 @@ impl Recording {
     }
 }
 
-impl Drop for Recording {
-    fn drop(&mut self) {
-        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        if inner.back != 0 {
-            // FG inputs are keyed by the translated back, never the front.
-            // Its next RESET may now be arbitrarily far away if lists are
-            // elided. Retire abandoned inputs before pooling that back.
-            if *self.abandoned.get_mut() {
-                crate::dlssfg::discard_recording(inner.back as This);
-                // SAFETY: the last owner has exclusive access to the back
-                // until it is returned to the pool below.
-                unsafe { super::recording(inner.back as This) }.discard_hudless();
-            }
-            if !inner.closed {
-                // Left in the middle.
-                super::close(inner.back as This);
-            }
-            let pool = usize::from(compute_for(self.kind));
-            let keep = {
-                let mut backs = held(&BACKS[pool]);
-                (backs.len() < backs_most()).then(|| backs.push(inner.back)).is_some()
-            };
-            if !keep {
-                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
-            }
-        }
-        // A partial recording can still refer to its words while close flushes it.
-        give_back(inner.take_all());
-        let refs = std::mem::take(&mut inner.refs);
-        if !refs.is_empty() {
-            release_refs(refs);
-        }
+/// Releases GPU scratch, `Pool::Bind` constant slabs, command allocator
+/// leases, and queued uploads on an abandoned (unsubmitted) back-list before
+/// it re-enters [`BACKS`] or drops.
+fn release_abandoned_back(back: This) {
+    // SAFETY: caller owns `back` exclusively.
+    let list = unsafe { super::recording(back) };
+    if list.taken {
+        return;
+    }
+    list.discard_hudless();
+    list.uploads.clear();
+    if list.uploads.capacity() > 64 {
+        list.uploads = Vec::new();
+    }
+    list.earlier.clear();
+    list.gate.clear();
+    list.pins.clear();
+    list.borrowed = false;
+    list.worked = false;
+    list.syncs = 0;
+    list.state.clear();
+    if let Some(host) = list.host.as_ref() {
+        host.release();
     }
 }
 
-/// A list of ours, closed (opened by its stream's first call, a reset).
-/// One kept is taken only if its host list is of the type `kind`'s queue
-/// takes ([`compute_for`]).
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        let back = *self.back_ptr.get_mut() as This;
+        if !back.is_null() {
+            let abandoned = *self.abandoned.get_mut();
+            if abandoned {
+                // FG inputs are keyed by the back. An elided next recording
+                // may leave it pooled indefinitely before the next RESET.
+                crate::dlssfg::discard_recording(back);
+                // SAFETY: the last owner has exclusive access to the back.
+                unsafe { super::recording(back) }.discard_hudless();
+            }
+            if !inner.closed {
+                super::close(back);
+            }
+            if abandoned || !inner.closed {
+                release_abandoned_back(back);
+            }
+            // SAFETY: the last Arc owns the box allocated by back_list.
+            unsafe { recycle_back(back) };
+        }
+        // A partial recording can still refer to its words while close flushes it.
+        for chunk in &inner.chunks[inner.finished..] {
+            discard_uploads(chunk);
+        }
+        give_back(inner.take_all());
+        release_refs(std::mem::take(&mut inner.refs));
+    }
+}
+
+/// # Safety
+/// Takes exclusive ownership of a closed back allocated by [`back_list`].
+unsafe fn recycle_back(back: This) {
+    // SAFETY: the recording has no more owners or queue borrows.
+    let list = unsafe { super::recording(back) };
+    // A detach pins the old hosts until reset or final release. Don't
+    // strand their leases in the pool or charge their cleanup to RESET.
+    list.pins.clear();
+    list.borrowed = false;
+    if let Some(host) = &list.host {
+        // Classify once by the actual host. A failed creation has no host
+        // and must never occupy a slot that no future lookup can use.
+        let pool = &BACKS[usize::from(host.compute)];
+        let released = Arc::strong_count(host) == 1 && host.released();
+        let mut excess = 0;
+        if released {
+            let bytes = host.indirect_bytes();
+            if bytes > super::INDIRECT_HOT_MIN {
+                if pool.reserve_indirect(bytes, backs_indirect_cap()) {
+                    excess = bytes;
+                } else if let Some((buf, freed)) = host.take_oversized_indirect(super::INDIRECT_HOT_MIN) {
+                    drop(buf);
+                    super::INDIRECT_SHED.fetch_add(freed, Relaxed);
+                }
+            }
+        }
+        let entry = BackEntry { ptr: back as usize, indirect_excess: excess };
+        if pool.put(entry, backs_most()) {
+            return;
+        }
+        if released {
+            // On overflow let HostLease return this spare to super::IDLE.
+            host.ran.store(true, Relaxed);
+        }
+    }
+    // SAFETY: no pool accepted this box.
+    unsafe { drop(Box::from_raw(back as *mut List)) };
+}
+
+/// A closed back, opened by its stream's first call (RESET).
 fn back_list(kind: u32) -> This {
-    let compute = compute_for(kind);
-    let kept = {
-        let mut backs = held(&BACKS[usize::from(compute)]);
-        let at = backs.iter().rposition(|&back| {
-            // SAFETY: a list of ours nobody uses.
-            let list = unsafe { super::recording(back as This) };
-            list.host.as_ref().is_some_and(|host| host.compute == compute)
-        });
-        at.map(|at| backs.swap_remove(at))
-    };
-    if let Some(back) = kept {
-        // SAFETY: a list of ours nobody uses.
-        unsafe { (*(back as *mut List)).kind = kind };
-        return back as This;
+    let pool = &BACKS[usize::from(compute_for(kind))];
+    if let Some(ptr) = pool.take(SHARD.get()) {
+        // SAFETY: pop transfers exclusive ownership of a matching host type.
+        unsafe { (*(ptr as *mut List)).kind = kind };
+        return ptr as This;
     }
     Box::into_raw(super::back_list_boxed(kind)).cast_const().cast()
 }
@@ -1894,9 +2171,9 @@ fn cores_mode() -> cores::CoresMode {
 
 /// Whether the translators are bound beside the title's threads
 /// (`LARP_THIN_CORES=all|fast|auto`, [`cores::CoresMode`]). `auto` (the
-/// default) binds them on hybrid hosts with a bound pool of at least 16 fast
-/// processors (8 P-cores), where they otherwise land on idle E-cores and the
-/// submitter waits on the slower core for the largest list's serial tail.
+/// default) binds them on hybrid hosts with a bound pool of at least 24 fast
+/// processors (12+ P-cores with HT), leaving 8P/6P pools free on all cores
+/// with [`TakeoverMode::Auto`] rescuing slow E-core lists and serial tails.
 fn fast_cores_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1993,16 +2270,15 @@ fn alike_cores_tail(mode: cores::TakeoverMode, hybrid: bool, pending: usize) -> 
 }
 
 /// Whether a thread of ours asked for its list gives it up
-/// ([`cores::TakeoverMode::give`], and on alike cores [`alike_cores_tail`]).
-fn give_takeover() -> bool {
+/// ([`cores::TakeoverMode::give`], or for a fast-core submitter's single-list
+/// serial tail via [`TAKEOVER_TAIL`]).
+fn give_takeover_for(req: u8, slow: bool) -> bool {
     let mode = takeover_mode();
     // (Tests decide the cores; the host's kind is left out of them.)
     if cfg!(test) {
-        return mode.give(on_slow_core());
+        return mode.give(slow);
     }
-    // The flag a submitter sets is only set on alike cores for its last
-    // list ([`alike_cores_tail`] with its pending count), so give it up.
-    mode.give(on_slow_core()) || alike_cores_tail(mode, hybrid_host(), 1)
+    mode.give(slow) || (req == TAKEOVER_TAIL && mode.give_tail())
 }
 
 static TOPOLOGY: OnceLock<(usize, usize)> = OnceLock::new();
@@ -2063,7 +2339,7 @@ fn start() {
                         let submitting = SUBMITTING.load(Acquire) != 0;
                         let capped = !ready.queue.is_empty() && !submitting
                             && ACTIVE_WORKERS.load(Acquire) >= background_limit(n, stream_pressure());
-                        if !capped && let Some(r) = take_ready(&mut ready.queue, submitting, by_size) {
+                        if !capped && let Some(r) = take_ready_global(&mut ready.queue, submitting, by_size) {
                             // Admissions are serialized by READY. Count calm work too so a
                             // pressure transition sees already-running background slices.
                             break (r, ActiveWorker::admit(slot));
@@ -2085,7 +2361,7 @@ fn start() {
                         } else {
                             WORK.wait(ready).unwrap_or_else(|e| e.into_inner())
                         };
-                        ready.idle -= 1;
+                        ready.resumed();
                     }
                 };
                 loop {
@@ -2118,7 +2394,8 @@ fn start() {
         cores_mode = cores_mode().label(),
         hybrid = cores::classes().is_some_and(|c| c.hybrid()),
         takeover = takeover_mode().label(),
-        quantum = worker_quantum(),
+        quantum = quantum_override().unwrap_or(1),
+        backlog_limit = backlog_limit(),
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
 }
@@ -2233,7 +2510,7 @@ fn promote_pending(
     for r in ordered.rev() {
         ready.queue.push_front(r);
     }
-    let wake = remaining.min(ready.idle);
+    let wake = ready.reserve_wakes(remaining);
     (first, wake)
 }
 
@@ -2252,33 +2529,40 @@ fn sort_pending(pending: &mut [Arc<Recording>], by_size: bool) {
 /// the submitter, the rest go to the front of the queue in order, and the
 /// queue's other entries keep theirs. The same result as the scan per list.
 fn promote_burst(pending: &[Arc<Recording>], queue: &Mutex<ReadyQueue>) -> (Option<Arc<Recording>>, usize) {
-    // Pending holds the pointers live. Rank duplicates by their first slot.
-    let mut ranks = crate::host::FastMap::default();
-    ranks.reserve(pending.len());
-    for (rank, rec) in pending.iter().enumerate() {
-        ranks.entry(Arc::as_ptr(rec) as usize).or_insert(rank);
-    }
-    let mut slots: Vec<Option<Arc<Recording>>> = vec![None; pending.len()];
+    let ranks = PendingRanks::of(pending);
+    let mut slots = vec![None; pending.len()];
     let mut ready = held(queue);
-    for _ in 0..ready.queue.len() {
-        let Some(rec) = ready.queue.pop_front() else { break };
-        if let Some(&rank) = ranks.get(&(Arc::as_ptr(&rec) as usize))
+    let moved = move_ranked(&mut ready.queue, &ranks, &mut slots);
+    if moved == 0 {
+        return (None, 0);
+    }
+    (ready.queue.pop_front(), ready.reserve_wakes(moved - 1))
+}
+
+// Scatter the queued Arcs into preallocated rank slots and push them back
+// in order. No sorting, Arc churn or allocation while holding READY.
+fn move_ranked(
+    queue: &mut VecDeque<Arc<Recording>>,
+    ranks: &PendingRanks,
+    slots: &mut [Option<Arc<Recording>>],
+) -> usize {
+    for _ in 0..queue.len() {
+        let Some(rec) = queue.pop_front() else { break };
+        if let Some(rank) = ranks.rank(&rec)
             && !rec.done()
             && slots[rank].is_none()
         {
             slots[rank] = Some(rec);
         } else {
-            ready.queue.push_back(rec);
+            queue.push_back(rec);
         }
     }
-    let mut ordered = slots.iter_mut().filter_map(Option::take);
-    let first = ordered.next();
-    let mut remaining = 0;
-    for rec in ordered.rev() {
-        ready.queue.push_front(rec);
-        remaining += 1;
+    let mut moved = 0;
+    for rec in slots.iter_mut().rev().filter_map(Option::take) {
+        queue.push_front(rec);
+        moved += 1;
     }
-    (first, remaining.min(ready.idle))
+    moved
 }
 
 /// The places of a submission's pending recordings in their order (the
@@ -2435,14 +2719,18 @@ pub(crate) fn close(lists: &[This], here: bool) -> Closed {
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
     if prioritize && lists.len() > 1 {
+        let mut marked_any = false;
         for &l in lists {
             if is_front(l)
                 && let Some(r) = &locked_front(l).recording
                 && !r.done()
             {
                 priority.get_or_insert_with(Submission::begin);
-                r.required.store(true, Release);
+                marked_any |= !r.required.swap(true, AcqRel);
             }
+        }
+        if marked_any {
+            mark_required_gen();
         }
     }
     for &l in lists {
@@ -2455,7 +2743,9 @@ pub(crate) fn close(lists: &[This], here: bool) -> Closed {
         // Workers may take work while this loop closes the rest of the batch.
         if prioritize && let Some(r) = &front.recording && !r.done() {
             priority.get_or_insert_with(Submission::begin);
-            r.required.store(true, Release);
+            if !r.required.swap(true, AcqRel) {
+                mark_required_gen();
+            }
         }
         front.close();
         front.submitted = true;
@@ -2496,11 +2786,11 @@ impl Closed {
         self.lists
     }
 
-    /// Marks the recordings still to translate `required` and counts the
-    /// submission in [`SUBMITTING`] until it has been waited for
-    /// ([`wait_help`]). Whoever takes [`READY`] next sees them first, and
-    /// a thread of ours on a background list gives it back for one of them
-    /// at its next quantum; a queued one goes to the front.
+    /// Marks the recordings still to translate `required`, counts the
+    /// submission in [`SUBMITTING`] until waited for ([`wait_help`]), moves
+    /// still-queued ones to the front of [`READY`] in `work_key` order, and
+    /// wakes idle workers immediately — even when [`early_priority`] already
+    /// set `required` during [`close`].
     fn urgent(&mut self) {
         self.pending.retain(|r| !r.done());
         if self.pending.is_empty() {
@@ -2510,33 +2800,42 @@ impl Closed {
         for rec in &self.pending {
             marked |= !rec.required.swap(true, AcqRel);
         }
+        if marked {
+            mark_required_gen();
+        }
         self.priority.get_or_insert_with(Submission::begin);
-        if !marked {
-            return;
+        if priority_mode() == PriorityMode::Demand {
+            for rec in &self.pending {
+                boost_owner(rec, false);
+            }
         }
         // The order [`promote_pending`] would put them in (copies and
         // compute first), so the wait claims from the front as it would.
         sort_pending(&mut self.pending, largest_first());
-        // Queued before they were required, they wait at the back: put them
-        // at the front, in their order, for the threads to take.
-        let ranks = PendingRanks::of(&self.pending);
         let wake = {
             let mut ready = held(&READY);
-            let mut ours = smallvec::SmallVec::<[(usize, Arc<Recording>); 8]>::new();
-            ready.queue.retain(|r| match ranks.rank(r) {
-                Some(rank) => {
-                    ours.push((rank, r.clone()));
-                    false
+            if ready.queue.is_empty() {
+                0
+            } else if self.pending.len() == 1 {
+                let target = &self.pending[0];
+                if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, target))
+                    && let Some(r) = ready.queue.remove(pos)
+                {
+                    ready.queue.push_front(r);
+                    ready.reserve_wakes(usize::from(!self.here))
+                } else {
+                    0
                 }
-                None => true,
-            });
-            ours.sort_by_key(|&(rank, _)| rank);
-            let moved = ours.len();
-            for (_, r) in ours.into_iter().rev() {
-                ready.queue.push_front(r);
+            } else {
+                drop(ready);
+                let ranks = PendingRanks::of(&self.pending);
+                let mut slots = smallvec::SmallVec::<[Option<Arc<Recording>>; PENDING_FEW]>::new();
+                slots.resize_with(self.pending.len(), || None);
+                let mut ready = held(&READY);
+                let moved = move_ranked(&mut ready.queue, &ranks, &mut slots);
+                // The waiter takes one itself.
+                ready.reserve_wakes(moved.saturating_sub(usize::from(self.here)))
             }
-            // The waiter takes one itself.
-            moved.saturating_sub(usize::from(self.here)).min(ready.idle)
         };
         self.promoted = true;
         wake_workers(wake);
@@ -2605,7 +2904,12 @@ impl Closed {
                 if pending.is_empty() {
                     break;
                 }
-                let take_over = asks || (alike && alike_cores_tail(mode, false, pending.len()));
+                let tail_fast = !cfg!(test)
+                    && mode == cores::TakeoverMode::Auto
+                    && pending.len() == 1
+                    && !on_slow_core();
+                let take_over = asks || tail_fast || (alike && alike_cores_tail(mode, false, pending.len()));
+                let want_req = if tail_fast { TAKEOVER_TAIL } else { TAKEOVER_SLOW };
                 if check_ready {
                     // The ranks are made before `READY` is taken, and the queue is
                     // looked through once under it ([`claim_ranked`]), not once per
@@ -2647,15 +2951,15 @@ impl Closed {
                     // meanwhile (its thread looks under its lock), then it is
                     // taken here.
                     if let Some(old) = asked.take_if(|a| !Arc::ptr_eq(a, &target)) {
-                        old.takeover.store(false, Release);
+                        old.takeover.store(TAKEOVER_NONE, Release);
                         if !old.done() && held(&old.inner).take_yielded() {
                             takeovers += 1;
                             run_inline(old);
                             continue;
                         }
                     }
-                    if !target.takeover.load(Relaxed) {
-                        target.takeover.store(true, Release);
+                    if target.takeover.load(Relaxed) != want_req {
+                        target.takeover.store(want_req, Release);
                     }
                     asked = Some(target.clone());
                 }
@@ -2668,17 +2972,22 @@ impl Closed {
                 }
                 if !target.done() {
                     let start = (threshold != 0).then(std::time::Instant::now);
-                    let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
-                    // A pending list not marked `required` (early priority off)
-                    // can be handed back to `READY` at a chunk boundary
-                    // (`handoff`, `yield_excess`): look there again at once
-                    // rather than after the next 5 ms timeout.
-                    if recheck_ready(notified, &pending) {
-                        check_ready = true;
-                    }
+                    let outcome = target.wait_for_change(inner, true, std::time::Duration::from_millis(2));
                     if let Some(start) = start {
                         sleep_us += start.elapsed().as_micros() as u64;
                         waits += 1;
+                    }
+                    if outcome == WaitOutcome::Takeover {
+                        takeovers += 1;
+                        run_inline(target);
+                        continue;
+                    }
+                    // A pending list not marked `required` (early priority off)
+                    // can be handed back to `READY` at a chunk boundary
+                    // (`handoff`, `yield_excess`): look there again at once
+                    // rather than after the next 2 ms timeout.
+                    if recheck_ready(outcome == WaitOutcome::Notified, &pending) {
+                        check_ready = true;
                     }
                 }
             }
@@ -3024,6 +3333,12 @@ macro_rules! plain {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
+        fn plain_name(op: u64) -> &'static str {
+            match op {
+                $(n if n == Plain::$op as u64 => stringify!($op),)*
+                _ => "UNKNOWN",
+            }
+        }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             let f = front(this);
             $(Word::retain($a, f);)*
@@ -3493,6 +3808,17 @@ extern "system" fn copy_texture_region_x(
 // ---------------------------------------------------------------------------
 // The calls made of the words.
 
+/// Only for unconsumed words. Translation itself takes ownership of each
+/// UPLOAD, so finished chunks must never be passed here.
+fn discard_uploads(stream: &[u64]) {
+    for (op, args) in commands(stream) {
+        if op == UPLOAD {
+            // SAFETY: allocate_upload records each owned box exactly once.
+            unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
+        }
+    }
+}
+
 /// Both translation and abandonment must skip complete payloads, including
 /// inline data that happens to look like an upload command.
 #[inline]
@@ -3528,6 +3854,31 @@ fn at_slice<T>(w: &[u64], from: usize, count: usize) -> &[T] {
     unsafe { std::slice::from_raw_parts(w[from..].as_ptr().cast::<T>(), count) }
 }
 
+fn op_name(op: u64) -> &'static str {
+    match op {
+        RESET => "RESET",
+        CLOSE => "CLOSE",
+        UPLOAD => "UPLOAD",
+        BARRIER => "BARRIER",
+        BARRIER_GROUPS => "BARRIER_GROUPS",
+        VIEWPORTS => "VIEWPORTS",
+        SCISSORS => "SCISSORS",
+        BLEND_FACTOR => "BLEND_FACTOR",
+        HEAPS => "HEAPS",
+        COMPUTE_CONSTANTS => "COMPUTE_CONSTANTS",
+        GRAPHICS_CONSTANTS => "GRAPHICS_CONSTANTS",
+        INDEX_BUFFER => "INDEX_BUFFER",
+        VERTEX_BUFFERS => "VERTEX_BUFFERS",
+        TARGETS => "TARGETS",
+        CLEAR_RTV => "CLEAR_RTV",
+        CLEAR_DSV => "CLEAR_DSV",
+        COPY_TEXTURE => "COPY_TEXTURE",
+        TABLE => "TABLE",
+        ROOT_VIEW => "ROOT_VIEW",
+        _ => plain_name(op),
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
@@ -3535,6 +3886,8 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
     let (mut calls, mut closed) = (0u64, false);
     let mut counts = ChunkCounts::default();
     let mut skip = abandoned.load(Acquire);
+    let trace_op_us = trace_us().min(4_000);
+    let trace_ops = trace_op_us > 0;
     // Helper re-borrows `back` freshly per opcode so cold `super::*` calls
     // (such as `RESET`, `WAIT_*`, `WRITE*`, `CLOSE`) never alias an active recording borrow.
     let back_mut = || -> &mut Recorded {
@@ -3559,6 +3912,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        let op_t0 = trace_ops.then(std::time::Instant::now);
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             op if op == Plain::SET_PIPELINE as u64 => {
@@ -3815,6 +4169,19 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 let _ = run_plain(op, list, w);
             }
         }
+        if let Some(t0) = op_t0 {
+            let us = t0.elapsed().as_micros() as u64;
+            if us >= trace_op_us {
+                tracing::info!(
+                    op,
+                    name = op_name(op),
+                    call = calls,
+                    n,
+                    ms = format_args!("{:.2}", us as f64 / 1000.0),
+                    "thin_op slow"
+                );
+            }
+        }
     }
     (calls, closed)
 }
@@ -3916,9 +4283,9 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn translator_priority_defaults_above_normal_and_preserves_overrides() {
+    fn translator_priority_defaults_to_demand_and_preserves_overrides() {
         assert_eq!(priority_for(None), 1);
-        assert_eq!(PriorityMode::parse(None), PriorityMode::AboveNormal);
+        assert_eq!(PriorityMode::parse(None), PriorityMode::Demand);
         for asked in [Some("fast"), Some("Normal"), Some(""), Some("demand"), Some("auto")] {
             assert_eq!(priority_for(asked), 1);
             assert_eq!(PriorityMode::parse(asked), PriorityMode::Demand);
@@ -3998,8 +4365,8 @@ mod scheduler_tests {
                 let pending: Vec<_> = (0..n).map(|_| jobs[random() % 60].clone()).collect();
                 let mut order = VecDeque::from(jobs[8..].to_vec());
                 order.rotate_left(random() % 60);
-                let burst = Mutex::new(ReadyQueue { queue: order.clone(), idle });
-                let scalar = Mutex::new(ReadyQueue { queue: order, idle });
+                let burst = Mutex::new(ReadyQueue { queue: order.clone(), idle, waking: 0 });
+                let scalar = Mutex::new(ReadyQueue { queue: order, idle, waking: 0 });
                 let (a, wake_a) = promote_burst(&pending, &burst);
                 let (b, wake_b) = promote_scalar(&pending, &scalar);
                 assert_eq!(a.as_ref().map(Arc::as_ptr), b.as_ref().map(Arc::as_ptr), "n {n} idle {idle}");
@@ -4012,7 +4379,7 @@ mod scheduler_tests {
     #[test]
     fn racing_burst_promotions_and_worker_claim_each_entry_once() {
         let jobs: Vec<_> = (0..64).map(|_| job(true)).collect();
-        let queue = Mutex::new(ReadyQueue { queue: jobs.clone().into(), idle: 1 });
+        let queue = Mutex::new(ReadyQueue { queue: jobs.clone().into(), idle: 1, waking: 0 });
         let gate = std::sync::Barrier::new(3);
         let mut claims = std::thread::scope(|scope| {
             let submit = || {
@@ -4035,15 +4402,14 @@ mod scheduler_tests {
     fn submitted_keeps_direct_and_duplicate_slots_after_a_missing_back() {
         let direct = super::upload_tests::closed_list();
         let direct_ptr: This = (&raw const *direct).cast();
-        let back = super::upload_tests::closed_list();
-        let back_ptr: This = (&raw const *back).cast();
+        let back_ptr: This = Box::into_raw(super::upload_tests::closed_list()).cast();
         let finished = |ptr: This| {
             let mut list = super::upload_tests::closed_list();
             list.object = Object::new(&THIN_FUNCTIONS);
             let recording = job(false);
-            // The fixture owns the list. Publish only the completed pointer,
-            // keeping it out of the recording's recycling pool.
+            // Transfer ownership of the CPU-only back to the recording.
             recording.back_ptr.store(ptr as usize, Release);
+            held(&recording.inner).closed = true;
             recording.done.store(true, Release);
             list.thin.get_mut().unwrap().recording = Some(recording);
             list
@@ -4268,7 +4634,7 @@ mod scheduler_tests {
             let mut sorted = pending.clone();
             sort_pending(&mut sorted, by_size);
             assert!(sorted.iter().zip(expected).all(|(got, want)| Arc::ptr_eq(got, want)));
-            let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
+            let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3, waking: 0 });
             let (first, wake) = promote_pending(&mut pending, &queue, by_size);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
@@ -4319,6 +4685,7 @@ mod scheduler_tests {
             let queue = Mutex::new(ReadyQueue {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
+                waking: 0,
             });
             let (first, wake) = promote_pending(&mut pending, &queue, by_size);
             let first = first.unwrap();
@@ -4348,6 +4715,7 @@ mod scheduler_tests {
         let queue = Mutex::new(ReadyQueue {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
+            waking: 0,
         });
         let (first, wake) = promote_pending(&mut pending, &queue, true);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
@@ -4407,17 +4775,15 @@ mod scheduler_tests {
         assert!(a.required.load(Acquire) && b.required.load(Acquire));
         assert!(!background.required.load(Acquire), "later lists keep their place");
         assert!(closed.priority.is_some() && SUBMITTING.load(Acquire) != 0);
-        if early_priority() {
-            // Already `required` at the close (`LARP_THIN_EARLY_PRIORITY`,
-            // default on): threads take them first wherever they are queued
-            // ([`take_ready`]), and the wait promotes them.
-            assert!(!closed.promoted);
+        // Promoted to the front of READY at close even when early_priority is on,
+        // in `work_key` order (largest-first when enabled, else submission order).
+        let (pa, pb, pg) = (in_ready(&a).unwrap(), in_ready(&b).unwrap(), in_ready(&background).unwrap());
+        if largest_first() {
+            assert!(pb < pa && pa < pg, "{pa} {pb} {pg}");
         } else {
-            // Ahead of the background list, in the submission's order.
-            let (pa, pb, pg) = (in_ready(&a).unwrap(), in_ready(&b).unwrap(), in_ready(&background).unwrap());
             assert!(pa < pb && pb < pg, "{pa} {pb} {pg}");
-            assert!(closed.promoted, "promoted once, at the close");
         }
+        assert!(closed.promoted, "promoted once, at the close");
         assert_eq!(*closed.wait(), [back_a as This, direct_ptr, back_b as This]);
         for rec in [&a, &b] {
             assert!(rec.done());
@@ -4500,17 +4866,13 @@ mod scheduler_tests {
         assert!(closed.priority.is_some());
         assert!(recs.iter().all(|(r, _)| r.required.load(Acquire)));
         assert!(!background.required.load(Acquire));
-        if early_priority() {
-            // `required` at the close already: the wait promotes them
-            // (see the test above).
-            assert!(!closed.promoted);
-        } else {
-            assert!(closed.promoted);
-            let places: Vec<usize> = recs.iter().map(|(r, _)| in_ready(r).unwrap()).collect();
-            let behind = in_ready(&background).unwrap();
-            assert!(places.windows(2).all(|w| w[0] < w[1]), "submission order: {places:?}");
-            assert!(places.iter().all(|&p| p < behind), "all ahead of the later list");
-        }
+        assert!(closed.promoted);
+        let mut expected_order: Vec<_> = recs.iter().map(|(r, _)| r.clone()).collect();
+        sort_pending(&mut expected_order, largest_first());
+        let places: Vec<usize> = expected_order.iter().map(|r| in_ready(r).unwrap()).collect();
+        let behind = in_ready(&background).unwrap();
+        assert!(places.windows(2).all(|w| w[0] < w[1]), "work_key order: {places:?}");
+        assert!(places.iter().all(|&p| p < behind), "all ahead of the later list");
         let made = closed.wait();
         let backs: Vec<This> = recs.iter().map(|&(_, b)| b as This).collect();
         assert_eq!(*made, backs[..]);
@@ -4584,6 +4946,71 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn back_lanes_share_capacity_and_drain_across_workers() {
+        let pool = BackPool::new();
+        for limit in [48, 108, 192] {
+            let mut accepted = Vec::new();
+            for ptr in 1..=225 {
+                if pool.put(BackEntry { ptr, indirect_excess: 0 }, limit) {
+                    accepted.push(ptr);
+                }
+            }
+            assert_eq!(accepted.len(), limit);
+            let mut taken = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..BACK_LANES).map(|first| {
+                    let pool = &pool;
+                    scope.spawn(move || std::iter::from_fn(|| pool.take(first)).collect::<Vec<_>>())
+                }).collect();
+                workers.into_iter().flat_map(|w| w.join().unwrap()).collect::<Vec<_>>()
+            });
+            taken.sort_unstable();
+            assert_eq!(taken, accepted);
+            assert!(pool.take(MOST_THREADS).is_none());
+        }
+    }
+
+    #[test]
+    fn back_scratch_cap_is_shared_and_overflow_refunds_its_reservation() {
+        let pool = BackPool::new();
+        let bytes = 1 << 20;
+        std::thread::scope(|scope| {
+            for ptr in 1..=BACK_LANES {
+                let pool = &pool;
+                scope.spawn(move || {
+                    if pool.reserve_indirect(bytes, 3 * bytes) {
+                        assert!(pool.put(BackEntry { ptr, indirect_excess: bytes }, 48));
+                    }
+                });
+            }
+        });
+        assert_eq!(pool.indirect.load(Relaxed), 3 * bytes);
+        assert!(!pool.reserve_indirect(bytes, 3 * bytes));
+        assert!(pool.reserve_indirect(bytes, 0));
+        assert!(!pool.put(BackEntry { ptr: 9, indirect_excess: bytes }, 0));
+        assert_eq!(pool.indirect.load(Relaxed), 3 * bytes);
+        assert_eq!(std::iter::from_fn(|| pool.take(0)).count(), 3);
+        assert_eq!(pool.indirect.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn promotion_does_not_wake_workers_already_notified_for_the_batch() {
+        let mut ready = ReadyQueue { idle: 8, ..ReadyQueue::new() };
+        for queued in 1..=225 {
+            assert_eq!(ready.reserve_wakes(queued), usize::from(queued <= 8));
+        }
+        assert_eq!(ready.reserve_wakes(225), 0);
+        for _ in 0..8 {
+            ready.resumed();
+        }
+        assert_eq!((ready.idle, ready.waking), (0, 0));
+        ready.idle = 3;
+        ready.resumed(); // Spurious return or timeout while capped.
+        assert_eq!(ready.reserve_wakes(1), 1);
+        assert_eq!(ready.reserve_wakes(1), 0);
+        assert_eq!(ready.reserve_wakes(2), 1);
+    }
+
+    #[test]
     fn wakes_are_one_notify_per_promoted_list_never_a_broadcast() {
         for n in [0usize, 1, 2, 7] {
             let mut notified = 0;
@@ -4632,7 +5059,6 @@ mod scheduler_tests {
         // Exercise the real worker with a CPU-only back list. A live D3D
         // list must be reset before CLOSE, which this fixture never submits.
         let back = Box::into_raw(super::upload_tests::closed_list()) as usize;
-        held(&rec.inner).back = back;
         rec.back_ptr.store(back, Release);
         for whole in [false, true] {
             {
@@ -4648,7 +5074,7 @@ mod scheduler_tests {
                     let mut inner = held(&r.inner);
                     tx.send(()).unwrap();
                     while if whole { !r.done() } else { r.translated.load(Acquire) == 0 } {
-                        assert!(r.wait_for_change(inner, whole, std::time::Duration::from_secs(5)));
+                        assert_eq!(r.wait_for_change(inner, whole, std::time::Duration::from_secs(5)), WaitOutcome::Notified);
                         inner = held(&r.inner);
                     }
                 });
@@ -4661,8 +5087,7 @@ mod scheduler_tests {
             assert_eq!(rec.waiters.load(Acquire), 0);
             assert_eq!(held(&rec.inner).progress_waiters, 0);
         }
-        let back = std::mem::take(&mut held(&rec.inner).back);
-        rec.back_ptr.store(0, Release);
+        let back = rec.back_ptr.swap(0, AcqRel);
         // SAFETY: the scoped workers have joined. Reclaim the test fixture
         // here so the CPU-only list never enters the device recycling pool.
         unsafe { drop(Box::from_raw(back as *mut List)) };
@@ -4685,7 +5110,6 @@ mod scheduler_tests {
         let rec = job(true);
         let back = Box::into_raw(super::upload_tests::closed_list()) as usize;
         let mut inner = held(&rec.inner);
-        inner.back = back;
         inner.scheduled = true;
         // Full-size buffers: translated chunks are recycled into the shared
         // word pool, which other tests take chunk-sized buffers from.
@@ -4704,8 +5128,7 @@ mod scheduler_tests {
     }
 
     fn reclaim(rec: &Recording, back: usize) {
-        assert_eq!(std::mem::take(&mut held(&rec.inner).back), back);
-        rec.back_ptr.store(0, Release);
+        assert_eq!(rec.back_ptr.swap(0, AcqRel), back);
         // SAFETY: no thread translates it any more. Reclaim the fixture so
         // the CPU-only list never enters the device recycling pool.
         unsafe { drop(Box::from_raw(back as *mut List)) };
@@ -4735,7 +5158,7 @@ mod scheduler_tests {
 
         // Asked for, with fewer than TAKEOVER_MIN_CHUNKS left after the first.
         let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS - 1);
-        rec.takeover.store(true, Release);
+        rec.takeover.store(TAKEOVER_SLOW, Release);
         assert!(rec.run(true).is_none());
         assert!(rec.done());
         assert!(!held(&rec.inner).yielded);
@@ -4744,7 +5167,7 @@ mod scheduler_tests {
         // Asked for with enough left: given up after one chunk, still
         // scheduled so nobody queues it again.
         let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 2);
-        rec.takeover.store(true, Release);
+        rec.takeover.store(TAKEOVER_SLOW, Release);
         assert!(rec.run(true).is_none());
         assert!(!rec.done());
         assert_eq!(rec.translated.load(Acquire), 1);
@@ -4773,7 +5196,7 @@ mod scheduler_tests {
 
         // Given up: marked until someone takes it.
         let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 2);
-        rec.takeover.store(true, Release);
+        rec.takeover.store(TAKEOVER_SLOW, Release);
         assert!(rec.run(true).is_none());
         assert!(!rec.done() && rec.running_slow.load(Acquire));
         rec.wait(true);
@@ -4811,10 +5234,38 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn waiter_claims_a_yield_before_unlocking_after_notification() {
+        let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 1);
+        std::thread::scope(|scope| {
+            let inner = held(&rec.inner);
+            rec.takeover.store(TAKEOVER_SLOW, Release);
+            scope.spawn(|| {
+                let _slow = SlowCore::set(true);
+                assert!(rec.run(true).is_none());
+            });
+            let mut guard = inner;
+            loop {
+                match rec.wait_for_change(guard, true, std::time::Duration::from_secs(5)) {
+                    WaitOutcome::Takeover => break,
+                    WaitOutcome::Notified => guard = held(&rec.inner),
+                    WaitOutcome::TimedOut => panic!("missed worker handoff"),
+                }
+            }
+            assert!(!held(&rec.inner).yielded);
+            assert_eq!(rec.waiters.load(Acquire), 0);
+            assert_eq!(rec.translated.load(Acquire), 1);
+            rec.run_guarded();
+        });
+        assert!(rec.done());
+        assert_eq!(rec.translated.load(Acquire), rec.handed.load(Acquire));
+        reclaim(&rec, back);
+    }
+
+    #[test]
     fn a_thread_on_a_fast_core_keeps_an_asked_for_list() {
         let _fast = SlowCore::set(false);
         let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 2);
-        rec.takeover.store(true, Release);
+        rec.takeover.store(TAKEOVER_SLOW, Release);
         assert!(rec.run(true).is_none());
         assert!(rec.done());
         assert!(!held(&rec.inner).yielded);
@@ -4835,7 +5286,7 @@ mod scheduler_tests {
                 let _slow = SlowCore::set(true);
                 // The thread of ours reaches a chunk boundary only once the
                 // submitter sleeps on the list and has asked for it.
-                while !r.takeover.load(Acquire) {
+                while r.takeover.load(Acquire) == TAKEOVER_NONE {
                     std::thread::yield_now();
                 }
                 assert!(r.run(true).is_none());
@@ -5119,6 +5570,31 @@ mod scheduler_tests {
         assert!(front.words.is_empty());
         assert_eq!(front.words.capacity(), 0);
         assert!(recording.remaining_work() > 0);
+    }
+
+    #[test]
+    fn backpressure_gate_and_required_generation_stay_exact() {
+        assert!(!backpressure_active(1, 100, 32));
+        assert!(!backpressure_active(0, 31, 32));
+        assert!(backpressure_active(0, 32, 32));
+        assert!(!backpressure_active(0, 100, 0));
+
+        // Verify `take_required_with_gen` skips empty scans until bumped, and finds
+        // newly marked recordings immediately (using local atomics so parallel tests
+        // never interfere).
+        let req_gen = AtomicU64::new(0);
+        let seen_gen = AtomicU64::new(0);
+        let bg = job(false);
+        let req = job(false);
+        let mut q = VecDeque::from([bg.clone(), req.clone()]);
+        assert!(take_required_with_gen(&mut q, true, &req_gen, &seen_gen).is_none());
+        req.required.store(true, Release);
+        req_gen.fetch_add(1, AcqRel);
+        assert_ne!(req_gen.load(Acquire), seen_gen.load(Acquire));
+        let picked = take_required_with_gen(&mut q, true, &req_gen, &seen_gen).unwrap();
+        assert!(Arc::ptr_eq(&picked, &req));
+        assert!(take_required_with_gen(&mut q, true, &req_gen, &seen_gen).is_none());
+        assert_eq!(req_gen.load(Acquire), seen_gen.load(Acquire));
     }
 }
 
@@ -5862,10 +6338,45 @@ mod upload_tests {
     }
 
     #[test]
-    fn a_worker_still_owns_uploads_after_the_front_is_dropped() {
+    fn unstarted_abandoned_chunks_release_uploads_without_a_back() {
+        use super::{Front, Upload, UPLOAD};
+        use std::sync::atomic::Ordering::Acquire;
+
+        for run in [false, true] {
+            let owners = Arc::new(());
+            let mut front = Front::default();
+            front.begin(0, std::ptr::null());
+            let rec = front.recording.clone().unwrap();
+            super::held(&rec.inner).scheduled = true;
+            for _ in 0..4 {
+                let upload = Box::new(Upload {
+                    block: vec![0; 64], place: 0, size: 64, _lifetime: Some(owners.clone()),
+                });
+                front.put(UPLOAD, &[Box::into_raw(upload) as u64]);
+                front.hand_over();
+            }
+            drop(front);
+            assert_eq!(Arc::strong_count(&owners), 5);
+            if run {
+                assert!(rec.run(true).is_none());
+                assert!(rec.done() && rec.back().is_null());
+                assert_eq!(rec.translated.load(Acquire), 4);
+                assert_eq!(rec.translated_words.load(Acquire), rec.handed_words.load(Acquire));
+                assert_eq!(Arc::strong_count(&owners), 1);
+            }
+            drop(rec);
+            assert_eq!(Arc::strong_count(&owners), 1);
+        }
+    }
+
+    #[test]
+    fn a_started_worker_still_owns_uploads_after_the_front_is_dropped() {
         let mut list = closed_list();
         list.thin.get_mut().unwrap().begin(0, std::ptr::null());
         let recording = list.thin.get_mut().unwrap().recording.clone().unwrap();
+        super::held(&recording.inner).scheduled = true;
+        list.thin.get_mut().unwrap().hand_over();
+        assert!(recording.run(false).is_none());
         super::held(&recording.inner).scheduled = true;
         let this: This = (&raw mut *list).cast_const().cast();
         let place = super::allocate_upload(this, 64, 16);
@@ -5874,7 +6385,7 @@ mod upload_tests {
         drop(list);
         // No worker was scheduled. Only this drain can take the upload.
         assert!(recording.run(false).is_none());
-        assert_eq!(recording.translated.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(recording.translated.load(std::sync::atomic::Ordering::Acquire), 2);
         let back = recording.back();
         assert!(!back.is_null());
         let back = locked_recording(back);
@@ -5940,8 +6451,7 @@ mod upload_tests {
     #[test]
     fn backs_cache_is_tightly_bounded_well_below_whiskey() {
         // Direct + compute back-list cache stays <= 384 total (NOT Whiskey's 512)
-        // so idle back-lists cannot hoard Bind/upload VRAM, while one ADS
-        // frame's 180-225 lists are all kept (no create/destroy churn).
+        // so idle back-lists cannot hoard Bind/upload VRAM.
         assert_eq!(super::backs_most(), (std::thread::available_parallelism().map_or(16, |n| n.get()) * 12).clamp(48, 192));
         assert!(super::backs_most() <= 192);
     }
@@ -5954,13 +6464,13 @@ mod upload_tests {
         let data = back.recorded.get_mut().unwrap();
         data.uploads.push(vec![42]);
         data.state.set_quad_mask(0x1234);
-        let addr = (&raw mut *back) as usize;
+        let addr = Box::into_raw(back) as usize;
         let mut front = closed_list();
         front.object = Object::new(&THIN_FUNCTIONS);
         let recording = Arc::new(super::Recording::new(0));
-        // Publish a completed, fixture-owned back without putting it in
-        // the worker pool. Both lists live until all submitters have joined.
+        // The recording owns this CPU-only back until all submitters join.
         recording.back_ptr.store(addr, Ordering::Release);
+        super::held(&recording.inner).closed = true;
         recording.done.store(true, Ordering::Release);
         front.thin.get_mut().unwrap().recording = Some(recording);
         let title = (&raw mut *front) as usize;

@@ -865,15 +865,12 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
             continue;
         }
         let Some(rel) = allowed_release_entry(member.name()) else {
-            ensure!(
-                !member
-                    .name()
-                    .replace('\\', "/")
-                    .trim_start_matches("./")
-                    .starts_with("shader-replace/"),
-                "Unsupported shader pack entry {}",
-                member.name()
-            );
+            // 0.5.1: a later release's new shader-replace/ folder is skipped, never the whole
+            // update: 0.4.3 refused 0.5.0 that way for shader-replace/raw/. Nothing outside the
+            // allow-list is written either way.
+            if member.name().replace('\\', "/").trim_start_matches("./").starts_with("shader-replace/") {
+                eprintln!("updater: skipping shader pack entry {} this launcher does not know", member.name());
+            }
             continue;
         };
         ensure!(

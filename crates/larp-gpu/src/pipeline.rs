@@ -1064,6 +1064,7 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
+#[inline]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
@@ -1115,25 +1116,27 @@ fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
 struct Pipeline {
     object: Object,
     packet: [u32; 8],
-    /// Each used stage's container.
-    shaders: Vec<Arc<Shader>>,
+    /// Immutable draw decisions, next to the packet and bind state.
+    builder: bool,
+    skipped: bool,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
-    host: Arc<make::Pending>,
+    host: make::Binding,
     /// Its quad mask variant's ([`quad_pipeline`]): the one queued at the
     /// start if the list had it (`make::listed`), else queued when a draw
     /// first asks for it.
-    quad: OnceLock<Arc<make::Pending>>,
-    /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
-    builder: bool,
+    quad: OnceLock<make::Binding>,
+    /// Each used stage's container.
+    shaders: Vec<Arc<Shader>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
 
+#[inline]
 fn pipeline<'a>(this: This) -> &'a Pipeline {
     // SAFETY: the title passes one of our pipelines.
     unsafe { &*this.cast::<Pipeline>() }
@@ -1141,6 +1144,7 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
 
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
+#[inline]
 pub(crate) fn bound(this: This) {
     use std::sync::atomic::Ordering::Relaxed;
 
@@ -1150,7 +1154,14 @@ pub(crate) fn bound(this: This) {
     let p = pipeline(this);
     // Shared by recording workers. Only first use needs an exclusive cache
     // line. A racing first bind must still elect exactly one logger.
-    if p.bound.load(Relaxed) || p.bound.swap(true, Relaxed) {
+    if !p.bound.load(Relaxed) {
+        first_bind(p, this);
+    }
+}
+
+#[cold]
+fn first_bind(p: &Pipeline, this: This) {
+    if p.bound.swap(true, Ordering::Relaxed) {
         return;
     }
     let frame = crate::frame::current();
@@ -1162,11 +1173,12 @@ pub(crate) fn bound(this: This) {
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
+#[inline]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    pipeline(this).host.ready()
 }
 
 /// Non-blocking peek of a title pipeline's host pipeline for read-only draw
@@ -1175,7 +1187,7 @@ pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipelin
     if this.is_null() {
         return None;
     }
-    make::peek(&pipeline(this).host)
+    make::peek(pipeline(this).host.pending())
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
@@ -1183,12 +1195,13 @@ pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipelin
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
 /// `None` while it is being made, or if it cannot be made.
+#[inline]
 pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    p.quad.get_or_init(|| p.host.quad()).ready()
 }
 
 /// `LARP_QUAD_PREWARM` (Tequila default `masked`; `0`/`off` restores
@@ -1259,8 +1272,8 @@ pub(crate) fn prewarm_quad(this: This) {
     if p.quad.get().is_some() || p.builder {
         return;
     }
-    let q = p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host)));
-    if make::prewarm(q) {
+    let q = p.quad.get_or_init(|| p.host.quad());
+    if make::prewarm(q.pending()) {
         crate::culltrace::note(crate::culltrace::Why::QuadPrewarmed);
     }
 }
@@ -1309,6 +1322,10 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
+    skipped_by(shaders, hashes)
+}
+
+fn skipped_by<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Option<&'a str> {
     if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
         return None;
     }
@@ -1318,8 +1335,9 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
+#[inline]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    !this.is_null() && pipeline(this).skipped
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1333,9 +1351,9 @@ pub(crate) fn note_drop(this: This) {
         skipped_shader(&p.shaders)
             .map(|hash| format!("skipped shader {hash}"))
             .or_else(|| {
-                let why = make::missing(&p.host);
+                let why = make::missing(p.host.pending());
                 if why.as_deref() == Some("being made") {
-                    make::note_dropped(&p.host);
+                    make::note_dropped(p.host.pending());
                 }
                 why
             })
@@ -1420,9 +1438,10 @@ fn hand_out(
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
-        host,
+        host: make::Binding::new(host),
         quad,
         builder,
+        skipped: skipped_shader(&shaders).is_some(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1916,7 +1935,7 @@ mod shed_tests {
         t.store_dxil();
         t
     }
-    fn shader(stage: &'static str, container: &[u8], normal: Option<Translated>, quad: Option<Translated>) -> Shader {
+    pub(super) fn shader(stage: &'static str, container: &[u8], normal: Option<Translated>, quad: Option<Translated>) -> Shader {
         let translated = OnceLock::new();
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
@@ -2114,6 +2133,35 @@ mod shed_tests {
     }
 }
 
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[test]
+    fn skipped_pipeline_matches_any_stage_but_never_the_culling_chain() {
+        use super::shed_tests::shader;
+        let mut pixel = shader("pixel", &[], None, None);
+        pixel.hash = "fedcba9876543210".to_owned();
+        let hashes = vec![pixel.hash.clone()];
+        let mut stages = [Arc::new(shader("vertex", &[], None, None)), Arc::new(pixel)];
+        assert_eq!(skipped_by(&stages, &[]), None);
+        assert_eq!(skipped_by(&stages[..1], &hashes), None);
+        assert_eq!(skipped_by(&stages, &hashes), Some(hashes[0].as_str()));
+        Arc::get_mut(&mut stages[0]).unwrap().cull = true;
+        assert_eq!(skipped_by(&stages, &hashes), None);
+    }
+
+    #[test]
+    fn null_pipeline_bind_and_draw_queries_are_inert() {
+        let this = std::ptr::null();
+        bound(this);
+        assert!(!is_builder(this));
+        assert!(!is_skipped(this));
+        assert!(host_pipeline(this).is_none());
+        assert!(quad_pipeline(this).is_none());
+    }
+}
 
 #[cfg(test)]
 mod quad_prewarm_tests {

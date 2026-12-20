@@ -4,6 +4,7 @@
 //! already in the OS cache. Probe this before the persistent store.
 use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
+use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -47,31 +48,34 @@ impl Shard {
     // data should evict cold entries first. One order entry per live key.
     fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize, retired: &mut Vec<Arc<Vec<u8>>>) {
         let cost = value.capacity();
-        if cost > budget || self.data.contains_key(&key) {
+        if cost > budget {
             return;
         }
+        // Claim the key before scanning the clock. A racing loser must never
+        // evict the winner. Only older keys are on the clock during the scan.
+        let MapEntry::Vacant(slot) = self.data.entry(key) else {
+            return;
+        };
+        slot.insert((value, false));
         while self.used + cost > budget || self.order.len() >= MAX_ENTRIES {
-            let Some(old) = self.order.pop_front() else {
-                return;
+            let old = self.order.pop_front().expect("over budget with no older entries");
+            let MapEntry::Occupied(mut slot) = self.data.entry(old) else {
+                unreachable!("clock entry missing from shard");
             };
-            if let Some((_, referenced)) = self.data.get_mut(&old)
-                && std::mem::take(referenced)
-            {
+            if std::mem::take(&mut slot.get_mut().1) {
                 self.order.push_back(old);
                 continue;
             }
-            if let Some((old, _)) = self.data.remove(&old) {
-                self.used -= old.capacity();
-                // If reserving the retirement list failed, fall back to the
-                // original eviction without growing the list under the lock.
-                if retired.len() < retired.capacity() {
-                    retired.push(old);
-                }
+            let (old, _) = slot.remove();
+            self.used -= old.capacity();
+            // If reserving the retirement list failed, fall back to the
+            // original eviction without growing the list under the lock.
+            if retired.len() < retired.capacity() {
+                retired.push(old);
             }
         }
         self.order.push_back(key);
         self.used += cost;
-        self.data.insert(key, (value, false));
     }
 }
 
@@ -303,7 +307,7 @@ impl Miss {
         let Some((key, limit)) = self.0 else { return };
         let size = key.size as usize;
         let mut data = Vec::new();
-        if bytes.len() > size || data.try_reserve_exact(size).is_err() {
+        if bytes.len() > size || data.try_reserve_exact(bytes.len()).is_err() {
             return;
         }
         data.extend_from_slice(bytes);
@@ -859,7 +863,7 @@ pub(super) mod tests {
         Miss(Some((key, MIB))).remember_stored(&payload);
         let hit = cached().expect("disk hit retained for the next read");
         assert_eq!(hit.as_slice(), payload);
-        assert_eq!(hit.capacity(), key.size as usize);
+        assert_eq!(hit.capacity(), payload.len());
     }
 
     #[test]

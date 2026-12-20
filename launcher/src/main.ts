@@ -3523,8 +3523,12 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
  * ============================================================================ */
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
+  const consoleChange = key === 'console' && typeof value === 'string' && value !== config.launch.console
   Object.assign(config.launch, { [key]: value })
   if (key === 'console') dropNativeOnSeriesS()
+  // Each console has its preset: graphics quality back to the game's own for that
+  // console, Series S lighter, Series X with the finest textures (↺ restores).
+  if (consoleChange) void replaceSettings('apply_console_preset', value as string)
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? 'Resolution' : field?.label ?? key
   const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
@@ -3562,21 +3566,25 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
-async function replaceSettings(command: 'apply_ps5_pro_preset' | 'restore_settings_backup'): Promise<void> {
+async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_preset' | 'restore_settings_backup', target?: string): Promise<void> {
   if (presetDisabled()) return
   const dataDir = config.paths.dataDir
-  const applying = command === 'apply_ps5_pro_preset'
+  const applying = command !== 'restore_settings_backup'
   const focusId = document.querySelector<HTMLButtonElement>('.share-settings button:focus')?.id
   presetBusy = true
   updateChrome()
   void flushSettingWrites()
   await queueSettingsWrite(async previousSaved => {
     if (!previousSaved) return
-    values = await invoke<Values>(command, { dataDir })
+    values = await invoke<Values>(command, target ? { dataDir, console: target } : { dataDir })
     hasSettingsBackup = applying
-    setNotice(applying
-      ? 'PS5 Pro Preset applied (previous settings backed up to settings-old.ini)'
-      : 'Previous settings.ini restored')
+    setNotice(command === 'apply_console_preset'
+      ? (target === 'series-x'
+        ? 'Series X Preset applied (previous settings backed up to settings-old.ini)'
+        : 'Series S Preset applied (previous settings backed up to settings-old.ini)')
+      : applying
+        ? 'PS5 Pro Preset applied (previous settings backed up to settings-old.ini)'
+        : 'Previous settings.ini restored')
   })
   presetBusy = false
   updateChrome()
@@ -4232,6 +4240,13 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'apply-ps5-pro-preset':
       await replaceSettings('apply_ps5_pro_preset')
+      // PS5 Pro runs as Series X (its texture pool), as in VODKA and LMB.
+      if (config.launch.console !== 'series-x') {
+        config.launch.console = 'series-x'
+        dropNativeOnSeriesS()
+        void saveConfig('Console: Series X').catch(() => undefined)
+        refreshSettingsViewPreservingFocus()
+      }
       break
     case 'restore-settings-backup':
       await replaceSettings('restore_settings_backup')

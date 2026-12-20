@@ -1759,6 +1759,15 @@
   overflow: visible;
 }
 
+/* Same for cards holding setting rows (Advanced, look keys): each row is
+ * its own card, so a gradient behind them shows a hard edge on the right. */
+.teq-shell .card:has(.flat-rows > .setting-row),
+:root[data-theme="sunset"] .teq-shell .card:has(.flat-rows > .setting-row) {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
 .teq-shell .card > .runtime-row:last-child {
   margin-bottom: 0;
 }

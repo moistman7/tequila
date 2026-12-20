@@ -32,7 +32,7 @@ extern "system" fn Sleep(_ms: u32) {
 }
 
 // Choose the entry point when registering imports. Regular Sleep calls
-// skip producer timing. Only the two short pacer calls look up a timer.
+// skip producer timing. Only eligible short sleeps look up a timer.
 #[unsafe(naked)]
 extern "system" fn timed_Sleep(_ms: u32) {
     core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from::<true>)
@@ -47,7 +47,7 @@ extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
         .unwrap_or(0);
     let sleep = || {
         let use_hires = (audio_pacer_wait(place, ms) && audio_pacer_hires_enabled())
-            || (short_sleep_hires_enabled() && short_sleep_hires_wait(ms));
+            || (short_sleep_hires_wait(ms) && short_sleep_hires_enabled());
         if !use_hires || !sleep_audio_pacer(ms) {
             // SAFETY: unchanged host wait, including unsupported timer hosts.
             unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
@@ -108,9 +108,6 @@ impl PacerTimer {
         use windows_sys::Win32::System::Threading::{
             CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
         };
-        if !audio_pacer_hires_enabled() && !short_sleep_hires_enabled() {
-            return None;
-        }
         // SYNCHRONIZE | TIMER_MODIFY_STATE. The unnamed timer auto-resets.
         // SAFETY: default security attributes and no name.
         let timer = unsafe {
@@ -394,8 +391,10 @@ pub mod spin_floor {
 /// have already shown diminishing returns and can steal time from workers.
 const MAX_WAIT_SPIN_US: u32 = 200;
 
-/// Poll cadence while the title's wait is in its short spin window.
-const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
+// Back off after early misses. Bound both kernel transitions and PAUSE
+// instructions independently of clock progress, even on a stalled clock.
+const MAX_POLLS: u32 = 16;
+const MAX_PAUSES_PER_POLL: usize = 512;
 
 /// Parse the opt-in spin window, keeping malformed values and unset values off.
 fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
@@ -443,43 +442,57 @@ fn wait_spin_us() -> u32 {
 /// the caller. Only WAIT_TIMEOUT is safe to retry. If the object is signaled
 /// after the last poll, it remains signaled for the final blocking wait.
 ///
-/// A finite timeout can be extended by the spin window plus one in-flight poll;
-/// INFINITE remains infinite because internal WAIT_TIMEOUT results are never returned.
+/// Keep fractional milliseconds in the blocking wait (Win32 rounds to ms),
+/// but charge whole milliseconds lost to preemption against finite timeouts.
 #[inline]
-fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
+fn wait_with_spin(timeout_ms: u32, spin_us: u32, wait: impl FnMut(u32) -> u32) -> u32 {
+    poll_then_wait(timeout_ms, spin_us, wait, Instant::now)
+}
+
+#[inline]
+fn poll_then_wait(
+    timeout_ms: u32,
+    spin_us: u32,
+    mut wait: impl FnMut(u32) -> u32,
+    mut clock: impl FnMut() -> Instant,
+) -> u32 {
     if timeout_ms == 0 || spin_us == 0 {
         return wait(timeout_ms);
     }
 
-    let mut now = Instant::now();
-    let deadline = now + Duration::from_micros(u64::from(spin_us));
-    let mut first_poll = true;
-    loop {
-        if !first_poll && now >= deadline {
-            break;
-        }
-        first_poll = false;
-
+    let start = clock();
+    let deadline = start + Duration::from_micros(u64::from(spin_us));
+    'poll: for attempt in 0..MAX_POLLS {
         let result = wait(0);
         if result != WAIT_TIMEOUT {
             return result;
         }
-
-        now = Instant::now();
-        if now >= deadline {
+        let now = clock();
+        let next_poll = now + Duration::from_micros(1 << attempt.min(4));
+        if attempt + 1 == MAX_POLLS || next_poll >= deadline {
             break;
         }
-
-        let next_poll = now + WAIT_POLL_INTERVAL;
-        while {
-            now = Instant::now();
-            now < next_poll && now < deadline
-        } {
+        for _ in 0..MAX_PAUSES_PER_POLL {
             spin_loop();
+            let now = clock();
+            if now >= deadline {
+                break 'poll;
+            }
+            if now >= next_poll {
+                continue 'poll;
+            }
         }
+        break;
     }
 
-    wait(timeout_ms)
+    if timeout_ms == u32::MAX {
+        return wait(timeout_ms);
+    }
+    let elapsed_ms = clock().duration_since(start).as_millis();
+    if elapsed_ms >= u128::from(timeout_ms) {
+        return WAIT_TIMEOUT;
+    }
+    wait(timeout_ms - elapsed_ms as u32)
 }
 
 /// Alertable waits are passed straight through so APC delivery remains exactly
@@ -518,6 +531,9 @@ extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alerta
 pub(crate) fn module() -> HleModule {
     // Registry construction runs once before the first host import lookup.
     spin_floor::configure();
+    // Resolve environment settings before guest threads compete on first Sleep.
+    audio_pacer_hires_enabled();
+    short_sleep_hires_enabled();
     let mut export = hle_export!(Sleep);
     if workers::timing_enabled() {
         export.address = timed_Sleep as *const () as usize;
@@ -638,22 +654,87 @@ mod tests {
     }
 
     #[test]
-    fn final_wait_keeps_the_callers_original_timeout() {
-        for original_timeout in [17, u32::MAX] {
+    fn final_wait_charges_only_whole_ms_and_preserves_infinite() {
+        for (timeout, elapsed_us, remaining) in [
+            (17, 199, 17),
+            (17, 3_900, 14),
+            (17, 17_000, 0),
+            (u32::MAX, 17_000, u32::MAX),
+        ] {
+            let start = Instant::now();
+            let mut now = start;
             let mut calls = Vec::new();
-            let result = wait_with_spin(original_timeout, 1, |timeout| {
-                calls.push(timeout);
-                if timeout == 0 {
-                    WAIT_TIMEOUT
-                } else {
-                    WAIT_OBJECT_0
-                }
-            });
+            let result = poll_then_wait(
+                timeout,
+                50,
+                |ms| {
+                    calls.push(ms);
+                    if ms == 0 { WAIT_TIMEOUT } else { WAIT_OBJECT_0 }
+                },
+                || std::mem::replace(&mut now, start + Duration::from_micros(elapsed_us)),
+            );
 
-            assert_eq!(result, WAIT_OBJECT_0);
-            assert_eq!(calls.first(), Some(&0));
-            assert_eq!(calls.last(), Some(&original_timeout));
+            if remaining == 0 {
+                assert_eq!(result, WAIT_TIMEOUT);
+                assert_eq!(calls, [0]);
+            } else {
+                assert_eq!(result, WAIT_OBJECT_0);
+                assert_eq!(calls, [0, remaining]);
+            }
         }
+    }
+
+    #[test]
+    fn polling_is_bounded_even_if_the_clock_stalls() {
+        for step in [Duration::ZERO, Duration::from_nanos(500)] {
+            let mut now = Instant::now();
+            let mut reads = 0;
+            let mut calls = Vec::new();
+            let result = poll_then_wait(
+                u32::MAX,
+                MAX_WAIT_SPIN_US,
+                |ms| {
+                    calls.push(ms);
+                    assert!(calls.len() <= MAX_POLLS as usize + 1);
+                    if ms == 0 { WAIT_TIMEOUT } else { WAIT_OBJECT_0 }
+                },
+                || {
+                    reads += 1;
+                    assert!(reads <= MAX_PAUSES_PER_POLL + 2);
+                    now += step;
+                    now
+                },
+            );
+            assert_eq!(result, WAIT_OBJECT_0);
+            assert_eq!(calls.pop(), Some(u32::MAX));
+            let expected = if step.is_zero() {
+                1
+            } else {
+                MAX_POLLS as usize
+            };
+            assert_eq!(calls.len(), expected);
+            assert!(calls.iter().all(|&ms| ms == 0));
+        }
+    }
+
+    #[test]
+    fn signaled_semaphore_consumes_one_permit_per_wait() {
+        use windows_sys::Win32::System::Threading::CreateSemaphoreW;
+        // SAFETY: unnamed semaphore with two permits, owned by this test.
+        let raw = unsafe { CreateSemaphoreW(std::ptr::null(), 2, 2, std::ptr::null()) };
+        assert!(!raw.is_null());
+        let semaphore = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut calls = Vec::new();
+        for _ in 0..2 {
+            let result = wait_with_spin(100, MAX_WAIT_SPIN_US, |ms| {
+                calls.push(ms);
+                // SAFETY: the semaphore stays open throughout the wait.
+                unsafe { host_wait_for_single_object(semaphore.as_raw_handle(), ms) }
+            });
+            assert_eq!(result, WAIT_OBJECT_0);
+        }
+        assert_eq!(calls, [0, 0]);
+        assert_eq!(unsafe { host_wait_for_single_object(raw, 0) }, WAIT_TIMEOUT);
     }
 
     #[test]

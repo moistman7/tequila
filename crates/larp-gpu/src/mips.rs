@@ -2675,7 +2675,7 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        let Some((f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+        let Some((f, rows, row_bytes, n)) = shape.mip_footprint(sub, || footprint(hosted.desc(), sub)) else {
             d.misplaced = true;
             continue;
         };
@@ -2758,8 +2758,15 @@ fn detile(
         return d;
     };
     let mut copies = Vec::with_capacity(cpu_parts.len());
-    let slices: BTreeSet<u32> = cpu_parts.iter().map(|p| p.1).collect();
-    for slice in slices {
+    // Offsets are fixed above. Keep the original slice-then-level copy
+    // order, without building a tree and rescanning every mip per slice.
+    // A normal 2D texture is already one contiguous group.
+    if slices > 1 {
+        cpu_parts.sort_unstable_by_key(|p| (p.1, p.0));
+    }
+    let mut detile_parts = Vec::new();
+    for these in cpu_parts.chunk_by(|a, b| a.1 == b.1) {
+        let slice = these[0].1;
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
         let partial;
@@ -2769,11 +2776,10 @@ fn detile(
             partial = relocated(layout, slice, offset, len, &pieces, shift);
             (&partial, 0)
         };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
-            cpu_parts.iter().filter(|p| p.1 == slice).collect();
         let mut cpu_image = None;
-        let mut detile_parts = Vec::with_capacity(these.len());
-        for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
+        detile_parts.clear();
+        detile_parts.reserve(these.len());
+        for &(level, _, _, footprint, rows, row_bytes, n) in these {
             let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
             if cpu && level == 0 && shift == 0 {
                 // SAFETY: the allocation above reserves n bytes at this
@@ -2792,7 +2798,7 @@ fn detile(
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
+        for &(level, slice, sub, f, rows, row_bytes, _) in these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -3047,12 +3053,17 @@ fn complete(
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
                 let mut bytes = 0;
+                // Only diagnostics and tracing consume this byte count.
+                // CopyTextureRegion needs just the subresource indices.
+                let count_bytes = cfg!(feature = "diagnostics") || trace::on();
                 for level in kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                if count_bytes {
+                                    bytes += shape.mip_footprint(to, || footprint(hosted.desc(), to)).map_or(0, |f| f.3);
+                                }
                                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                                     hashes.insert((level, slice), h);
                                 }
@@ -3200,6 +3211,9 @@ struct Stored {
     /// kept, at `since` in [`Store::kept`], of `bytes`.
     users: u32,
     since: u64,
+    /// Time and frame of the last transition to zero users. The LRU
+    /// sequence alone cannot distinguish a quiet scene from a burst.
+    kept_at: u64,
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
@@ -3221,6 +3235,7 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    cold_frame: Option<u64>,
 }
 
 #[test]
@@ -3305,7 +3320,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        entry.insert_entry(Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        entry.insert_entry(Stored { hosted: hosted.clone(), key, users: 1, since: 0, kept_at: 0, bytes: 0, hashes });
         true
     }
 
@@ -3324,6 +3339,7 @@ impl Store {
         };
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
+        s.kept_at = crate::host::moment();
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -3378,7 +3394,7 @@ impl Store {
         if self.kept.is_empty() || self.going.bytes >= asked {
             return true;
         }
-        let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let dedicated = crate::cardmem::dedicated_bytes();
         let Some(holes) = free_block_bytes(credits_holes(dedicated), crate::texheap::bytes) else { return true };
         let mut short = kept_deficit(asked, self.going.bytes, holes);
         let floor = kept_floor().min(self.limit);
@@ -3392,6 +3408,33 @@ impl Store {
             remaining -= 1;
         }
         true
+    }
+
+    /// Take only the old, unused prefix. Stop on the first warm entry:
+    /// neither a large store nor a recent traversal lengthens this pass.
+    /// Keep the references until after the caller releases MIPS.
+    fn take_cold(&mut self, frame: u64, floor: u64, idle: impl Fn(u64) -> bool, gone: &mut Vec<Stored>) -> u64 {
+        if self.cold_frame == Some(frame) || self.guard.active() {
+            return 0;
+        }
+        self.cold_frame = Some(frame);
+        let mut bytes = 0;
+        for _ in 0..COLD_TEXTURES {
+            let Some((&since, &name)) = self.kept.first_key_value() else { break };
+            let std::collections::hash_map::Entry::Occupied(entry) = self.by_name.entry(name) else { break };
+            let s = entry.get();
+            if s.users != 0 || s.since != since || !idle(s.kept_at)
+                || self.kept_bytes.saturating_sub(s.bytes) < floor
+                || (bytes != 0 && bytes + s.bytes > COLD_BYTES)
+            {
+                break;
+            }
+            self.kept.pop_first();
+            let stored = entry.remove();
+            bytes += stored.evict(frame, &mut self.kept_bytes, &mut self.going);
+            gone.push(stored);
+        }
+        bytes
     }
 
     /// Evict cold entries on sparse heaps first. A page can cover thousands
@@ -3491,7 +3534,7 @@ mod kept_deficit_tests {
 }
 
 impl Stored {
-    fn evict(self, frame: u64, kept_bytes: &mut u64, going: &mut PendingDrops) -> u64 {
+    fn evict(&self, frame: u64, kept_bytes: &mut u64, going: &mut PendingDrops) -> u64 {
         *kept_bytes = kept_bytes.saturating_sub(self.bytes);
         going.record(crate::host::started(), frame, self.bytes);
         add(DROPPED, 1);
@@ -3678,6 +3721,38 @@ fn kept_floor_defaults_to_zero_so_over_budget_eviction_drains() {
 /// The bytes of the kept textures (`crate::hostmem`'s line), read lock-free.
 pub(crate) fn kept_bytes() -> u64 {
     KEPT_BYTES.load(Relaxed)
+}
+
+// At most one slice per background tick and frame. A single texture
+// larger than the byte slice may go alone so it cannot pin the LRU.
+const COLD_TEXTURES: usize = 16;
+const COLD_BYTES: u64 = 16 << 20;
+static COLD_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative logical evictions. Physical bytes go back only when
+/// the last resource on a heap has retired.
+pub(crate) fn cold_dropped_bytes() -> u64 {
+    COLD_DROPPED.load(Relaxed)
+}
+
+/// Called only by the VRAM trim worker. Leave recent zooms and traversal
+/// reversals cached, as well as the user's explicit retention policy.
+pub(crate) fn trim_cold(f: crate::cardmem::Figures) {
+    let warm = if f.used >= f.target() / 10 * 9 { 128 << 20 } else { 256 << 20 };
+    let floor = warm.max(kept_floor());
+    if kept_bytes() <= floor || !matches!(kept_cap(), KeptCap::Default) {
+        return;
+    }
+    let mut gone = Vec::with_capacity(COLD_TEXTURES);
+    let Ok(mut guard) = MIPS.try_write() else { return };
+    let Some(m) = guard.as_mut() else { return };
+    let bytes = m.store.take_cold(crate::frame::current(), floor, |at| crate::host::long_ago(at, 12_000, 180), &mut gone);
+    if bytes != 0 {
+        sync_kept_bytes(m);
+        COLD_DROPPED.fetch_add(bytes, Relaxed);
+    }
+    drop(guard);
+    drop(gone);
 }
 
 /// The store's look at the card's memory once per frame (`Host::mips_send`,
@@ -3873,6 +3948,38 @@ struct SparseHeaps {
     pressure: Pressure,
 }
 
+/// A full walk of the handles takes MIPS even when every candidate is
+/// pinned or already on the refusal list. Let two empty passes confirm
+/// that before spacing out further walks of the same allocator state.
+#[derive(Default)]
+struct QuietScan {
+    pools: Vec<(u64, u64)>,
+    counts: [u64; 4],
+    quiet: u8,
+    retry: u64,
+}
+
+impl QuietScan {
+    fn skip(&mut self, sparse: &SparseHeaps, frame: u64, counts: [u64; 4]) -> bool {
+        let pools = sparse.ids.iter().copied().zip(sparse.revisions.iter().copied());
+        // A refusal is activity too: keep the cursor moving through a
+        // blocked prefix and never suppress consecutive driver retries.
+        if self.counts != counts || !self.pools.iter().copied().eq(pools.clone()) {
+            self.counts = counts;
+            self.pools.clear();
+            self.pools.extend(pools);
+            self.quiet = 0;
+        } else if self.quiet < 2 {
+            self.quiet += 1;
+        } else if frame < self.retry {
+            return true;
+        }
+        // A handle can settle without a pool revision. Always revisit it.
+        self.retry = frame.saturating_add(24);
+        false
+    }
+}
+
 fn movable_pools(pooled: u64, taken: u64, block: u64, destination_free: u64, over: bool, budget: u64) -> bool {
     destination_free != 0 && crate::texheap::compaction_wanted(pooled, taken, block, over, budget)
 }
@@ -3938,7 +4045,25 @@ fn sparse_heaps() -> Option<SparseHeaps> {
         over_target: card_over,
         at_budget: figures.is_some_and(|(f, _)| f.budget != 0 && f.used >= f.budget),
     };
-    Some(SparseHeaps { ids, page: page as usize, revisions, pressure })
+    let sparse = SparseHeaps { ids, page: page as usize, revisions, pressure };
+    if mode == CompactionMode::Worker && budget > 12 << 30 {
+        thread_local! {
+            static SCAN: std::cell::RefCell<QuietScan> = std::cell::RefCell::default();
+        }
+        // No backoff in recovery, under pressure or across allocator
+        // pages. Only the worker has this history, with no resource holds.
+        let skip = SCAN.with_borrow_mut(|scan| {
+            if recovery || pressure != Pressure::default() || page != 0 || sparse.ids.len() == COMPACT_HEAPS {
+                scan.pools.clear();
+                return false;
+            }
+            scan.skip(&sparse, crate::frame::current(), compacted())
+        });
+        if skip {
+            return None;
+        }
+    }
+    Some(sparse)
 }
 
 /// Arkenoz's VODKA #1008 moves the scan earlier. Only crossing the actual
@@ -6271,6 +6396,7 @@ mod kept_limit_tests {
                 key: [0; 14],
                 users: 0,
                 since: i,
+                kept_at: i,
                 bytes: 1,
                 hashes: None,
             });
@@ -6278,6 +6404,44 @@ mod kept_limit_tests {
         m.store.kept_bytes = count as u64;
         m.store.tick = count as u64;
         m
+    }
+
+    #[test]
+    fn cold_trim_preserves_active_recent_protected_and_reserved_mips() {
+        let mut m = kept_mips(6);
+        let store = &mut m.store;
+        let name = super::Name { path: 0, index: 1, first: 0 };
+        let (active, _) = store.find(name, &[0; 14], 0).unwrap();
+        let mut gone = Vec::new();
+        store.guard = crate::keptagain::Guard::forced(true);
+        assert_eq!(store.take_cold(9, 0, |_| true, &mut gone), 0);
+        store.guard = crate::keptagain::Guard::forced(false);
+        assert_eq!(store.take_cold(10, 0, |at| at < 3, &mut gone), 2);
+        assert_eq!(store.take_cold(10, 0, |_| true, &mut gone), 0);
+        assert_eq!(store.take_cold(11, 2, |_| true, &mut gone), 1);
+        assert_eq!((store.kept_bytes, store.going.bytes, gone.len()), (2, 3, 3));
+        assert_eq!(store.kept.values().map(|n| n.index).collect::<Vec<_>>(), [4, 5]);
+        assert_eq!(store.by_name[&name].users, 1);
+        assert!(std::sync::Arc::ptr_eq(&active, &store.by_name[&name].hosted));
+    }
+
+    #[test]
+    fn cold_trim_bounds_count_and_bytes_and_allows_one_large_entry() {
+        use super::{COLD_BYTES, COLD_TEXTURES};
+        let mut m = kept_mips(COLD_TEXTURES + 3);
+        let store = &mut m.store;
+        store.guard = crate::keptagain::Guard::forced(false);
+        let mut gone = Vec::new();
+        assert_eq!(store.take_cold(1, 0, |_| true, &mut gone), COLD_TEXTURES as u64);
+        for (name, bytes) in store.kept.values().zip([COLD_BYTES - 1, 2, COLD_BYTES + 1]) {
+            store.by_name.get_mut(name).unwrap().bytes = bytes;
+        }
+        store.kept_bytes = 2 * COLD_BYTES + 2;
+        for (frame, expected) in [(2, COLD_BYTES - 1), (3, 2), (4, COLD_BYTES + 1)] {
+            assert_eq!(store.take_cold(frame, 0, |_| true, &mut gone), expected);
+        }
+        assert!(store.kept.is_empty() && store.by_name.is_empty());
+        assert_eq!(store.kept_bytes, 0);
     }
 
     #[test]
@@ -6394,6 +6558,33 @@ mod kept_limit_tests {
         assert!(!movable_pools(40 * B, 37 * B, B, B, false, 16 * GIB));
         assert!(movable_pools(40 * B, 37 * B, B, B, true, 16 * GIB));
         assert!(movable_pools(8 * B, 4 * B, B, B, false, 16 * GIB));
+    }
+
+    #[test]
+    fn idle_compaction_reopens_on_mutation_progress_refusal_or_deadline() {
+        let mut scan = super::QuietScan::default();
+        let mut sparse = super::SparseHeaps {
+            ids: vec![1, 2], page: 0, revisions: [0; COMPACT_HEAPS], pressure: Default::default(),
+        };
+        let mut counts = [0; 4];
+        for frame in 1..=3 {
+            assert!(!scan.skip(&sparse, frame, counts));
+        }
+        assert!(scan.skip(&sparse, 4, counts));
+        assert!(scan.skip(&sparse, 26, counts));
+        assert!(!scan.skip(&sparse, 27, counts));
+        sparse.revisions[1] += 1;
+        assert!(!scan.skip(&sparse, 28, counts));
+        for frame in 29..=36 {
+            counts[3] += 4;
+            assert!(!scan.skip(&sparse, frame, counts));
+        }
+        for frame in 37..=38 {
+            assert!(!scan.skip(&sparse, frame, counts));
+        }
+        assert!(scan.skip(&sparse, 39, counts));
+        counts[0] += 1;
+        assert!(!scan.skip(&sparse, 40, counts));
     }
 
     #[test]

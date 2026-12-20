@@ -815,6 +815,17 @@ impl Context {
         // cursor in the same word. Preserve fields changed since our load.
         // SAFETY: same aligned context word as in get.
         let cell = unsafe { AtomicU32::from_ptr(self.0.add(word)) };
+        // Writable and input-valid flags share words with guest updates.
+        // A single atomic bit operation preserves those updates without a
+        // compare-exchange retry when another field changes.
+        if bits == 1 {
+            if value & 1 == 0 {
+                cell.fetch_and(!mask, Ordering::AcqRel);
+            } else {
+                cell.fetch_or(mask, Ordering::AcqRel);
+            }
+            return;
+        }
         let _ = cell.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
             Some((old & !mask) | ((value << shift) & mask))
         });
@@ -1134,8 +1145,10 @@ fn fill_block(context: Context, voice: &mut Voice, writer: Writer) -> Option<u32
     })?;
     drop(heap);
     if cfg!(any(test, feature = "diagnostics")) || tracing::enabled!(tracing::Level::DEBUG) {
-        for &sample in front.iter().chain(back) {
-            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+        for slice in [front, back] {
+            voice.trace.peak = slice.iter().fold(voice.trace.peak, |peak, sample| {
+                peak.max(sample.saturating_abs())
+            });
         }
     }
     // Draining a VecDeque prefix advances its head without moving the
@@ -1919,6 +1932,19 @@ mod tests {
         assert_eq!(voice.pcm.as_slices().0.as_ptr(), pcm);
         assert_eq!(voice.frame.as_ptr(), frame);
         assert_eq!(voice.encoded.as_ptr(), encoded);
+    }
+
+    #[test]
+    fn flag_updates_preserve_adjacent_fields_and_mask_the_value() {
+        let mut words = [0x5a5a_5a5a; 16];
+        let context = Context(words.as_mut_ptr());
+        for shift in [20, 21, 31] {
+            let original = context.get(0);
+            context.set_field(0, shift, 1, 3);
+            assert_eq!(context.get(0), original | (1 << shift));
+            context.set_field(0, shift, 1, 2);
+            assert_eq!(context.get(0), original & !(1 << shift));
+        }
     }
 
     #[test]

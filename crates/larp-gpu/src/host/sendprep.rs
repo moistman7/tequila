@@ -211,12 +211,12 @@ type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
 fn summary<'a>(
+    s: &mut Summary,
     hosts: impl IntoIterator<Item = &'a super::HostList>,
     line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
     textures: &mut TextureWrites,
-) -> Summary {
+) {
     use super::Step;
-    let mut s = Summary::default();
     for h in hosts {
         let d = h.deferred();
         // HostList::wrote would lock again and clone every host texture.
@@ -269,7 +269,6 @@ fn summary<'a>(
             }
         }
     }
-    s
 }
 
 /// The prefix's writes and reads, joined, for the checks of what follows.
@@ -281,14 +280,16 @@ struct Prefix {
 }
 
 impl Prefix {
-    fn take(&mut self, summaries: &[Summary]) {
+    fn take(&mut self, summaries: &[Summary], need_reads: bool) {
         let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
         super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
         super::join_copy_ranges(&mut self.by_copy, writes());
-        super::join_ranges(
-            &mut self.read,
-            summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
-        );
+        if need_reads {
+            super::join_ranges(
+                &mut self.read,
+                summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
+            );
+        }
     }
 }
 
@@ -351,6 +352,8 @@ struct PlanScratch {
     seen: super::FastSet<This>,
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
+    prefix: Prefix,
+    sums: Vec<Summary>,
 }
 
 impl PlanScratch {
@@ -359,6 +362,29 @@ impl PlanScratch {
         self.seen.reuse();
         self.written.reuse();
         self.by_copy.reuse();
+        self.prefix.written.reuse();
+        self.prefix.by_copy.reuse();
+        self.prefix.read.reuse();
+        // Keep per-list buffers warm, bounded in aggregate per planning thread.
+        let mut budget = super::KEEP_BYTES;
+        self.sums.retain_mut(|s| {
+            let bytes = s.reads.capacity() * std::mem::size_of::<(usize, usize, usize, u8)>()
+                + s.writes.capacity() * std::mem::size_of::<(usize, usize, usize)>()
+                + s.title_writes.capacity() * std::mem::size_of::<(usize, usize)>();
+            if bytes > budget {
+                return false;
+            }
+            budget -= bytes;
+            s.weight = 0;
+            s.run = false;
+            s.reads.clear();
+            s.writes.clear();
+            s.title_writes.clear();
+            true
+        });
+        if self.sums.capacity() * std::mem::size_of::<Summary>() > super::KEEP_BYTES {
+            self.sums = Vec::new();
+        }
     }
 }
 
@@ -434,31 +460,33 @@ fn plan_hosts<'a, I: Iterator<Item = &'a super::HostList>>(
     scratch: &mut PlanScratch,
     mut group: impl FnMut(usize, usize) -> (I, bool),
 ) -> Plan {
-    let PlanScratch { written, by_copy, .. } = scratch;
+    let PlanScratch { written, by_copy, prefix, sums, .. } = scratch;
     {
         let line = super::line();
         written.extend_from_slice(&line.written);
         by_copy.extend_from_slice(&line.by_copy);
     }
     let mut textures = TextureWrites::new();
-    let sums: Vec<Summary> = counts.iter().enumerate().map(|(i, &count)| {
+    if sums.len() < counts.len() {
+        sums.resize_with(counts.len(), Summary::default);
+    }
+    for (i, &count) in counts.iter().enumerate() {
         let (hosts, syncs) = group(i, count);
-        let mut summary = summary(hosts, Some((written, by_copy)), &mut textures);
+        summary(&mut sums[i], hosts, Some((written, by_copy)), &mut textures);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
-        summary.run |= syncs;
-        summary
-    }).collect();
+        sums[i].run |= syncs;
+    }
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
-    let cuts = cut_bounds_with(&sums, parts(), threshold, || {
+    let cuts = cut_bounds_in(&sums[..counts.len()], parts(), threshold, prefix, || {
         crate::copyback::buffers::will_copy(&textures)
     });
     Plan {
         cuts,
         hosts: counts,
         #[cfg(feature = "diagnostics")]
-        summaries: sums,
+        summaries: std::mem::take(sums),
     }
 }
 
@@ -471,10 +499,16 @@ fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
     }
 }
 
-fn cut_bounds_with(
+#[cfg(test)]
+fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64, will_copy: impl FnOnce() -> bool) -> Cuts {
+    cut_bounds_in(sums, groups, threshold, &mut Prefix::default(), will_copy)
+}
+
+fn cut_bounds_in(
     sums: &[Summary],
     groups: usize,
     threshold: u64,
+    prefix: &mut Prefix,
     will_copy: impl FnOnce() -> bool,
 ) -> Cuts {
     let n = sums.len();
@@ -489,7 +523,9 @@ fn cut_bounds_with(
     let mut bounds = Vec::with_capacity(groups + 1);
     bounds.push(0);
     let mut weight = 0u64;
-    let mut prefix = Prefix::default();
+    // Only a later title write can conflict with a prefix read. Once the
+    // last such writer enters the prefix, no later cut needs this index.
+    let last_writer = sums.iter().rposition(|s| !s.title_writes.is_empty()).unwrap_or(0);
     let mut covered = 0;
     let mut tries = 0;
     let mut cut_at = 0u64;
@@ -509,9 +545,9 @@ fn cut_bounds_with(
         if weight - cut_at < MIN_SLIVER_WEIGHT {
             continue;
         }
-        prefix.take(&sums[covered..j]);
+        prefix.take(&sums[covered..j], j <= last_writer);
         covered = j;
-        match rest_reason(&prefix, &sums[j..]) {
+        match rest_reason(prefix, &sums[j..]) {
             None => {
                 bounds.push(j);
                 cut_at = weight;
@@ -561,7 +597,22 @@ struct Call {
     sends: smallvec::SmallVec<[Instant; 3]>,
     /// The submission under way: its start, and each run's preparation's end.
     begun: Option<Instant>,
+    /// Live groups submit one run per order entry. Only time the endpoints.
+    runs_left: usize,
     prepared: smallvec::SmallVec<[Instant; 2]>,
+}
+
+impl Call {
+    #[inline]
+    fn record_prepared(&mut self, now: impl FnOnce() -> Instant) {
+        if self.mode == LIVE {
+            self.runs_left -= 1;
+            if self.runs_left != 0 && !self.prepared.is_empty() {
+                return;
+            }
+        }
+        self.prepared.push(now());
+    }
 }
 
 thread_local! {
@@ -671,7 +722,8 @@ pub(crate) fn execute_ahead(
     line_due();
     add(CALLS, 1);
     let threshold = min_weight();
-    if quick_weight(taken.iter().map(Detached::host), threshold) < threshold {
+    // Each detached host contributes at least one unit without locking it.
+    if (taken.len() as u64) < threshold && quick_weight(taken.iter().map(Detached::host), threshold) < threshold {
         add(SMALL, 1);
         host.execute_late(taken, order, queue, [0; 2]);
         return;
@@ -735,6 +787,7 @@ fn send<T, G>(
                     last_sent: None,
                     sends: Default::default(),
                     begun: None,
+                    runs_left: 0,
                     prepared: Default::default(),
                 })
             });
@@ -756,16 +809,18 @@ fn send<T, G>(
             last_sent: None,
             sends: Default::default(),
             begun: None,
+            runs_left: 0,
             prepared: Default::default(),
         })
     });
     for g in 0..groups {
+        let (taken, order) = detach(bounds[g]..bounds[g + 1]);
         CALL.with(|c| {
             if let Some(call) = c.borrow_mut().as_mut() {
                 call.group = g;
+                call.runs_left = order.len();
             }
         });
-        let (taken, order) = detach(bounds[g]..bounds[g + 1]);
         submitted = submit(taken, order, submitted);
     }
     drop(submitted);
@@ -795,19 +850,9 @@ pub(super) fn begin() {
 
 /// `Host::submit`: a run's steps have run.
 pub(super) fn prepared() {
-    if mode() == OFF {
-        return;
-    }
     CALL.with(|c| {
         if let Some(call) = c.borrow_mut().as_mut() {
-            // Live timing uses just the first and last run. Report mode
-            // needs every end time to model the unsent groups.
-            let now = Instant::now();
-            if call.mode == LIVE && call.prepared.len() == 2 {
-                call.prepared[1] = now;
-            } else {
-                call.prepared.push(now);
-            }
+            call.record_prepared(Instant::now);
         }
     });
 }
@@ -899,7 +944,7 @@ fn check_sent(call: &Call, sent: &super::Sent, now: Instant) {
         return;
     }
     let mut p = Prefix::default();
-    p.take(&call.summaries[call.bounds[g]..end]);
+    p.take(&call.summaries[call.bounds[g]..end], rest.iter().any(|s| !s.title_writes.is_empty()));
     let more: Vec<(usize, usize, usize)> = sent.back
         .iter()
         .flat_map(|(s, r)| {
@@ -1061,7 +1106,18 @@ mod tests {
                     CALL.with_borrow_mut(|call| {
                         let call = call.as_mut().unwrap();
                         call.prepared.clear();
-                        call.prepared.resize(order.len(), Instant::now());
+                        let mut timed = Vec::new();
+                        for i in 0..order.len() {
+                            call.record_prepared(|| {
+                                timed.push(i);
+                                Instant::now()
+                            });
+                        }
+                        if mode == LIVE {
+                            assert_eq!(timed, [0, order.len() - 1]);
+                        } else {
+                            assert!(timed.into_iter().eq(0..order.len()));
+                        }
                     });
                     sent_in_call(&sent, order.len());
                     CALL.with_borrow(|call| {
@@ -1180,13 +1236,40 @@ mod tests {
     }
 
     #[test]
+    fn two_hundred_lists_index_reads_only_for_later_title_writes() {
+        let mut scratch = PlanScratch::default();
+        scratch.sums.resize_with(200, Summary::default);
+        for (i, s) in scratch.sums.iter_mut().enumerate() {
+            s.weight = 1;
+            s.reads.push((0, i * 16, i * 16 + 16, K_FILL));
+        }
+        let plan = |sums: &[Summary], prefix: &mut Prefix| {
+            cut_bounds_in(sums, 3, 128, prefix, || false)
+        };
+        assert_eq!(plan(&scratch.sums, &mut scratch.prefix), Cuts::Split(vec![0, 50, 100, 200]));
+        assert_eq!(scratch.prefix.read.capacity(), 0);
+        scratch.sums[50].title_writes.push((0, 1));
+        scratch.sums[99].writes.push((0, 1600, 1616));
+        scratch.prefix = Prefix::default();
+        assert_eq!(plan(&scratch.sums, &mut scratch.prefix), Cuts::Split(vec![0, 51, 101, 200]));
+        assert_eq!(scratch.prefix.read, [(0, 800)]);
+        let capacity = scratch.sums[0].reads.capacity();
+        scratch.sums[1].run = true;
+        scratch.clear();
+        assert_eq!(scratch.sums[0].reads.capacity(), capacity);
+        assert!(scratch.sums.iter().all(|s| !s.run && s.weight == 0 && s.reads.is_empty()
+            && s.writes.is_empty() && s.title_writes.is_empty()));
+        assert!(scratch.prefix.read.is_empty() && scratch.prefix.written.is_empty() && scratch.prefix.by_copy.is_empty());
+    }
+
+    #[test]
     fn rejects_a_cut_with_a_dependency_in_either_direction() {
         let mut prefix = Prefix::default();
         prefix.take(&[Summary {
             reads: vec![(1, 10, 20, K_REFRESH)],
             writes: vec![(1, 30, 40)],
             ..Summary::default()
-        }]);
+        }], true);
         assert_eq!(rest_reason(&prefix, &[Summary { run: true, ..Summary::default() }]), Some(CUT_RUN));
         let write = Summary { title_writes: vec![(19, 22)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[write]), Some(CUT_TITLE_WRITE));

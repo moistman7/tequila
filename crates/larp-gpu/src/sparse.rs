@@ -463,7 +463,7 @@ impl Drop for Span {
 fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
     let Registry { buffers, to_map, idle, .. } = r;
     let Some(entry) = buffers.get_mut(&id) else { return };
-    let now = crate::host::now_us();
+    let mut idle_time = None;
     for c in first..=last {
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
         k.users = k.users.saturating_sub(1);
@@ -471,6 +471,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             continue;
         }
         if k.mapped {
+            let now = *idle_time.get_or_insert_with(crate::host::now_us);
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
             if idle.len() == 1 {
@@ -519,6 +520,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     {
         let mut r = registry();
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
+        maps.reserve(to_map.len());
         for (id, c) in std::mem::take(to_map) {
             let Some(e) = buffers.get_mut(&id) else { continue };
             let Some(k) = e.chunks.get_mut(&c) else { continue };
@@ -588,70 +590,77 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
-/// A coalesced tile run within one `(resource, heap)` `UpdateTileMappings` batch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TileRun {
-    tile: u32,
-    tiles: u32,
-    heap_tile: Option<u32>,
+/// UpdateTileMappings consumes two ordered streams of equal total length.
+/// Their boundaries needn't coincide: adjacent resource regions can use
+/// disjoint heap ranges, and one NULL range can cover many regions.
+#[derive(Default)]
+struct TileBatch {
+    coords: smallvec::SmallVec<[D3D12_TILED_RESOURCE_COORDINATE; 8]>,
+    sizes: smallvec::SmallVec<[D3D12_TILE_REGION_SIZE; 8]>,
+    flags: smallvec::SmallVec<[D3D12_TILE_RANGE_FLAGS; 8]>,
+    offsets: smallvec::SmallVec<[u32; 8]>,
+    counts: smallvec::SmallVec<[u32; 8]>,
 }
 
-/// Coalesces adjacent contiguous tile runs sorted by `tile` within one `(resource, heap)` group.
-fn coalesce_runs(sorted: impl IntoIterator<Item = TileRun>) -> Vec<TileRun> {
-    let mut out: Vec<TileRun> = Vec::new();
-    for run in sorted {
-        if let Some(prev) = out.last_mut()
-            && prev.tile.checked_add(prev.tiles) == Some(run.tile)
-            && let Some(merged_tiles) = prev.tiles.checked_add(run.tiles)
-        {
-            let heap_contiguous = match (prev.heap_tile, run.heap_tile) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.checked_add(prev.tiles) == Some(b),
-                _ => false,
-            };
-            if heap_contiguous {
-                prev.tiles = merged_tiles;
-                continue;
-            }
-        }
-        out.push(run);
+impl TileBatch {
+    fn clear(&mut self) {
+        self.coords.clear();
+        self.sizes.clear();
+        self.flags.clear();
+        self.offsets.clear();
+        self.counts.clear();
     }
-    out
+
+    fn push(&mut self, tile: u32, tiles: u32, heap: Option<u32>) {
+        if let (Some(coord), Some(size)) = (self.coords.last(), self.sizes.last_mut())
+            && coord.X.checked_add(size.NumTiles) == Some(tile)
+            && let Some(total) = size.NumTiles.checked_add(tiles)
+        {
+            size.NumTiles = total;
+        } else {
+            self.coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: tile, ..Default::default() });
+            self.sizes.push(D3D12_TILE_REGION_SIZE { NumTiles: tiles, ..Default::default() });
+        }
+        let flag = if heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
+        if let (Some(&offset), Some(count)) = (self.offsets.last(), self.counts.last_mut())
+            && self.flags.last() == Some(&flag)
+            && (heap.is_none() || offset.checked_add(*count) == heap)
+            && let Some(total) = count.checked_add(tiles)
+        {
+            *count = total;
+        } else {
+            self.flags.push(flag);
+            self.offsets.push(heap.unwrap_or(0));
+            self.counts.push(tiles);
+        }
+    }
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer),
 /// with contiguous tile runs coalesced into fewer regions/ranges.
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let group_key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
-    ops.sort_by_key(|o| (group_key(o), o.tile));
+    // Each chunk occurs once per send direction. No equal keys to order.
+    ops.sort_unstable_by_key(|o| (group_key(o), o.tile));
+    let mut batch = TileBatch::default();
     for group in ops.chunk_by(|a, b| group_key(a) == group_key(b)) {
-        let runs = coalesce_runs(group.iter().map(|o| TileRun {
-            tile: o.tile,
-            tiles: o.tiles,
-            heap_tile: o.heap.as_ref().map(|h| h.1),
-        }));
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            runs.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
-        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            runs.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flag = if group[0].heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = vec![flag; runs.len()];
-        let offsets: Vec<u32> = runs.iter().map(|r| r.heap_tile.unwrap_or(0)).collect();
-        let counts: Vec<u32> = runs.iter().map(|r| r.tiles).collect();
-        let n = runs.len() as u32;
-        // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
-        // in the buffer and the heap ranges in the heap (pieces of it).
+        batch.clear();
+        for op in group {
+            batch.push(op.tile, op.tiles, op.heap.as_ref().map(|h| h.1));
+        }
+        // SAFETY: our queue, a live reserved buffer and heap. push extends
+        // both streams by the same number of tiles within these allocations.
         unsafe {
             queue.UpdateTileMappings(
                 &group[0].resource,
-                n,
-                Some(coords.as_ptr()),
-                Some(sizes.as_ptr()),
+                batch.coords.len() as u32,
+                Some(batch.coords.as_ptr()),
+                Some(batch.sizes.as_ptr()),
                 group[0].heap.as_ref().map(|h| &h.0),
-                n,
-                Some(flags.as_ptr()),
-                Some(offsets.as_ptr()),
-                Some(counts.as_ptr()),
+                batch.counts.len() as u32,
+                Some(batch.flags.as_ptr()),
+                Some(batch.offsets.as_ptr()),
+                Some(batch.counts.as_ptr()),
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
         }
@@ -761,7 +770,7 @@ pub(crate) mod idle_test {
 
 #[cfg(test)]
 mod tests {
-    use super::{NORMAL_IDLE_US, PRESSURE_IDLE_US, TileRun, coalesce_runs, idle_cutoff, idle_timeout_for};
+    use super::{NORMAL_IDLE_US, PRESSURE_IDLE_US, TileBatch, idle_cutoff, idle_timeout_for};
 
     // Ported from VODKA v0.7.7 `7132b81` (GPL-3.0-or-later).
     #[test]
@@ -804,33 +813,47 @@ mod tests {
 
     #[test]
     fn coalesce_contiguous_mapped_and_null_runs() {
-        let null_runs = coalesce_runs([
-            TileRun { tile: 0, tiles: 16, heap_tile: None },
-            TileRun { tile: 16, tiles: 16, heap_tile: None },
-            TileRun { tile: 48, tiles: 16, heap_tile: None },
-            TileRun { tile: 64, tiles: 16, heap_tile: None },
-        ]);
-        assert_eq!(
-            null_runs,
-            vec![
-                TileRun { tile: 0, tiles: 32, heap_tile: None },
-                TileRun { tile: 48, tiles: 32, heap_tile: None },
-            ]
-        );
+        let mut b = TileBatch::default();
+        let regions = |b: &TileBatch| b.coords.iter().zip(&b.sizes).map(|(c, s)| (c.X, s.NumTiles)).collect::<Vec<_>>();
+        for tile in [0, 16, 48, 64] {
+            b.push(tile, 16, None);
+        }
+        assert_eq!(regions(&b), [(0, 32), (48, 32)]);
+        assert_eq!(&b.flags[..], &[super::D3D12_TILE_RANGE_FLAG_NULL]);
+        assert_eq!(&b.counts[..], &[64]);
+        b.clear();
+        for (tile, heap) in [(0, 100), (16, 116), (32, 200), (48, 216), (96, 232)] {
+            b.push(tile, 16, Some(heap));
+        }
+        assert_eq!(regions(&b), [(0, 64), (96, 16)]);
+        assert_eq!(&b.flags[..], &[super::D3D12_TILE_RANGE_FLAG_NONE; 2]);
+        assert_eq!(&b.offsets[..], &[100, 200]);
+        assert_eq!(&b.counts[..], &[32, 48]);
+    }
 
-        let mapped_runs = coalesce_runs([
-            TileRun { tile: 0, tiles: 16, heap_tile: Some(100) },
-            TileRun { tile: 16, tiles: 16, heap_tile: Some(116) },
-            // Resource contiguous, heap NOT contiguous -> must NOT merge
-            TileRun { tile: 32, tiles: 16, heap_tile: Some(200) },
-            TileRun { tile: 48, tiles: 16, heap_tile: Some(216) },
-        ]);
-        assert_eq!(
-            mapped_runs,
-            vec![
-                TileRun { tile: 0, tiles: 32, heap_tile: Some(100) },
-                TileRun { tile: 32, tiles: 32, heap_tile: Some(200) },
-            ]
-        );
+    #[test]
+    fn independent_tile_streams_preserve_every_pair_across_gaps_and_spills() {
+        let mut batch = TileBatch::default();
+        for mapped in [true, false] {
+            batch.clear();
+            let mut expected = Vec::new();
+            let (mut tile, mut offset) = (0, 1000);
+            for i in 0..100 {
+                let n = 1 + i % 5;
+                batch.push(tile, n, mapped.then_some(offset));
+                expected.extend((0..n).map(|j| (tile + j, mapped.then_some(offset + j))));
+                tile += n + u32::from(i % 3 == 0);
+                offset += n + u32::from(i % 4 == 0);
+            }
+            let regions = batch.coords.iter().zip(&batch.sizes)
+                .flat_map(|(c, s)| c.X..c.X + s.NumTiles);
+            let ranges = batch.offsets.iter().zip(&batch.counts).zip(&batch.flags)
+                .flat_map(|((&at, &n), &flag)| (at..at + n).map(move |t| {
+                    (flag == super::D3D12_TILE_RANGE_FLAG_NONE).then_some(t)
+                }));
+            assert_eq!(regions.clone().count(), expected.len());
+            assert_eq!(ranges.clone().count(), expected.len());
+            assert_eq!(regions.zip(ranges).collect::<Vec<_>>(), expected);
+        }
     }
 }

@@ -124,6 +124,9 @@ fn retained_pages_survive_remapping() {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
+        // This control requires a whole SEC_COMMIT section. The runtime
+        // defaults to lazy commitment, so override only the isolated child.
+        .env("LARP_XMEM_LAZY_COMMIT", "0")
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();

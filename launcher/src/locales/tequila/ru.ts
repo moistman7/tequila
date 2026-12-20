@@ -134,6 +134,8 @@ export default {
   "PC Setup": "Настройка ПК",
   "PS5 Pro Preset": "Пресет PS5 Pro",
   "PS5 Pro Preset applied (previous settings backed up to settings-old.ini)": "Пресет PS5 Pro применён (прежние настройки сохранены в settings-old.ini)",
+  "Series S Preset applied (previous settings backed up to settings-old.ini)": "Пресет Series S применён (прежние настройки сохранены в settings-old.ini)",
+  "Series X Preset applied (previous settings backed up to settings-old.ini)": "Пресет Series X применён (прежние настройки сохранены в settings-old.ini)",
   "Path to tequila.exe": "Путь к tequila.exe",
   "Pause Menu": "Меню паузы",
   "Performance Overlay": "Оверлей производительности",

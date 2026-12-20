@@ -179,18 +179,37 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     }
 }
 
+/// The registry is immutable after import setup. Dynamic lookups of native
+/// APIs (including events and semaphores) need neither the image-path mutex
+/// nor a loader query when no module overrides that name. A hit still needs
+/// the normal DLL-specific check.
+fn has_override_name(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+        std::sync::LazyLock::new(|| {
+            registry()
+                .iter()
+                .flat_map(|module| module.exports.iter().map(|export| export.name))
+                .collect()
+        });
+    NAMES.contains(name)
+}
+
 /// What a host module's `name` (or ordinal) is bound to at import binding
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
 fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
-    if module.is_null() || runtime::image_path(module as usize).is_some() {
+    if module.is_null() {
         return None;
     }
     let symbol = if (name as usize) < 0x1_0000 {
-        format!("#{}", name as usize)
+        std::borrow::Cow::Owned(format!("#{}", name as usize))
     } else {
-        narrow(name)
+        // SAFETY: non-ordinal GetProcAddress names are NUL-terminated.
+        unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy()
     };
+    if !has_override_name(&symbol) || runtime::image_path(module as usize).is_some() {
+        return None;
+    }
     let mut path = [0u16; 260];
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
@@ -736,6 +755,35 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::{parse_game_language, title_log_lines, write_locale_wide};
+
+    #[test]
+    fn dynamic_sync_lookups_match_import_overrides_or_native_addresses() {
+        let kernel = super::host::get_module_handle_a(c"kernel32.dll".as_ptr().cast());
+        assert!(!kernel.is_null());
+        for name in [
+            c"Sleep",
+            c"WaitForSingleObject",
+            c"WaitForSingleObjectEx",
+            c"SetEvent",
+            c"ReleaseSemaphore",
+        ] {
+            let symbol = name.to_str().unwrap();
+            let ptr = name.as_ptr().cast();
+            let expected = crate::registry::lookup("kernel32.dll", symbol)
+                .unwrap_or_else(|| super::host::get_proc_address(kernel, ptr) as usize);
+            assert_ne!(expected, 0);
+            assert_eq!(
+                super::GetProcAddress(kernel, ptr) as usize,
+                expected,
+                "{symbol}"
+            );
+        }
+        assert!(!super::has_override_name("SetEvent"));
+        assert!(!super::has_override_name("ReleaseSemaphore"));
+        for export in super::registry().iter().flat_map(|module| &module.exports) {
+            assert!(super::has_override_name(export.name));
+        }
+    }
 
     #[test]
     fn title_log_separates_loader_like_continuations() {

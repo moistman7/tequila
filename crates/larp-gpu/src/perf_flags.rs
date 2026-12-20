@@ -218,28 +218,29 @@ pub(crate) fn store_provenance() -> bool {
 /// `LARP_TWIN_LEDGER`): a copy of a depth texture into its twin, as the
 /// title takes it back into UNORDERED_ACCESS, is left out where the same
 /// list copied the pair and since took the texture only through layouts
-/// nothing writes it in. Unset, it follows [`store_provenance`] (default
-/// OFF), as it always did; `1` turns the ledger alone on (without the
-/// dispatch store provenance LMB found flickering), `0` turns it off even
-/// with `LARP_STORE_PROVENANCE=1`. For a Wave D A/B of the twin copies.
+/// nothing writes it in. Default ON; `0`/`off`/`false`/`no` disables it
+/// unconditionally, and `1`/`on`/`true`/`yes` keeps it on. (Note:
+/// `barriers::ledger_enabled` still checks `LARP_TWIN_ASKED_GATE` until
+/// that guard is lifted.)
 #[inline]
 pub(crate) fn twin_ledger() -> bool {
     static CHOICE: OnceLock<Explicit> = OnceLock::new();
     let choice = *CHOICE.get_or_init(|| {
         let choice = explicit(std::env::var("LARP_TWIN_LEDGER").ok().as_deref());
         tracing::info!(
+            on = twin_ledger_on(choice),
             ?choice,
-            "perf: in-list depth-twin ledger (LARP_TWIN_LEDGER, default follows LARP_STORE_PROVENANCE, off)"
+            "perf: in-list depth-twin ledger (LARP_TWIN_LEDGER, default on; 0 disables)"
         );
         choice
     });
-    twin_ledger_on(choice, store_provenance())
+    twin_ledger_on(choice)
 }
 
-/// [`twin_ledger`]'s policy: the user's choice, else store provenance's.
+/// [`twin_ledger`]'s policy: on by default; explicit values win.
 #[inline]
-fn twin_ledger_on(choice: Explicit, provenance: bool) -> bool {
-    resolve(choice, provenance)
+fn twin_ledger_on(choice: Explicit) -> bool {
+    resolve(choice, true)
 }
 
 /// Wave 4: narrowed Enhanced Barriers sync/access scopes (default OFF, `1` enables, [`opt_in`]).
@@ -274,12 +275,15 @@ pub(crate) fn host_offlock_prep() -> bool {
     opt_in(&CHOICE, "LARP_HOST_OFFLOCK_PREP", "immutable submission planning before host lock")
 }
 
-/// Wave 4: GPU ordering for queue fence waits (opt-in default OFF; `1`/`on` enables).
+/// Wave 4: reserved switch for GPU ordering of queue fence waits
+/// (`LARP_NATIVE_FENCE_WAIT`, default OFF; `1`/`on` enables).
+/// Not yet wired into `crate::queue` (see `queue.rs`, which currently waits
+/// CPU-side): toggling this flag has no runtime effect until wired.
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn native_fence_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(&ON, "LARP_NATIVE_FENCE_WAIT", "GPU ordering for queue fence waits")
+    env_bool_default_off(&ON, "LARP_NATIVE_FENCE_WAIT", "GPU ordering for queue fence waits (reserved; unwired)")
 }
 
 /// Wave 4: non-blocking release_held + bounded COM reaper (default ON; `0`/`off` disables).
@@ -351,10 +355,11 @@ pub(crate) fn heap_pass_claim() -> bool {
     opt_in(&CHOICE, "LARP_HEAP_PASS_CLAIM", "atomic heap-pass frame claim")
 }
 
-/// Spin-poll the memory value a queue stands at for up to 250 us before
-/// falling back to short high-resolution naps (`crate::queue`
-/// `watch_values`, `LARP_FAST_VALUE_WATCH`, default OFF). Ported from
-/// `larp-more-better v0.6.3` (GPL-3.0-or-later).
+/// Spin-poll the memory value a queue stands at for up to 250 us
+/// (`crate::queue::SPIN_BUDGET`) before falling back to short high-resolution
+/// naps (`crate::frame::sleep_coarse`) in `crate::queue::watch_values`
+/// (`LARP_FAST_VALUE_WATCH`, default OFF; `1`/`on` enables for A/B). Ported
+/// from `larp-more-better v0.6.3` (GPL-3.0-or-later).
 #[inline]
 pub(crate) fn fast_value_watch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -539,18 +544,15 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn twin_ledger_follows_store_provenance_unless_told() {
-        // Unset (or any other word): store provenance's choice, off by default.
+    fn twin_ledger_defaults_on_and_explicit_zero_disables() {
         for unset in [None, Some(""), Some("auto")] {
-            assert!(!twin_ledger_on(explicit(unset), false), "{unset:?}");
-            assert!(twin_ledger_on(explicit(unset), true), "{unset:?}");
+            assert!(twin_ledger_on(explicit(unset)), "{unset:?}");
         }
-        // `1` turns the ledger alone on; `0` turns it off even with provenance.
         for on in ["1", "on", "true", "yes"] {
-            assert!(twin_ledger_on(explicit(Some(on)), false), "{on:?}");
+            assert!(twin_ledger_on(explicit(Some(on))), "{on:?}");
         }
-        for off in ["0", "off", "false", "no"] {
-            assert!(!twin_ledger_on(explicit(Some(off)), true), "{off:?}");
+        for off in ["0", " 0 ", "off", "Off", "false", "no"] {
+            assert!(!twin_ledger_on(explicit(Some(off))), "{off:?}");
         }
     }
 
@@ -600,6 +602,22 @@ mod tests {
     fn zero_or_off_turn_it_off_even_with_spaces() {
         for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
             assert!(!flag_on(Some(OsStr::new(v))), "{v:?} should turn the flag off");
+        }
+    }
+
+    #[test]
+    fn default_on_and_default_off_helpers_parse_consistently() {
+        for unset in [None, Some(""), Some("  ")] {
+            assert!(super::flag_on_default_on(unset));
+            assert!(!super::flag_on_default_off(unset.map(OsStr::new)));
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "yes"] {
+            assert!(super::flag_on_default_on(Some(on)));
+            assert!(super::flag_on_default_off(Some(OsStr::new(on))));
+        }
+        for off in ["0", "0 ", "off", "OFF", "false", "no"] {
+            assert!(!super::flag_on_default_on(Some(off)));
+            assert!(!super::flag_on_default_off(Some(OsStr::new(off))));
         }
     }
 }

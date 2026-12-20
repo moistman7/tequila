@@ -28,6 +28,7 @@ const LOCAL_LAUNCH: &[&str] = &[
     "prewarmReviewed",
     "workersReviewed",
     "weatherFixReviewed",
+    "consoleReviewed",
 ];
 
 /// `settings.ini` keys tied to the monitor.

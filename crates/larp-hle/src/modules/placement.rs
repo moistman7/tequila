@@ -1096,21 +1096,25 @@ pub extern "system" fn CreateThread(
     } else {
         (start, parameter, None)
     };
-    let bind_before_start = bound_to().is_some();
-    let host_flags = if bind_before_start { flags | CREATE_SUSPENDED } else { flags };
-    let thread = create(attributes, stack, start, parameter, host_flags, id);
-    if let Some(rva) = entry {
-        record_thread_entry(thread, rva);
-    }
+    // Even on unbound hosts a worker can set its own priority immediately.
+    // Publish its role (or clear a recycled ID) before it can run. Ask
+    // CreateThread for the ID directly to avoid a second GetThreadId call.
+    let mut created_id = 0;
+    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, &mut created_id);
     if thread.is_null() {
         if let Some(wrapped) = wrapped {
             // SAFETY: Windows did not create a thread to take ownership.
             drop(unsafe { Box::from_raw(wrapped) });
         }
-    } else if !bind_before_start {
-        full_speed(thread);
     } else {
-        bind(thread, Side::Title);
+        record_thread_entry(created_id, entry);
+        if !id.is_null() {
+            // SAFETY: the title supplied a writable thread ID output.
+            unsafe { id.write_unaligned(created_id) };
+        }
+        if bound_to().is_some() {
+            bind(thread, Side::Title);
+        }
         full_speed(thread);
         if flags & CREATE_SUSPENDED == 0 {
             host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
@@ -1154,17 +1158,15 @@ fn title_entry_rva(start: *const c_void, parameter: *mut c_void) -> Option<usize
 /// match the pseudo-handle a thread uses on itself).
 static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<u32, usize>>> = Mutex::new(None);
 
-fn record_thread_entry(thread: *mut c_void, rva: usize) {
-    if thread.is_null() {
-        return;
-    }
-    // SAFETY: a thread handle the host just returned.
-    let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
-    if id == 0 {
-        return;
-    }
+fn record_thread_entry(id: u32, entry: Option<usize>) {
     let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_with(std::collections::HashMap::new).insert(id, rva);
+    // Only these roles change a priority request. A middleware thread
+    // reusing a render ID must not inherit HIGHEST (or a job demotion).
+    if let Some(rva) = entry.filter(|&rva| recording_entry(Some(rva)) || rva == TITLE_JOB_WORKER_ENTRY) {
+        map.get_or_insert_with(std::collections::HashMap::new).insert(id, rva);
+    } else if let Some(map) = map.as_mut() {
+        map.remove(&id);
+    }
 }
 
 fn thread_entry_rva(thread: *mut c_void) -> Option<usize> {
@@ -1598,6 +1600,41 @@ pub(crate) mod tests {
         assert!(super::background_ecores_allowed(false, None));
         for value in ["Off", " false ", "NO", "0"] {
             assert!(!super::background_ecores_allowed(false, Some(value)));
+        }
+    }
+
+    #[test]
+    fn recycled_thread_ids_do_not_inherit_priority_adjustments() {
+        use super::{TITLE_JOB_WORKER_ENTRY, TITLE_SUBRENDER_ENTRY, record_thread_entry, thread_entry_rva};
+        // A dedicated live thread owns this ID throughout the test.
+        std::thread::spawn(|| {
+            // SAFETY: reads only the calling thread's ID.
+            let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            for (role, replacement) in [(TITLE_SUBRENDER_ENTRY, None), (TITLE_JOB_WORKER_ENTRY, Some(1))] {
+                record_thread_entry(id, Some(role));
+                assert_eq!(thread_entry_rva(super::current_thread()), Some(role));
+                record_thread_entry(id, replacement);
+                assert_eq!(thread_entry_rva(super::current_thread()), None);
+            }
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn alder_lake_audio_and_recorders_share_fast_cores_without_background_overlap() {
+        let mut cores = smt_cores(8);
+        cores.extend((16..24).map(|lp| (0, 1 << lp)));
+        let fast = fastest_mask(&cores).unwrap();
+        for allowed in [0xff_ffff, 0x7f_fffd] {
+            let selected = select_cores(&cores, allowed, fast, fast, Mode::Fast);
+            let bg = super::spare_cores(allowed, fast);
+            let audio = AudioCores::Fast.mask(selected).unwrap();
+            assert_eq!(selected.bound, Some(audio));
+            assert_eq!(audio as u64, fast & allowed);
+            assert_eq!(selected.frame_threads, Some(audio.count_ones() as usize));
+            assert_eq!(selected.physical, 8);
+            assert_eq!(bg, allowed & !fast);
+            assert_eq!(bg & audio as u64, 0);
+            assert_eq!(super::recording_pool(selected, allowed, fast, bg), None);
         }
     }
 

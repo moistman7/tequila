@@ -240,8 +240,21 @@ impl WarmPool {
         self.bytes += u64::from(committed) * PAGE as u64;
     }
 
-    fn pop_for(&mut self, order: usize) -> Option<WarmBlock> {
-        let block = self.by_order[order].pop_back()?;
+    fn pop_for(&mut self, order: usize, needed: u32) -> Option<WarmBlock> {
+        // Buddy order rounds up. A 5-page and an 8-page request share
+        // an order, but alternating their blocks adds a VirtualAlloc
+        // under both pager locks and a tail decommit on every cycle.
+        // Prefer a recent exact prefix. Keep the search and the shift
+        // bounded, and preserve age order for global eviction.
+        const RECENT: usize = 8;
+        let q = &mut self.by_order[order];
+        let block = if q.back()?.committed == needed || order == 0 {
+            q.pop_back()?
+        } else if let Some(back) = q.iter().rev().take(RECENT).position(|b| b.committed == needed) {
+            q.remove(q.len() - 1 - back)?
+        } else {
+            q.pop_back()?
+        };
         self.bytes -= u64::from(block.committed) * PAGE as u64;
         Some(block)
     }
@@ -1378,7 +1391,7 @@ impl State {
     fn take_pages(&mut self, order: usize, needed: u32, attempt: &mut Attempt) -> Result<u32, TakeError> {
         // A matching block can be reused immediately even on a cap step-down.
         self.settle_for_take();
-        let hit = self.warm.pop_for(order);
+        let hit = self.warm.pop_for(order, needed);
         self.warm.evict_over(self.warm_cap, &mut self.pending_decommits);
         if let Some(WarmBlock { page, committed, .. }) = hit {
             add(WARM_HITS, 1);
@@ -3295,7 +3308,7 @@ mod tests {
         assert_eq!(pool.bytes, 4 * PAGE as u64);
 
         // LIFO within order 0 pops page 5 before page 1.
-        assert_eq!(pool.pop_for(0).map(|b| (b.page, b.committed)), Some((5, 1)));
+        assert_eq!(pool.pop_for(0, 1).map(|b| (b.page, b.committed)), Some((5, 1)));
         assert_eq!(pool.bytes, 3 * PAGE as u64);
 
         // New push at order 2 gets seq 3; global oldest is order 0 (page 1), then order 1 (page 2).
@@ -3865,6 +3878,22 @@ mod tests {
             reclaim_kept();
             assert_eq!(COMMITTED.load(Relaxed), committed0);
         }
+    }
+
+    #[test]
+    fn warm_exact_prefix_avoids_resize_and_preserves_eviction_order() {
+        let mut pool = WarmPool::default();
+        for (page, committed) in [(0, 5), (8, 8), (16, 6), (24, 8), (32, 7)] {
+            pool.push(page, 3, committed);
+        }
+        assert_eq!(pool.pop_for(3, 8).unwrap().page, 24);
+        assert_eq!(pool.pop_for(3, 5).unwrap().page, 0);
+        assert_eq!(pool.pop_for(3, 5).unwrap().page, 32); // no exact match
+        assert_eq!(pool.bytes, 14 * PAGE as u64);
+        let mut pending = Vec::new();
+        pool.evict_over(0, &mut pending);
+        assert_eq!(pending.iter().map(|p| p.page).collect::<Vec<_>>(), [8, 16]);
+        assert_eq!(pool.bytes, 0);
     }
 
     #[test]

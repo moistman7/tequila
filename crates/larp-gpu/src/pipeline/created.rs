@@ -156,10 +156,12 @@ impl Record {
     }
 
     fn body(&self) -> Vec<u8> {
-        let mut body = vec![self.count];
+        let state = self.state.as_deref().unwrap_or_default();
+        let mut body = Vec::with_capacity(2 + self.shaders.len() + state.len());
+        body.push(self.count);
         body.extend_from_slice(&self.shaders);
         body.push(u8::from(self.state.is_some()));
-        body.extend_from_slice(self.state.as_deref().unwrap_or_default());
+        body.extend_from_slice(state);
         body
     }
 }
@@ -229,21 +231,28 @@ impl std::fmt::Display for Key {
 
 /// This run's creations: their keys and their shaders' hashes, and what
 /// of them is not looked up in the files yet (records by key, containers
-/// by hash); and the pipelines a draw asked a quad mask variant of.
+/// by hash).
 #[derive(Default)]
 struct Noted {
-    keys: HashSet<Key>,
+    keys: crate::host::FastSet<Key>,
     fresh: Vec<(Key, Vec<u8>)>,
-    shaders: HashSet<ShaderKey>,
+    shaders: crate::host::FastSet<ShaderKey>,
     // The shared shader already owns its immutable container until the end of the run.
     fresh_shaders: Vec<Arc<Shader>>,
-    quads: HashSet<Key>,
+}
+
+// A first draw need not wait for a creation to serialize its stream or
+// grow the much larger shader and creation sets.
+#[derive(Default)]
+struct Hints {
+    quads: crate::host::FastSet<Key>,
     fresh_quads: Vec<Key>,
-    drawn: HashSet<Key>,
+    drawn: crate::host::FastSet<Key>,
     fresh_drawn: Vec<Key>,
 }
 
-static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
+static NOTED: std::sync::LazyLock<Mutex<Noted>> = std::sync::LazyLock::new(Mutex::default);
+static HINTS: std::sync::LazyLock<Mutex<Hints>> = std::sync::LazyLock::new(Mutex::default);
 
 /// The title created the pipeline with `key`, described by `record`, of
 /// `shaders`: put aside for the next save, with the containers of its
@@ -253,9 +262,8 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     if super::blobs::dir().is_none() {
         return;
     }
-    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-    let noted = noted.get_or_insert_with(Noted::default);
     let key = Key::of(key);
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     if noted.keys.insert(key) {
         noted.fresh.push((key, record.body()));
         for s in shaders {
@@ -271,9 +279,8 @@ pub(crate) fn note_quad(key: &str) {
     if super::blobs::dir().is_none() {
         return;
     }
-    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-    let noted = noted.get_or_insert_with(Noted::default);
     let key = Key::of(key);
+    let mut noted = HINTS.lock().unwrap_or_else(|e| e.into_inner());
     if noted.quads.insert(key) {
         noted.fresh_quads.push(key);
     }
@@ -285,9 +292,8 @@ pub(crate) fn note_drawn(key: &str) {
     if super::blobs::dir().is_none() {
         return;
     }
-    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-    let noted = noted.get_or_insert_with(Noted::default);
     let key = Key::of(key);
+    let mut noted = HINTS.lock().unwrap_or_else(|e| e.into_inner());
     if noted.drawn.insert(key) {
         noted.fresh_drawn.push(key);
     }
@@ -295,16 +301,14 @@ pub(crate) fn note_drawn(key: &str) {
 
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
-    NOTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|n| {
-            !n.fresh.is_empty()
-                || !n.fresh_shaders.is_empty()
-                || !n.fresh_quads.is_empty()
-                || !n.fresh_drawn.is_empty()
-        })
+    {
+        let n = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        if !n.fresh.is_empty() || !n.fresh_shaders.is_empty() {
+            return true;
+        }
+    }
+    let h = HINTS.lock().unwrap_or_else(|e| e.into_inner());
+    !h.fresh_quads.is_empty() || !h.fresh_drawn.is_empty()
 }
 
 /// The files as the saves of this run know them: the keys of the list's
@@ -522,14 +526,16 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             Err(e) => return Some(Err(e)),
         },
     };
+    // Take one consistent snapshot. Only the saver needs both locks,
+    // and only to move four buffers, before doing any file work.
     let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-        let noted = noted.as_mut()?;
+        let mut hints = HINTS.lock().unwrap_or_else(|e| e.into_inner());
         (
             std::mem::take(&mut noted.fresh),
             std::mem::take(&mut noted.fresh_shaders),
-            std::mem::take(&mut noted.fresh_quads),
-            std::mem::take(&mut noted.fresh_drawn),
+            std::mem::take(&mut hints.fresh_quads),
+            std::mem::take(&mut hints.fresh_drawn),
         )
     };
     if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
@@ -551,12 +557,14 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let new_drawn: Vec<_> = fresh_drawn.into_iter().filter(|key| !disk.drawn.contains(key)).collect();
     let put_back = |new_shaders, new, new_quads: Vec<Key>, new_drawn: Vec<Key>| {
-        if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        {
+            let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
-            noted.fresh_quads.extend(new_quads);
-            noted.fresh_drawn.extend(new_drawn);
         }
+        let mut hints = HINTS.lock().unwrap_or_else(|e| e.into_inner());
+        hints.fresh_quads.extend(new_quads);
+        hints.fresh_drawn.extend(new_drawn);
     };
     if !new_shaders.is_empty() {
         let bodies = new_shaders.iter().map(|s| s.container.as_slice());

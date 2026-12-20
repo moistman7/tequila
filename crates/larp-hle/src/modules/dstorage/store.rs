@@ -30,13 +30,13 @@
 //! by default, minimum 2 GiB).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use super::scratch::{RETAIN_CAP, Scratch};
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
@@ -249,7 +249,7 @@ impl Loc {
 
 struct Entry {
     key: Key,
-    path: Box<str>,
+    path: Arc<str>,
     bytes: Kept,
 }
 
@@ -574,6 +574,18 @@ fn append_batch(
     )
 }
 
+/// Visit selected batch positions in queue order.
+fn positions(mut mask: u32) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let i = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        Some(i)
+    })
+}
+
 fn append_batch_with(
     store: &Store,
     files: &mut Files,
@@ -591,39 +603,46 @@ fn append_batch_with(
         }
         Ok(())
     };
-    let mut duplicates = 0u64;
     let mut over_cap = 0u64;
     let mut oversized = 0u64;
-    let mut pending: Vec<&Entry> = Vec::with_capacity(batch.len());
-    // Keep the first payload for each key, in queue order. Small batches
-    // need no extra allocation. Larger ones hash references to the keys.
-    let mut seen = (batch.len() > 8).then(|| {
-        HashSet::<&Key, BuildHasherDefault<KeyHasher>>::with_capacity_and_hasher(
-            batch.len(), Default::default(),
-        )
-    });
-    for entry in batch {
-        let duplicate = match &mut seen {
-            Some(keys) => !keys.insert(&entry.key),
-            None => pending.iter().any(|earlier| earlier.key == entry.key),
-        };
-        if duplicate || store.lookup(&entry.key).is_some() {
-            duplicates += 1;
-        } else {
-            pending.push(entry);
+    // One bit per queue position. Probe each shard under a single read
+    // lock, then visit the surviving entries in their original FIFO order.
+    const _: () = assert!(WRITE_BATCH_MAX <= u32::BITS as usize);
+    assert!(batch.len() <= WRITE_BATCH_MAX);
+    let mut groups = [0u32; INDEX_SHARDS];
+    for (i, entry) in batch.iter().enumerate() {
+        // Equal keys share a shard. Keep the first payload, even when it
+        // is later refused by a size or space limit. Compare outside locks.
+        let group = &mut groups[entry.key.shard()];
+        if !positions(*group).any(|j| batch[j].key == entry.key) {
+            *group |= 1 << i;
         }
     }
-    if duplicates > 0 {
-        DUPLICATES.fetch_add(duplicates, Relaxed);
+    let mut pending = 0u32;
+    for (shard, group) in store.index.iter().zip(groups) {
+        if group == 0 {
+            continue;
+        }
+        let index = shard.read().unwrap_or_else(|e| e.into_inner());
+        for i in positions(group) {
+            if !index.contains_key(&batch[i].key) {
+                pending |= 1 << i;
+            }
+        }
     }
-    if pending.is_empty() {
+    let count = pending.count_ones() as usize;
+    if count < batch.len() {
+        DUPLICATES.fetch_add((batch.len() - count) as u64, Relaxed);
+    }
+    if count == 0 {
         return Ok(());
     }
 
     write_buf.clear();
     index_buf.clear();
-    index_buf.reserve(pending.len() * INDEX_RECORD);
-    let mut committed: Vec<(Key, Loc)> = Vec::with_capacity(pending.len());
+    index_buf.reserve(count * INDEX_RECORD);
+    let mut locations = [None; WRITE_BATCH_MAX];
+    let mut committed = 0u32;
     // Sample once on the writer thread, then debit both files for every
     // admission. The next batch can resume after space becomes available.
     let free = disk_free(store.data.parent().unwrap_or(Path::new(".")));
@@ -632,7 +651,8 @@ fn append_batch_with(
     let mut zlib_bytes = store.zlib_bytes.load(Relaxed);
     let mut stored_bytes = 0u64;
 
-    for entry in pending {
+    for i in positions(pending) {
+        let entry = &batch[i];
         let bytes = &entry.bytes.data;
         let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
             oversized += 1;
@@ -705,7 +725,8 @@ fn append_batch_with(
         index_buf.extend_from_slice(&record);
         next_data_end += loc.record_len();
         stored_bytes += u64::from(loc.len);
-        committed.push((entry.key, loc));
+        locations[i] = Some(loc);
+        committed |= 1 << i;
     }
 
     flush_data(write_buf, next_data_end)?;
@@ -718,24 +739,26 @@ fn append_batch_with(
     if oversized > 0 {
         store.dropped.fetch_add(oversized, Relaxed);
     }
-    if committed.is_empty() {
+    if committed == 0 {
         return Ok(());
     }
 
     write_at(&files.index, index_buf, files.index_end)?;
     files.data_end = next_data_end;
     files.index_end += index_buf.len() as u64;
-    let stored_count = committed.len() as u64;
+    let stored_count = u64::from(committed.count_ones());
     // Only reorder the in-memory publication, after both writes succeed.
     // Never hold two shard locks, including during a resize.
-    committed.sort_unstable_by_key(|(key, _)| key.shard());
-    for group in committed.chunk_by(|a, b| a.0.shard() == b.0.shard()) {
-        let mut index = store
-            .shard(&group[0].0)
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+    for (shard, group) in store.index.iter().zip(groups) {
+        let publish = group & committed;
+        if publish == 0 {
+            continue;
+        }
+        let mut index = shard.write().unwrap_or_else(|e| e.into_inner());
         let before = index.len();
-        index.extend(group.iter().copied());
+        for i in positions(publish) {
+            index.insert(batch[i].key, locations[i].expect("committed location"));
+        }
         store
             .entries
             .fetch_add((index.len() - before) as u64, Relaxed);
@@ -796,7 +819,7 @@ fn write(store: &Store, mut files: Files) {
 /// A file the title opened, as the store tells it apart: its path as the
 /// title gave it (lower case), its size and its modification time.
 pub(crate) struct FileId {
-    path: Box<str>,
+    path: Arc<str>,
     path_hash: u64,
     pub(super) size: u64,
     time: u64,
@@ -809,7 +832,7 @@ impl FileId {
 
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
-        let path: Box<str> = path.to_lowercase().into();
+        let path: Arc<str> = path.to_lowercase().into();
         Some(FileId {
             path_hash: fnv(path.as_bytes()),
             path,
@@ -1209,7 +1232,7 @@ mod tests {
     }
 
     fn fake_file(path: &str) -> FileId {
-        let lower: Box<str> = path.to_lowercase().into();
+        let lower: Arc<str> = path.to_lowercase().into();
         FileId {
             path_hash: fnv(lower.as_bytes()),
             path: lower,
@@ -2129,12 +2152,18 @@ mod tests {
         let mut index_buf = Vec::new();
         let existing = make_entry(&file, 0, &[99; 8]);
         append_batch(&store, &mut files, &[existing], &mut write_buf, &mut index_buf).unwrap();
-        let batch: Vec<_> = (0..WRITE_BATCH_MAX)
+        let mut batch: Vec<_> = (0..WRITE_BATCH_MAX)
             .map(|i| make_entry(&file, (i % 12) as u64, &[i as u8; 8]))
             .collect();
+        // A unique final record exercises the highest batch bit through
+        // both the FIFO write and shard publication.
+        let last = WRITE_BATCH_MAX - 1;
+        batch[last] = make_entry(&file, 12, &[77; 8]);
         append_batch(&store, &mut files, &batch, &mut write_buf, &mut index_buf).unwrap();
-        assert_eq!(store.entries.load(Relaxed), 12);
-        assert_eq!(files.index_end, HEADER + 12 * INDEX_RECORD as u64);
+        assert_eq!(store.entries.load(Relaxed), 13);
+        assert_eq!(files.index_end, HEADER + 13 * INDEX_RECORD as u64);
+        let loc = store.lookup(&batch[last].key).unwrap();
+        assert_eq!(loc.offset + loc.record_len(), files.data_end);
         for (i, entry) in batch.iter().take(12).enumerate() {
             let wanted = Wanted { key: entry.key, file: &file };
             let expected = if i == 0 { 99 } else { i as u8 };

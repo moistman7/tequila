@@ -307,7 +307,7 @@ impl Upload {
 /// buffer.
 struct Queued {
     /// Its place among all copies queued, whichever shard queued it
-    /// ([`SEQ`]): copies go to the card in this order.
+    /// ([`SEQ`]): the last sequence number of a contiguous run.
     seq: u64,
     source: Upload,
     offset: u64,
@@ -318,6 +318,25 @@ struct Queued {
     pieces: u32,
     /// Mapped bytes available through the end of the last cut's padding.
     room: u64,
+}
+
+impl Queued {
+    /// Extend only across adjacent cuts of the same mapped arena. Keep
+    /// one retirement per cut, including the last cut's padding in room.
+    fn extend_cut(&mut self, piece: &Piece, at: u64, len: u64, room: u64) -> bool {
+        if !matches!(&self.source, Upload::Direct { buffer, .. } if *buffer == piece.buffer) {
+            return false;
+        }
+        let Some(merged) = can_coalesce_span(
+            self.arena, self.offset, self.at, self.len, self.pieces, piece.arena, piece.offset, at, len,
+        ) else {
+            return false;
+        };
+        self.room = self.len + room;
+        self.len = merged;
+        self.pieces += 1;
+        true
+    }
 }
 
 /// A later upload can update the last staged snapshot in place if it
@@ -531,6 +550,26 @@ struct ShardedSmallWrite {
     shard: u8,
 }
 
+/// Coalesce consecutive snapshots in the same scratch buffer before the
+/// submitter has to copy, sort and replay their metadata. A gap in SEQ
+/// can be a replacement from another shard, even at adjacent addresses.
+#[inline]
+fn push_snapshot(writes: &mut Vec<ShardedSmallWrite>, w: ShardedSmallWrite, limit: usize) {
+    if !merge_if_next(writes, w.seq, |p| &mut p.seq, |p| {
+        let len = usize::from(p.len) + usize::from(w.len);
+        if p.at + u64::from(p.len) != w.at || len > limit || p.shard != w.shard
+            || p.scratch_off + u32::from(p.len) != w.scratch_off
+        {
+            return false;
+        }
+        debug_assert!(len <= MID_MAX);
+        p.len = len as u16;
+        true
+    }) {
+        writes.push(w);
+    }
+}
+
 impl SmallEntry for ShardedSmallWrite {
     #[inline]
     fn at(&self) -> u64 {
@@ -589,6 +628,9 @@ fn coalesce_spans_into<W: SmallEntry>(
         return;
     }
     writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    // Gap starts only advance. Visit each protected span at most once,
+    // including queued large copies added by build_skip_ranges.
+    let mut protected = cards_own;
     let mut bridged_gap_total: u64 = 0;
     let large_gap_budget = (max_total_gap * 3) / 4;
     for (idx, &w) in writes.iter().enumerate() {
@@ -620,7 +662,10 @@ fn coalesce_spans_into<W: SmallEntry>(
                 {
                     let gap_from = heap_start.saturating_add(last.end as usize);
                     let gap_to = heap_start.saturating_add(w_at as usize);
-                    if !intersects_sorted(gap_from, gap_to, cards_own) {
+                    while let Some(&(_, end)) = protected.first() && end <= gap_from {
+                        protected = &protected[1..];
+                    }
+                    if protected.first().is_none_or(|&(start, _)| start >= gap_to) {
                         bridged_gap_total += gap;
                         last.end = w_end;
                         last.count += 1;
@@ -1286,30 +1331,17 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, piece: Piece, at: u64, len: u64) {
-        let Piece { buffer, offset, data, arena } = piece;
         // An appended piece may cross into a new stripe. Mark every
         // piece, even if it won't get its own queue entry.
         if self.direct != 0 {
             direct::queued(at as usize, (at + len) as usize);
         }
-        let room = if arena.is_some() { len.next_multiple_of(16) } else { len };
+        let room = if piece.arena.is_some() { len.next_multiple_of(16) } else { len };
         let seq = next_seq();
-        let merged = merge_if_next(&mut self.queued, seq, |q| q.seq, |prev| {
-            if matches!(&prev.source, Upload::Direct { buffer: b, .. } if *b == buffer)
-                && let Some(merged_len) =
-                    can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
-            {
-                prev.room = prev.len + room;
-                prev.len = merged_len;
-                prev.pieces += 1;
-                true
-            } else {
-                false
-            }
-        });
-        if merged {
+        if merge_if_next(&mut self.queued, seq, |q| &mut q.seq, |prev| prev.extend_cut(&piece, at, len, room)) {
             return;
         }
+        let Piece { buffer, offset, data, arena } = piece;
         let was_empty = self.queued.is_empty();
         let source = Upload::Direct { buffer, data: data as usize };
         self.queued.push(Queued { seq, source, offset, arena, at, len, pieces: 1, room });
@@ -1487,14 +1519,18 @@ fn next_seq() -> u64 {
 }
 
 /// Merges a copy numbered `seq` into `queue`'s last copy (`merge`, which
-/// changes it only when it returns true) when `seq` directly follows that
-/// copy's number: a merged copy keeps the earlier number, so it may merge only
-/// when no copy anywhere was numbered between the two.
-fn merge_if_next<T>(queue: &mut [T], seq: u64, seq_of: impl Fn(&T) -> u64, merge: impl FnOnce(&mut T) -> bool) -> bool {
-    match queue.last_mut() {
-        Some(prev) if seq_of(prev) + 1 == seq => merge(prev),
-        _ => false,
+/// changes it only when it returns true) when no copy anywhere was numbered
+/// in between. Advance to the tail so the next consecutive cut can join too.
+#[inline]
+fn merge_if_next<T>(queue: &mut [T], seq: u64, tail: impl Fn(&mut T) -> &mut u64, merge: impl FnOnce(&mut T) -> bool) -> bool {
+    if let Some(prev) = queue.last_mut()
+        && tail(prev).checked_add(1) == Some(seq)
+        && merge(prev)
+    {
+        *tail(prev) = seq;
+        return true;
     }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -2025,31 +2061,33 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
         cards_own_mine(|own| {
             let own = own?;
             let i = own.partition_point(|&(_, b)| b <= from);
-            own.get(i).is_some_and(|&(a, _)| a < to).then(|| outside(from, to, own).into_iter().collect::<Vec<_>>())
+            own.get(i).is_some_and(|&(a, _)| a < to).then(|| outside(from, to, &own[i..]))
         })
     } else {
         None
     };
     let single = [(from, to)];
     let pieces: &[(usize, usize)] = split.as_deref().unwrap_or(&single);
-    let kept: usize = pieces.iter().map(|&(a, b)| b - a).sum();
-    if kept < to - from {
+    if split.is_some() {
+        let kept: usize = pieces.iter().map(|&(a, b)| b - a).sum();
         count(REFUSED, 1);
         count(REFUSED + 1, (to - from - kept) as u64);
+        if pieces.is_empty() {
+            return true;
+        }
     }
     let (index, shard) = my_shard(shards);
     let writing = &SHARD_WRITING[index].0;
     let coalesce = coalesce_on();
     let small_max = small_max();
     let mut made: Option<Made> = None;
-    let mut pending: [Option<Pending>; 4] = [const { None }; 4];
+    let mut pending = smallvec::SmallVec::<[Pending; 4]>::new();
     let mut i = 0;
     while i < pieces.len() {
         let mut want = None;
-        let mut n = 0;
-        {
+        let writer = {
             let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
-            while i < pieces.len() && n < pending.len() {
+            while i < pieces.len() && pending.len() < 4 {
                 let (a, b) = pieces[i];
                 let byte_len = b - a;
                 // Fast path: snapshot small writes directly into this shard's
@@ -2062,45 +2100,32 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
                     let seq = next_seq();
                     s.pending_min_at = s.pending_min_at.min(at);
                     s.pending_max_end = s.pending_max_end.max(at + byte_len as u64);
-                    s.pending_small.push(ShardedSmallWrite {
+                    let snapshot = ShardedSmallWrite {
                         at,
                         seq,
                         scratch_off: scratch_off as u32,
                         len: byte_len as u16,
                         shard: index as u8,
-                    });
+                    };
+                    push_snapshot(&mut s.pending_small, snapshot, small_max);
                     s.counts[2 * event as usize] += 1;
                     s.counts[2 * event as usize + 1] += byte_len as u64;
                     i += 1;
                     continue;
                 }
                 match keep::cut_from(&mut s.staging, byte_len as u64, &mut made) {
-                    Ok(Piece { buffer, offset, data, arena }) => {
-                        let generation = GENERATION.load(Ordering::Relaxed) & 1;
-                        writing[generation].fetch_add(1, Ordering::AcqRel);
+                    Ok(piece) => {
                         let (at, len) = ((a - start) as u64, byte_len as u64);
-                        let room = if arena.is_some() { len.next_multiple_of(16) } else { len };
+                        let room = if piece.arena.is_some() { len.next_multiple_of(16) } else { len };
                         let seq = next_seq();
-                        let merged = merge_if_next(&mut s.queued, seq, |q| q.seq, |prev| {
-                            if matches!(&prev.source, Upload::Direct { buffer: b, .. } if *b == buffer)
-                                && let Some(merged) = can_coalesce_span(
-                                    prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len,
-                                )
-                            {
-                                prev.room = prev.len + room;
-                                prev.len = merged;
-                                prev.pieces += 1;
-                                true
-                            } else {
-                                false
-                            }
-                        });
+                        let merged = merge_if_next(&mut s.queued, seq, |q| &mut q.seq,
+                            |prev| prev.extend_cut(&piece, at, len, room));
+                        let Piece { buffer, offset, data, arena } = piece;
                         if !merged {
                             let source = Upload::Direct { buffer, data: data as usize };
                             s.queued.push(Queued { seq, source, offset, arena, at, len, pieces: 1, room });
                         }
-                        pending[n] = Some(Pending { src: a, dst: data, len: byte_len, writer: &writing[generation] });
-                        n += 1;
+                        pending.push(Pending { src: a, dst: data, len: byte_len });
                         i += 1;
                         s.counts[2 * event as usize] += 1;
                         s.counts[2 * event as usize + 1] += byte_len as u64;
@@ -2114,11 +2139,14 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
             if !QUEUED.load(Ordering::Relaxed) {
                 QUEUED.store(true, Ordering::Release);
             }
-        }
-        for p in pending.iter_mut().take(n) {
-            if let Some(p) = p.take() {
-                p.take();
-            }
+            // The cut advances GENERATION with every shard locked. This
+            // worker publishes all its pieces in one generation, so one
+            // registration covers the entire unlocked copy batch.
+            (!pending.is_empty()).then(|| register_writer(writing))
+        };
+        if let Some(writer) = writer {
+            take_pending(&pending, writer);
+            pending.clear();
         }
         drop(made.take());
         if let Some(w) = want {
@@ -2135,11 +2163,10 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
 }
 
 /// Every shard's large-write queue and small-write scratch, taken for submission
-/// `number` with all shards held briefly and released immediately; large writes
-/// are merged into `feed_queued` in [`SEQ`] order, while small writes are moved
-/// into `sc` to be coalesced completely outside the shard locks.
-/// Returns the old generation's writers and the small-write envelope.
-fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer) -> (BatchWriters, u64, u64) {
+/// `number` with all shards held briefly and released immediately. Returns
+/// the old generation's writers, the small-write envelope, and whether
+/// multiple queues need ordering after releasing the feed lock.
+fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer) -> (BatchWriters, u64, u64, bool) {
     let fast = fast_feed();
     let shards = shards();
     let mut writers = BatchWriters::default();
@@ -2212,17 +2239,25 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             }
         }
     }
-    if fast && small_min < small_max {
-        sc.writes.reserve(sc.write_pool.iter().map(Vec::len).sum());
-        for writes in &mut sc.write_pool {
-            sc.writes.append(writes);
-            clear_submit_batch(writes);
-        }
+    (writers, small_min, small_max, sources > 1)
+}
+
+/// The cut owns these vectors. Flatten outside FEED and the shard locks.
+/// With one contributing worker the vector is already the whole batch.
+fn collect_snapshots(pool: &mut [Vec<ShardedSmallWrite>], out: &mut Vec<ShardedSmallWrite>) {
+    debug_assert!(out.is_empty());
+    let mut active = pool.iter_mut().filter(|v| !v.is_empty());
+    let Some(first) = active.next() else { return };
+    let Some(second) = active.next() else {
+        std::mem::swap(first, out);
+        clear_submit_batch(first);
+        return;
+    };
+    out.reserve(first.len() + second.len() + active.map(|v| v.len()).sum::<usize>());
+    for writes in pool {
+        out.append(writes);
+        clear_submit_batch(writes);
     }
-    if sources > 1 {
-        feed_queued.sort_unstable_by_key(|q| q.seq);
-    }
-    (writers, small_min, small_max)
 }
 
 /// The feed's queue (`into`) with the shards' queues merged in, in [`SEQ`] order.
@@ -2245,14 +2280,21 @@ struct Pending {
     src: usize,
     dst: *mut u8,
     len: usize,
-    writer: &'static AtomicUsize,
 }
 
-impl Pending {
-    fn take(self) {
-        take(self.src, self.dst, self.len);
-        WRITER_WAITERS.finish(self.writer, crate::fence::wake_address);
+/// Called under the publishing shard's lock, before the submitter can
+/// take any of this batch's queue entries.
+fn register_writer(writing: &[AtomicUsize; 2]) -> &AtomicUsize {
+    let writer = &writing[GENERATION.load(Ordering::Relaxed) & 1];
+    writer.fetch_add(1, Ordering::AcqRel);
+    writer
+}
+
+fn take_pending(pending: &[Pending], writer: &AtomicUsize) {
+    for p in pending {
+        take(p.src, p.dst, p.len);
     }
+    WRITER_WAITERS.finish(writer, crate::fence::wake_address);
 }
 
 /// Whether announcements use the 8-shard unlocked-copy path: `LARP_OPT_FEED_UNLOCKED`,
@@ -2604,70 +2646,7 @@ const OUTSIDE_INLINE: usize = 4;
 /// Stack-first storage for the disjoint pieces returned by [`outside`].
 /// `cards_own` holds only frame heaps 4 and 5 (typically 2–4 ranges), so
 /// announcements never heap-allocate under `FEED`.
-struct OutsidePieces {
-    inline: [(usize, usize); OUTSIDE_INLINE],
-    inline_len: usize,
-    spilled: Vec<(usize, usize)>,
-}
-
-impl OutsidePieces {
-    #[inline]
-    fn new() -> Self {
-        Self { inline: [(0, 0); OUTSIDE_INLINE], inline_len: 0, spilled: Vec::new() }
-    }
-
-    #[inline]
-    fn push(&mut self, piece: (usize, usize)) {
-        if self.inline_len < OUTSIDE_INLINE {
-            self.inline[self.inline_len] = piece;
-            self.inline_len += 1;
-        } else {
-            self.spilled.push(piece);
-        }
-    }
-
-    #[cfg(any(feature = "diagnostics", test))]
-    fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
-        self.inline[..self.inline_len].iter().chain(self.spilled.iter())
-    }
-}
-
-struct OutsideIntoIter {
-    inline: [(usize, usize); OUTSIDE_INLINE],
-    inline_idx: usize,
-    inline_len: usize,
-    spilled: std::vec::IntoIter<(usize, usize)>,
-}
-
-impl Iterator for OutsideIntoIter {
-    type Item = (usize, usize);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.inline_idx < self.inline_len {
-            let item = self.inline[self.inline_idx];
-            self.inline_idx += 1;
-            Some(item)
-        } else {
-            self.spilled.next()
-        }
-    }
-}
-
-impl IntoIterator for OutsidePieces {
-    type Item = (usize, usize);
-    type IntoIter = OutsideIntoIter;
-
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        OutsideIntoIter {
-            inline: self.inline,
-            inline_idx: 0,
-            inline_len: self.inline_len,
-            spilled: self.spilled.into_iter(),
-        }
-    }
-}
+type OutsidePieces = smallvec::SmallVec<[(usize, usize); OUTSIDE_INLINE]>;
 
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
@@ -4116,9 +4095,9 @@ pub(crate) fn send(number: u64, idle: impl FnOnce() -> bool, send: impl FnOnce(&
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
     // fill publishes the mapping before RANGE. A mapped heap never
     // admitted a sharded writer. Its in-place uploads still fence at cut.
-    let (writers, small_min, small_max) = if fast_feed() && guard.direct != 0 {
+    let (writers, small_min, small_max, sort_queued) = if fast_feed() && guard.direct != 0 {
         debug_assert!(sc.writes.is_empty());
-        (BatchWriters::default(), u64::MAX, 0)
+        (BatchWriters::default(), u64::MAX, 0, false)
     } else {
         take_all(number, &mut queued, &mut sc)
     };
@@ -4135,7 +4114,7 @@ pub(crate) fn send(number: u64, idle: impl FnOnce() -> bool, send: impl FnOnce(&
             }
         }
     }
-    let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
+    let heap_info = (!queued.is_empty() || small_min < small_max).then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
         (heap.start, heap.shadow.buffer.clone())
     });
@@ -4149,6 +4128,13 @@ pub(crate) fn send(number: u64, idle: impl FnOnce() -> bool, send: impl FnOnce(&
         return;
     };
     let mut chunks = CHUNKS.take();
+    if fast_feed() && small_min < small_max {
+        let SubmitCoalescer { write_pool, writes, .. } = &mut *sc;
+        collect_snapshots(write_pool, writes);
+    }
+    // Partitioning sorts its own conflict boundaries. Defer ordering the
+    // large copies until we know whether to include the overlapping epochs.
+    let mut order_len = if sort_queued { queued.len() } else { 0 };
     if !sc.writes.is_empty() {
         let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
         if sc.cards_own_gen != own_gen {
@@ -4242,7 +4228,7 @@ pub(crate) fn send(number: u64, idle: impl FnOnce() -> bool, send: impl FnOnce(&
                     &mut queued,
                 );
             }
-            queued.sort_unstable_by_key(|q| q.seq);
+            order_len = queued.len();
         }
         clear_submit_batch(overlap_writes);
         clear_submit_batch(writes);
@@ -4262,6 +4248,9 @@ pub(crate) fn send(number: u64, idle: impl FnOnce() -> bool, send: impl FnOnce(&
     }
     drop(sc);
     drop(made);
+    if order_len > 1 {
+        queued[..order_len].sort_unstable_by_key(|q| q.seq);
+    }
     writers_done(writers);
     if queued.is_empty() {
         CHUNKS.set(chunks);
@@ -4552,6 +4541,48 @@ mod coalesce_tests {
                 unsafe { byte.assume_init() }
             }).collect()
         }
+    }
+
+    #[test]
+    fn packed_snapshots_match_serial_writes_across_shards_and_wraps() {
+        const SIZE: usize = 4096;
+        let mut scratch = [Vec::new(), Vec::new()];
+        let mut pool = [Vec::new(), Vec::new()];
+        let mut expected = [0u8; SIZE];
+        let mut at = 0;
+        for seq in 0..3072u64 {
+            let shard = (seq as usize / 11) % 2;
+            let len = 8 + (seq as usize % 23);
+            if seq % 29 == 0 {
+                at = (seq as usize * 37) % SIZE;
+            }
+            if at + len > SIZE {
+                at = 0;
+            }
+            let buf = &mut scratch[shard];
+            let w = ShardedSmallWrite {
+                at: at as u64, seq, scratch_off: buf.len() as u32, len: len as u16, shard: shard as u8,
+            };
+            push_snapshot(&mut pool[shard], w, 128);
+            buf.resize(buf.len() + len, seq as u8);
+            expected[at..at + len].fill(seq as u8);
+            at += len;
+        }
+        let mut writes = Vec::new();
+        collect_snapshots(&mut pool, &mut writes);
+        assert!(writes.len() < 1024);
+        let mut arena = TestArena::default();
+        let mut queued = Vec::new();
+        flush_sharded_batch(
+            &mut writes, &scratch, 0, &[], 0, 42,
+            &mut arena, &mut Vec::new(), &mut Vec::new(), &mut queued,
+        );
+        let mut actual = [0u8; SIZE];
+        for q in &queued {
+            actual[q.at as usize..(q.at + q.len) as usize].copy_from_slice(&arena.contents(q));
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(arena.waiting, 0);
     }
 
     #[test]
@@ -5359,7 +5390,7 @@ mod tests {
         // Common no-overlap fast path: 0 heap allocation.
         let skip = [(0x1000, 0x2000), (0x5000, 0x6000)];
         let pieces = outside(0x2000, 0x5000, &skip);
-        assert_eq!(pieces.spilled.capacity(), 0);
+        assert!(!pieces.spilled());
         assert_eq!(pieces.into_iter().collect::<Vec<_>>(), vec![(0x2000, 0x5000)]);
 
         // Empty range or fully skipped range.
@@ -5737,7 +5768,7 @@ mod tests {
     }
 
     fn queue_run(queue: &mut Vec<Run>, seq: u64, at: usize, bytes: &[u8]) -> bool {
-        let merged = merge_if_next(queue, seq, |r| r.seq, |prev| {
+        let merged = merge_if_next(queue, seq, |r| &mut r.seq, |prev| {
             if prev.at + prev.bytes.len() == at {
                 prev.bytes.extend_from_slice(bytes);
                 true
@@ -5749,6 +5780,58 @@ mod tests {
             queue.push(Run { seq, at, bytes: bytes.to_vec() });
         }
         merged
+    }
+
+    #[test]
+    fn consecutive_runs_extend_until_a_gap_or_another_writer() {
+        let mut queue = Vec::new();
+        for i in 0..12 {
+            assert_eq!(queue_run(&mut queue, i, i as usize * 16, &[i as u8; 16]), i > 0);
+        }
+        assert_eq!(queue.len(), 1);
+        assert_eq!((queue[0].seq, queue[0].bytes.len()), (11, 192));
+        assert!(!queue_run(&mut queue, 13, 192, &[13; 16]));
+        assert!(!queue_run(&mut queue, 14, 0, &[14; 16]));
+        assert!(queue_run(&mut queue, 15, 16, &[15; 16]));
+        assert_eq!(queue.iter().map(|q| q.seq).collect::<Vec<_>>(), [11, 13, 15]);
+    }
+
+    #[test]
+    fn snapshots_require_contiguous_bytes_and_sequence_within_the_limit() {
+        let mut writes = Vec::new();
+        let mut push = |seq, at, scratch_off, shard| {
+            push_snapshot(&mut writes, ShardedSmallWrite { seq, at, scratch_off, len: 16, shard }, 48);
+        };
+        push(0, 32, 0, 0);
+        push(1, 48, 16, 0);
+        push(2, 64, 32, 0);
+        push(3, 80, 48, 0); // length limit
+        push(5, 96, 64, 0); // another writer
+        push(6, 112, 96, 0); // noncontiguous scratch
+        push(7, 128, 112, 1); // another shard
+        push(8, 0, 128, 1); // wrapped destination
+        push(9, 16, 144, 1);
+        assert_eq!(writes.iter().map(|w| (w.seq, w.len)).collect::<Vec<_>>(),
+            [(2, 48), (3, 16), (5, 16), (6, 16), (7, 16), (9, 32)]);
+    }
+
+    #[test]
+    fn snapshot_collection_swaps_single_sources_and_drains_all_workers() {
+        let mut pool = vec![Vec::new(); 16];
+        let mut out = Vec::new();
+        for active in [vec![7], vec![], vec![0, 4, 15], vec![15]] {
+            for &shard in &active {
+                pool[shard as usize].push(ShardedSmallWrite { shard, len: 4, ..Default::default() });
+            }
+            let original = active.first().map(|&s| pool[s as usize].as_ptr());
+            collect_snapshots(&mut pool, &mut out);
+            assert!(pool.iter().all(Vec::is_empty));
+            assert_eq!(out.iter().map(|w| w.shard).collect::<Vec<_>>(), active);
+            if active.len() == 1 {
+                assert_eq!(Some(out.as_ptr()), original);
+            }
+            out.clear();
+        }
     }
 
     #[test]
@@ -5935,16 +6018,17 @@ mod tests {
                     let (shards, sources, dsts) = (&shards, &sources, &dsts);
                     s.spawn(move || {
                         let writing = &SHARD_WRITING[t].0;
-                        for i in 0..EACH {
-                            let dst = dsts[t * EACH + i];
-                            let pending = {
+                        for batch in dsts[t * EACH..(t + 1) * EACH].chunks(4) {
+                            let mut pending = Vec::new();
+                            let writer = {
                                 let mut q = shards[t].lock().unwrap();
-                                let generation = GENERATION.load(Ordering::Relaxed) & 1;
-                                writing[generation].fetch_add(1, Ordering::AcqRel);
-                                q.push(Taken { dst, value: t as u8 + 1 });
-                                Pending { src: sources[t].as_ptr() as usize, dst: dst as *mut u8, len: LEN, writer: &writing[generation] }
+                                for &dst in batch {
+                                    q.push(Taken { dst, value: t as u8 + 1 });
+                                    pending.push(Pending { src: sources[t].as_ptr() as usize, dst: dst as *mut u8, len: LEN });
+                                }
+                                register_writer(writing)
                             };
-                            pending.take();
+                            take_pending(&pending, writer);
                         }
                     })
                 })
