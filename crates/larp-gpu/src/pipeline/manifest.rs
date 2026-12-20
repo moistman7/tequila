@@ -679,6 +679,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FENCE_PATHS",
     "LARP_FRAME_BENCH",
     "LARP_FRAME_TIMES",
+    "LARP_WIDE_MAP",
     "LARP_GANTT_FRAME",
     "LARP_GPU_TIMING",
     "LARP_GUARD_HOT",

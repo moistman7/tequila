@@ -1512,6 +1512,35 @@ fn any_size() -> bool {
     ANY_SIZE.get().is_some_and(|patched| patched())
 }
 
+type Dimensions = (u32, u32);
+static MAP_PLANE: std::sync::OnceLock<(Dimensions, Dimensions)> = std::sync::OnceLock::new();
+
+/// The plane used by the matching hosted map hooks. Keep the normal 4K
+/// layout if the patches do not settle or the requested output falls back.
+pub fn register_map_plane(output: Dimensions, plane: Dimensions) {
+    let _ = MAP_PLANE.set((output, plane));
+}
+
+fn overlay_size(run: Dimensions, request: Option<(Dimensions, Dimensions)>, patched: impl FnOnce() -> bool) -> Dimensions {
+    if let Some((output, plane)) = request
+        && output == run && patched()
+    {
+        return plane;
+    }
+    (3840, 2160)
+}
+
+#[test]
+fn wide_overlay_requires_matching_output_and_installed_hooks() {
+    let wide = (3440, 1440);
+    let plane = (5160, 2160);
+    let request = Some((wide, plane));
+    assert_eq!(overlay_size(wide, None, || panic!()), (3840, 2160));
+    assert_eq!(overlay_size((2560, 1440), request, || panic!()), (3840, 2160));
+    assert_eq!(overlay_size(wide, request, || false), (3840, 2160));
+    assert_eq!(overlay_size(wide, request, || true), plane);
+}
+
 /// The largest of the title's own sizes inside `w` x `h` (the smallest of
 /// them when none fits).
 fn listed_within(w: u32, h: u32) -> (u32, u32) {
@@ -1527,11 +1556,9 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
 /// planes over (`larp_gpu` planes stretches each over the window). With an
-/// output other than 4K it is on at 4K, as the back-buffer budget sized for
-/// that output expects (`apps/larp` hooks' `backbuffer_budget`), also for a
-/// size the title does not list (16:10): `larp-ultrawide` reads this layer's
-/// detour of the settings apply as a fork that forces 3840x2160 here, and
-/// maps its UI from that size; at 4K it is
+/// output other than 4K the plane defaults to 3840x2160. With the optional
+/// wide map, `larp-ultrawide` supplies the scaled dimensions used by both
+/// its map hooks and the host's back-buffer budget. At 4K the plane is
 /// off, as the stock budget expects (a flag the title saved from a run at
 /// another size would otherwise stay on). The size is the run's, from its
 /// first apply: the title makes its back buffers once.
@@ -1567,9 +1594,13 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
             (0, _) | (_, 0) => {}
             (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
+                let (width, height) = overlay_size(*run, MAP_PLANE.get().copied(), any_size);
+                if first && MAP_PLANE.get().is_some() {
+                    tracing::info!("pause map overlay {width}x{height} for {}x{}", run.0, run.1);
+                }
                 write(block, 0x638, Kind::Bool, 1.0);
-                write(block, 0x63C, Kind::U32, 3840.0);
-                write(block, 0x640, Kind::U32, 2160.0);
+                write(block, 0x63C, Kind::U32, f64::from(width));
+                write(block, 0x640, Kind::U32, f64::from(height));
             }
         }
     }
