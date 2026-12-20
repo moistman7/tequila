@@ -2358,12 +2358,11 @@ fn read_records_batch<T, O>(
     let fast = v2_fast::env_enabled();
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
         let batch = &mut pending[..entries.len()];
-        for (slot, entry) in batch.iter_mut().zip(entries) {
+        for ((slot, entry), words) in batch.iter_mut().zip(entries).zip(out.iter_mut()) {
             let handle = handle_of(entry);
             let counter = stripe_in(fast, handle);
-            *slot = (handle, counter, counter.load(Ordering::Acquire));
-        }
-        for (&(handle, _, before), words) in batch.iter().zip(out.iter_mut()) {
+            let before = counter.load(Ordering::Acquire);
+            *slot = (handle, counter, before);
             if handle == 0 || handle > u64::MAX - 31 {
                 *words = pack([0; 4]);
             } else if before & STRIPE_WRITERS == 0 {

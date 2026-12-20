@@ -5842,7 +5842,11 @@ struct Sent {
 impl Sent {
     #[inline]
     fn fast_mut(&mut self) -> Option<&mut v2_bind::FastSent> {
-        v2_bind::enabled().then(|| self.fast.get_or_insert_with(|| Box::new(v2_bind::FastSent::new())).as_mut())
+        // The enable flag is process-wide and fixed after its first lookup.
+        if self.fast.is_none() && v2_bind::enabled() {
+            self.fast = Some(Box::new(v2_bind::FastSent::new()));
+        }
+        self.fast.as_deref_mut()
     }
 
     fn reset(&mut self) {
