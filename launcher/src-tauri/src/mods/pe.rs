@@ -44,7 +44,21 @@ pub fn inspect(path: &Path) -> io::Result<Result<Vec<String>, Fault>> {
     read(&mut File::open(path)?)
 }
 
+struct Headers {
+    sections: Vec<u8>,
+    imports: u32,
+    exports: u32,
+    export_size: u32,
+}
+
 fn read(file: &mut (impl Read + Seek)) -> io::Result<Result<Vec<String>, Fault>> {
+    match headers(file)? {
+        Ok(h) => imports(file, &h.sections, h.imports).map(Ok),
+        Err(fault) => Ok(Err(fault)),
+    }
+}
+
+fn headers(file: &mut (impl Read + Seek)) -> io::Result<Result<Headers, Fault>> {
     let Some(dos) = bytes(file, 0, 0x40)? else {
         return Ok(Err(Fault::Broken));
     };
@@ -80,7 +94,109 @@ fn read(file: &mut (impl Read + Seek)) -> io::Result<Result<Vec<String>, Fault>>
     } else {
         0
     };
-    imports(file, &table, import_rva).map(Ok)
+    Ok(Ok(Headers {
+        sections: table,
+        imports: import_rva,
+        exports: if u32_at(&optional, 108) != 0 {
+            u32_at(&optional, 112)
+        } else {
+            0
+        },
+        export_size: u32_at(&optional, 116),
+    }))
+}
+
+/// Recognize the VISE entry point without loading the ASI or running its code.
+/// A literal string in resources or a DLL import is not an exported function.
+pub(super) fn vise_plugin(path: &Path) -> io::Result<bool> {
+    has_vise_init(&mut File::open(path)?)
+}
+
+fn has_vise_init(file: &mut (impl Read + Seek)) -> io::Result<bool> {
+    let Ok(h) = headers(file)? else {
+        return Ok(false);
+    };
+    if h.exports == 0 || h.export_size < 40 {
+        return Ok(false);
+    }
+    let Some(end) = h.exports.checked_add(h.export_size) else {
+        return Ok(false);
+    };
+    let read_at = |file: &mut _, rva: u32, len: usize| {
+        let Some(last) = rva.checked_add(len as u32 - 1) else {
+            return Ok(None);
+        };
+        let Some(pos) = offset(&h.sections, rva) else {
+            return Ok(None);
+        };
+        if rva == 0 || offset(&h.sections, last) != Some(pos + len as u64 - 1) {
+            return Ok(None);
+        }
+        bytes(file, pos, len)
+    };
+    let Some(dir) = read_at(file, h.exports, 40)? else {
+        return Ok(false);
+    };
+    let functions = u32_at(&dir, 20);
+    let count = u32_at(&dir, 24);
+    let (addresses, names, ordinals) = (u32_at(&dir, 28), u32_at(&dir, 32), u32_at(&dir, 36));
+    if functions == 0
+        || count == 0
+        || count > 65536
+        || addresses == 0
+        || names == 0
+        || ordinals == 0
+    {
+        return Ok(false);
+    }
+    let Some(table) = read_at(file, names, 4 * count as usize)? else {
+        return Ok(false);
+    };
+    const INIT: &[u8] = b"vise_plugin_init\0";
+    // PE export names are sorted. Bound the number of reads even on damaged files.
+    let (mut lo, mut hi) = (0, count);
+    while lo < hi {
+        let i = lo + (hi - lo) / 2;
+        let rva = u32_at(&table, i as usize * 4);
+        let Some(pos) = offset(&h.sections, rva) else {
+            return Ok(false);
+        };
+        // Other exports can be decorated C++ names, not plain file names.
+        // Compare only as many bytes as the target including its terminator.
+        file.seek(SeekFrom::Start(pos))?;
+        let mut name = Vec::with_capacity(INIT.len());
+        file.take(INIT.len() as u64).read_to_end(&mut name)?;
+        match name.as_slice().cmp(INIT) {
+            std::cmp::Ordering::Less => lo = i + 1,
+            std::cmp::Ordering::Greater => hi = i,
+            std::cmp::Ordering::Equal => {
+                if read_at(file, rva, INIT.len())?.as_deref() != Some(INIT) {
+                    return Ok(false);
+                }
+                let Some(row) = ordinals.checked_add(2 * i) else {
+                    return Ok(false);
+                };
+                let Some(ord) = read_at(file, row, 2)? else {
+                    return Ok(false);
+                };
+                let n = u32::from(u16_at(&ord, 0));
+                if n >= functions {
+                    return Ok(false);
+                }
+                let Some(row) = addresses.checked_add(4 * n) else {
+                    return Ok(false);
+                };
+                let Some(addr) = read_at(file, row, 4)? else {
+                    return Ok(false);
+                };
+                let target = u32_at(&addr, 0);
+                return Ok(target != 0
+                    && !(h.exports..end).contains(&target)
+                    && read_at(file, target, 1)?.is_some());
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The names in the import directory. A damaged one gives fewer names: only
@@ -189,6 +305,20 @@ pub mod sample {
         data
     }
 
+    pub fn vise() -> Vec<u8> {
+        let mut data = dll(&["KERNEL32.dll"]);
+        let mut put = |at: usize, n: u32| data[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        put(0x98 + 112, 0x1080);
+        put(0x98 + 116, 0x80);
+        for (i, n) in [1, 1, 0x10b0, 0x10b4, 0x10b8].into_iter().enumerate() {
+            put(0x480 + 20 + i * 4, n)
+        }
+        put(0x4b0, 0x1150);
+        put(0x4b4, 0x10c0);
+        data[0x4c0..0x4d1].copy_from_slice(b"vise_plugin_init\0");
+        data
+    }
+
     pub fn dll(imports: &[&str]) -> Vec<u8> {
         file(super::MACHINE_X64, super::FILE_IS_DLL, imports)
     }
@@ -226,6 +356,43 @@ mod tests {
             Err(Fault::Not64Bit)
         );
         assert_eq!(check(sample::file(MACHINE_X64, 0, &[])), Err(Fault::NotDll));
+    }
+
+    #[test]
+    fn vise_requires_a_real_named_export() {
+        let check = |data: &[u8]| has_vise_init(&mut Cursor::new(data)).unwrap();
+        let data = sample::vise();
+        assert!(check(&data));
+        let mut many = data.clone();
+        many[0x498..0x49c].copy_from_slice(&3u32.to_le_bytes());
+        many[0x4a0..0x4a4].copy_from_slice(&0x1180u32.to_le_bytes());
+        many[0x4a4..0x4a8].copy_from_slice(&0x1190u32.to_le_bytes());
+        for (i, rva) in [0x11a0u32, 0x11b0, 0x10c0].into_iter().enumerate() {
+            many[0x580 + i * 4..0x584 + i * 4].copy_from_slice(&rva.to_le_bytes());
+        }
+        many[0x5a0..0x5a3].copy_from_slice(b"?A@");
+        many[0x5b0..0x5b3].copy_from_slice(b"?B@");
+        assert!(check(&many));
+        assert!(!check(&sample::dll(&["vise_plugin_init"])));
+        for at in [
+            0x98 + 112,
+            0x498,
+            0x49c,
+            0x4a0,
+            0x4a4,
+            0x4b0,
+            0x4b4,
+            0x4b8,
+            0x4c0,
+            0x4d0,
+        ] {
+            let mut bad = data.clone();
+            bad[at..at + 4].fill(0xff);
+            assert!(!check(&bad), "at {at:x}");
+        }
+        for n in 0..=0x550 {
+            assert!(!check(&data[..n]))
+        }
     }
 
     #[test]

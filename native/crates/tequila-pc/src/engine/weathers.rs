@@ -36,7 +36,8 @@ fn bytes(hex: &str) -> Vec<u8> {
     (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("this table's")).collect()
 }
 
-/// Whether the player wants it.
+/// Whether the player wants it. It goes before `LARP_WEATHER_FIX`, which the launcher sets at every start and so says nothing of a
+/// player's wish; [`super::weather`] keeps out then.
 pub(super) fn in_turn() -> bool {
     crate::settings::wanted(Target::WeatherLook) == Some(2.0)
 }
@@ -45,10 +46,6 @@ pub(super) fn in_turn() -> bool {
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     if !in_turn() {
-        return Ok(());
-    }
-    if super::weather::asked() {
-        tracing::warn!("the engine: LARP_WEATHER_FIX has the weather follow its cycle; it does not go through all types (`weather`)");
         return Ok(());
     }
     // SAFETY: by contract; the bytes are compared.

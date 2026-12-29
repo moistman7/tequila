@@ -176,7 +176,7 @@ pub(crate) fn reg_value(key: &str, name: &str) -> Option<String> {
     parse_reg_value(&text, name)
 }
 
-fn parse_reg_value(text: &str, name: &str) -> Option<String> {
+pub(crate) fn parse_reg_value(text: &str, name: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let line = line.trim();
         let rest = line.strip_prefix(name)?;
@@ -806,8 +806,8 @@ pub(crate) const SHADER_SUBDIRS: &[&str] = &["nvidia-od", "raw"];
 /// Opt-in variant builds of release shaders: none in this release (PR245 and
 /// the facing walk ship in the plain builds).
 const VARIANT_DIRS: &[&str] = &[];
-const PACK_SHA256: &str = "4b58ec33441323583481d094588ba47ae1173e4119088d38e3c5480f0e3b77ff";
-const PACK_OD_SHA256: &str = "e7c0bd7e54d62f6cb9fcda96817dff0e1a07d9b4137005bf5f9a1e2e5f96965d";
+const PACK_SHA256: &str = "96e20640bffb2ad055d58e23f142e126cbe71acf4d231998c4f80e7bfb7d8d1c";
+const PACK_OD_SHA256: &str = "6de00c61f92a90ee3aa866ac769e5111e730274d4be3b891da2d921427629d44";
 
 macro_rules! bundled_sidecars {
     ($($name:literal),+ $(,)?) => {

@@ -78,8 +78,15 @@ void main(uint3 id : SV_DispatchThreadID) {
             uint light = LIGHT_IS_GONE;
             if (count != 0u && previous.weight > 0.0) {
                 if (previous.light < pt_prev_light_count) light = pt_pc_lights.Load(pt_remap_offset + 4u * previous.light);
-                if (light < pt_pc_light_count) PtTally(TALLY_LIGHT_REUSED);
-                else PtTally(TALLY_LIGHT_VANISHED);
+                if (light < pt_pc_light_count && pt_pc_lights.Load(light * PT_PC_LIGHT_BYTES + 88u) == previous.stable_id) {
+                    PtTally(TALLY_LIGHT_REUSED);
+                } else {
+                    // pt_offer counts even zero-weight draws. A vanished
+                    // light must not dilute eight fresh draws with 256 old ones.
+                    count = 0u;
+                    light = LIGHT_IS_GONE;
+                    PtTally(TALLY_LIGHT_VANISHED);
+                }
             }
             float target = light < pt_pc_light_count ? TargetAt(center, light) : 0.0;
             if (pt_offer(draw, seed, count, target * previous.weight * float(count), target)) {
@@ -93,7 +100,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     float weight = draw.target > 0.0 ? draw.sum / (draw.target * float(could_have)) : 0.0;
     result.weight = isfinite(weight) ? weight : 0.0;
-    result.count_flags = draw.count;
+    // Carry the same support used to normalise the selected sample.
+    result.count_flags = could_have;
     if (place == 0u && Disturbed(center)) {
         result.count_flags |= PT_CELL_DIRTY;
         PtTally(TALLY_DIRTY_CELLS);

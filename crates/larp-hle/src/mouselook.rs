@@ -935,7 +935,9 @@ fn register_raw_thread(hwnd: *mut std::ffi::c_void) -> bool {
 /// gathered while captured. Every message goes on to the window.
 pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT;
-    GAME_WINDOW.store(hwnd as usize, Ordering::Relaxed);
+    if !hwnd.is_null() {
+        GAME_WINDOW.store(hwnd as usize, Ordering::Relaxed);
+    }
     if crate::modules::gameinput::truekeys() {
         // Its first versions have the host send the mouse to the title's window;
         // the later ones take it to a thread of their own, from there too.
@@ -2161,6 +2163,17 @@ mod tests {
         assert_eq!(fresh.step(&MouseOwner::Unregistered, game, true, |_| true), OwnerAction::Yield);
         assert_eq!(fresh.step(&MouseOwner::Unregistered, 0, true, |_| true), OwnerAction::Yield);
         assert_eq!(fresh.step(&MouseOwner::Ours, 0, false, |_| true), OwnerAction::Keep);
+    }
+
+    /// A message without a window does not make the raw-input thread forget the
+    /// game's: without it the thread would end for good at the next overlay.
+    #[test]
+    fn a_message_without_a_window_keeps_the_game_window() {
+        use std::sync::atomic::Ordering;
+        let _serial = RAW_INPUT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = super::GAME_WINDOW.swap(0x1234, Ordering::Relaxed);
+        super::window_message(std::ptr::null_mut(), 0, 0);
+        assert_eq!(super::GAME_WINDOW.swap(before, Ordering::Relaxed), 0x1234);
     }
 
     /// The same with Windows' own registrations and windows.

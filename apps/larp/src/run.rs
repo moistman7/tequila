@@ -57,19 +57,18 @@ fn title_optimizations_default_on_for_bit_exact_levers_and_respect_opt_outs() {
 }
 
 // VODKA v0.7.7 1e913fe (skuzadev, GPL-3.0-or-later). TerminateProcess
-// bypasses the LLVM profile runtime's normal exit handler.
-#[cfg(feature = "pgo-flush")]
+// bypasses the LLVM profile runtime's normal exit handler. In every build, as
+// `larp_core::pgo` explains: an ordinary one leaves at the first line.
 fn start_pgo_flusher() {
-    unsafe extern "C" {
-        fn __llvm_profile_write_file() -> i32;
+    if larp_core::pgo::write_profile().is_none() {
+        return;
     }
     let started = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
         let _policy = larp_core::thread_policy::apply_background_thread("pgo-flush");
         loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
-            // SAFETY: -Cprofile-generate links the matching LLVM profile runtime.
-            let rc = unsafe { __llvm_profile_write_file() };
-            tracing::info!(rc, "pgo: flushed LLVM profile data");
+            let rc = larp_core::pgo::write_profile();
+            tracing::info!(?rc, "pgo: flushed LLVM profile data");
         }
     });
     if let Err(error) = started {
@@ -398,10 +397,15 @@ pub fn run(
     // A script that asks a field of no object goes on instead of ending the title.
     if std::env::var("LARP_SCRIPT_GUARD").is_ok_and(|v| v.trim() == "0") {
         tracing::info!("script guard: off (LARP_SCRIPT_GUARD=0)");
-    } else if larp_loader::enable_script_guard(&hash, image.base()) {
-        tracing::info!("script guard: a field of no object reads as zero (LARP_SCRIPT_GUARD=0 turns it off)");
     } else {
-        tracing::info!("script guard: not for this build of the title");
+        if larp_loader::enable_script_guard(&hash, image.base()) {
+            tracing::info!("script guard: a field of no object reads as zero (LARP_SCRIPT_GUARD=0 turns it off)");
+        } else {
+            tracing::info!("script guard: not for this build of the title");
+        }
+        if larp_loader::enable_script_list_guard(&hash, image.base()) {
+            tracing::info!("script missing-list guard on");
+        }
     }
     larp_hle::modules::kernel::save_pipelines_on_console_close();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -444,6 +448,8 @@ pub fn run(
     unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, known_build) };
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::viewwatch::install(&hash, image.base()) };
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::exit_game::install(&hash, image.base()) };
     // RT Ultra (larp-more-better v0.6.3): always-on Q3 ray-tracing guards plus the opt-in
     // `LARP_RT_ULTRA`/`LARP_RT_EXPERIMENTAL` tuning. It writes retail-build globals, so only the
     // known build gets it; there is no per-frame settings hook here, so a 250 ms thread re-applies it.
@@ -510,6 +516,8 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::color_filter::install(&hash, image.base()) };
     crate::hooks::aim_vignette(&hash, image.base());
+    // SAFETY: this image is mapped for the original hash, before any title thread starts.
+    unsafe { gi_ultra::full_reflections(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
@@ -568,7 +576,6 @@ fn before_the_device(temp: &Path) {
     if larp_core::thread_policy::soft_background_enabled() {
         larp_gpu::on_background_thread(background_worker);
     }
-    #[cfg(feature = "pgo-flush")]
     start_pgo_flusher();
     // Host device creation (including upscaler setup) can map driver caches
     // before the title has a chance to reserve its 32-bit graphics heap.

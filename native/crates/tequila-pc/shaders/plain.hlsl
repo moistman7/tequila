@@ -15,11 +15,12 @@ RWTexture2D<float4> g_dst : register(u0);
 float4 at(int2 p) {
     int2 q = clamp(p, int2(0, 0), int2((int)g_src_width - 1, (int)g_src_height - 1));
     float4 c = g_src.Load(int3(q, 0));
-    // A NaN or infinity stays out of the picture.
+    // A NaN or infinity stays out of the picture. (An infinity held to 65000
+    // would be a number like any other, and the engine's bloom spreads it.)
     return float4(
-        (c.r > 0.0) ? min(c.r, 65000.0) : 0.0,
-        (c.g > 0.0) ? min(c.g, 65000.0) : 0.0,
-        (c.b > 0.0) ? min(c.b, 65000.0) : 0.0,
+        (c.r > 0.0 && isfinite(c.r)) ? min(c.r, 65000.0) : 0.0,
+        (c.g > 0.0 && isfinite(c.g)) ? min(c.g, 65000.0) : 0.0,
+        (c.b > 0.0 && isfinite(c.b)) ? min(c.b, 65000.0) : 0.0,
         saturate(c.a));
 }
 

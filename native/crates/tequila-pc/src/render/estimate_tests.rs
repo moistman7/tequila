@@ -323,6 +323,19 @@ fn what_rays_would_find_is_estimated() {
     assert!(even.iter().zip([0.3, 0.294, 0.282]).all(|(a, b)| (a - b).abs() < 0.002), "{even:?}");
     // The estimate in reflections; the depth is not of twice the size here, so it is that of the light around.
     choose(Wanted { reflections: 1.0, ..USUAL });
+    // A transient record for the wrong-sized depth. Probing it should never
+    // materialize a slot, even if the table is rebound on every dispatch.
+    let depth = room.d.m.of(records::of_object(false, Name::of(room.pictures[FAR]), Some(&[41, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0]), 0).unwrap());
+    room.d.bind(0, 4, depth);
+    for _ in 0..4 {
+        room.run(2, 1);
+        let cell = room.d.rec.tables[1][0].cells[125];
+        assert_eq!(cell.record, depth as u64);
+        if crate::render::dlss_inputs::says("LARP_PC_ESTIMATE_CHECK_VIEW") {
+            assert!(!cell.known || cell.slot == NONE, "rejected a transient depth after allocating its slot");
+        }
+    }
+    room.d.bind(0, 4, room.d.record(48));
     room.run(2, 1);
     let seen = room.shows(REFLECTED).1;
     assert!(seen[0] > 0.5 && seen[0] < 2.1 && (seen[0] / seen[1] - 2.0).abs() < 0.1, "{seen:?}");

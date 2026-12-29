@@ -391,6 +391,21 @@ impl Recorder {
         Some(seen)
     }
 
+    // VK #5222. A published ring slot can still be named by earlier draws.
+    // Check candidate SRVs before taking a slot. Output UAVs keep the normal
+    // binding path because binding one can create its texture.
+    unsafe fn candidate(&mut self, n: usize, roots: &Roots, place: Place, fits: &impl Fn(&Seen) -> bool) -> Option<Seen> {
+        static CHECK: OnceLock<bool> = OnceLock::new();
+        // SAFETY: as for seen, the caller holds the bound records.
+        unsafe {
+            if *CHECK.get_or_init(|| crate::render::dlss_inputs::says("LARP_PC_ESTIMATE_CHECK_VIEW")) {
+                self.seen_read(n, roots, place, fits)
+            } else {
+                self.seen(n, roots, place).filter(fits)
+            }
+        }
+    }
+
     /// The first texture a program reads (two dimensions, no whole numbers) that `fits`.
     ///
     /// # Safety
@@ -400,7 +415,7 @@ impl Recorder {
         let views = plan.stages.iter().flat_map(|s| &s.srvs).flat_map(|run| &run.views).filter(|(_, v)| v.shape == FLAT);
         for (_, v) in views {
             // SAFETY: the caller's.
-            if let Some(seen) = unsafe { self.seen(n, roots, (v.slot, v.entry)) }.filter(&fits) {
+            if let Some(seen) = unsafe { self.candidate(n, roots, (v.slot, v.entry), &fits) } {
                 return Some(seen);
             }
         }
@@ -537,7 +552,7 @@ impl Recorder {
                 _ => {
                     // (Its picture is half the scene's.)
                     let twice = |s: &Seen| s.shows_depth(true) && (0..2).all(|i| s.size()[i].abs_diff(2 * size[i]) <= 1);
-                    let depth = match self.seen(1, &roots, DEPTH_OF_MISSES).filter(&twice) {
+                    let depth = match self.candidate(1, &roots, DEPTH_OF_MISSES, &twice) {
                         None => self.depth_read_by(1, &roots, plan, twice),
                         there => there,
                     };

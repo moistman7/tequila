@@ -240,16 +240,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     float least = max(0.001, 2.0 * k * abs(z) + parallax);
     float3 t, bt;
     Basis(to_sun, t, bt);
-    uint state = SeedPixel(px, frame_index);
-    uint seed_x = NextUint(state);
-    uint2 seeds = uint2(seed_x, NextUint(state));
     uint samples = clamp(spp, 1u, 16u);
+    BlockSequence sequence = MakeBlockSequence(px, frame_index, samples, 0u);
     uint counts[STAT_WORDS] = (uint[STAT_WORDS])0;
     counts[STAT_LIVE_BIAS] = live_bias ? 1u : 0u;
     counts[STAT_LIVE_PARALLAX] = parallax > 0.0 ? 1u : 0u;
     float visible = 0.0;
     for (uint i = 0u; i < samples; ++i) {
-        visible += SampleVisibility(origin, SampleCone(OwenSobol2(i, seeds), to_sun, t, bt), least, stock, counts);
+        visible += SampleVisibility(origin, SampleCone(BlockSample(sequence, i), to_sun, t, bt), least, stock, counts);
     }
     visible = lerp(stock * stock, visible / float(samples), weight);
     mask_out[px] = sqrt(saturate(visible));

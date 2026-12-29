@@ -15,7 +15,7 @@
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -168,6 +168,21 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn now_us() -> u64 {
     START.elapsed().as_micros() as u64
+}
+
+/// When somebody last read the pad from this shim ([`now_us`] and one; 0: never).
+static PAD_READ_AT: AtomicU64 = AtomicU64::new(0);
+/// A mod that polls on a thread of its own reads it at least this often (microseconds).
+const PAD_READ_RECENTLY: u64 = 250_000;
+
+/// Whether an external hook reads our pad. What it answers is then made of the
+/// player's controller, and what is missing from it the mod took on purpose.
+pub(crate) fn pad_is_chained() -> bool {
+    chained(PAD_READ_AT.load(Relaxed), now_us())
+}
+
+fn chained(read_at: u64, now: u64) -> bool {
+    read_at != 0 && (now + 1).saturating_sub(read_at) <= PAD_READ_RECENTLY
 }
 
 static SHIM: LazyLock<Shim> = LazyLock::new(|| {
@@ -644,6 +659,7 @@ extern "system" fn reading_gamepad_state(this: *const Reading, out: *mut GameInp
     }
     match reading_ref(this).map(|r| &r.value) {
         Some(ReadingValue::Pad(state)) => {
+            PAD_READ_AT.store(now_us() + 1, Relaxed);
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
             true
@@ -800,6 +816,99 @@ mod tests {
         crate::frame::nothing();
         assert_eq!(crate::engine::external_readings(), Some((Some(Keys::default()), Some(PadState::REST))));
         assert_eq!(CREATIONS.load(Relaxed), 1);
+    }
+
+    /// A mod with a pad of its own, made of keys, as `GameInputCreate`'s replacement. `CHAINS`: it reads our pad too and keeps B for itself.
+    mod its_own {
+        use super::*;
+        pub(super) static CHAINS: AtomicBool = AtomicBool::new(false);
+        pub(super) static BUTTONS: AtomicU32 = AtomicU32::new(0);
+
+        extern "system" fn current(_: *const Object, kind: u32, _: *const Device, out: *mut *const c_void) -> HRESULT {
+            if kind & GAMEPAD_KIND == 0 {
+                return READING_NOT_FOUND;
+            }
+            let mut buttons = BUTTONS.load(Relaxed);
+            if CHAINS.load(Relaxed) {
+                let mut ours: *const c_void = std::ptr::null();
+                assert_eq!(current_reading(&SHIM.object, GAMEPAD_KIND, std::ptr::null(), &mut ours), S_OK);
+                let mut state = GameInputGamepadState::default();
+                assert!(reading_gamepad_state(ours.cast(), &mut state));
+                reading_release(ours.cast());
+                buttons |= state.buttons & !crate::pad::B;
+            }
+            let reading = Reading {
+                vtable: &TABLE,
+                refs: AtomicU32::new(1),
+                device: &SHIM.devices[PAD],
+                sequence: 1,
+                timestamp: 1,
+                value: ReadingValue::Pad(GameInputGamepadState { buttons, ..Default::default() }),
+            };
+            // SAFETY: the caller's place for one pointer.
+            unsafe { out.write(Box::into_raw(Box::new(reading)).cast()) };
+            S_OK
+        }
+
+        extern "system" fn state(this: *const Reading, out: *mut GameInputGamepadState) -> bool {
+            let Some(ReadingValue::Pad(state)) = reading_ref(this).map(|r| &r.value) else { return false };
+            // SAFETY: the caller's place for the state.
+            unsafe { out.write(*state) };
+            true
+        }
+
+        static TABLE: Table<25> = {
+            let mut table = [reading_nothing as *const (); 25];
+            table[0x10 / 8] = reading_release as *const ();
+            table[0xb0 / 8] = state as *const ();
+            Table(table)
+        };
+        static INPUT: Table<22> = {
+            let mut table = [no_interface as *const (); 22];
+            table[0x10 / 8] = add_ref as *const ();
+            table[0x20 / 8] = current as *const ();
+            Table(table)
+        };
+        static OBJECT: Object = Object { vtable: &INPUT };
+
+        pub(super) unsafe extern "system" fn create(out: *mut *const Object) -> HRESULT {
+            // SAFETY: the caller's place for one pointer.
+            unsafe { out.write(&OBJECT) };
+            S_OK
+        }
+    }
+
+    #[test]
+    fn a_mods_own_pad_does_not_take_the_players_controller_away() {
+        use crate::pad::{B, X};
+        use std::sync::atomic::AtomicUsize;
+
+        if !crate::alone(concat!(module_path!(), "::a_mods_own_pad_does_not_take_the_players_controller_away"), &[]) {
+            return;
+        }
+        static SLOT: AtomicUsize = AtomicUsize::new(0);
+        // SAFETY: this isolated process owns an aligned, permanent stand-in IAT entry.
+        unsafe { crate::bind_gameinput(SLOT.as_ptr()) }.unwrap();
+        SLOT.store(its_own::create as *const () as usize, Relaxed);
+        let host = PadState { buttons: A | B, right_trigger: 1.0, left_x: -0.75, ..PadState::REST };
+
+        // It never looks at ours: a pad at rest leaves the controller as it is, and its own presses are added.
+        assert_eq!(crate::frame::through_mod(host, Keys::default()), (None, Some(host)));
+        its_own::BUTTONS.store(X, Relaxed);
+        assert_eq!(crate::frame::through_mod(host, Keys::default()), (None, Some(PadState { buttons: A | B | X, ..host })));
+        assert_eq!(crate::frame::through_mod(PadState::REST, Keys::default()).1, Some(PadState { buttons: X, ..PadState::REST }));
+
+        // It makes its pad of ours: what it leaves out stays out.
+        its_own::CHAINS.store(true, Relaxed);
+        assert_eq!(crate::frame::through_mod(host, Keys::default()).1, Some(PadState { buttons: A | X, ..PadState::REST }));
+    }
+
+    #[test]
+    fn a_pad_counts_as_chained_only_while_it_is_read() {
+        assert!(!chained(0, 0) && !chained(0, 100), "never read");
+        assert!(chained(1, 0) && chained(11, 10 + PAD_READ_RECENTLY));
+        assert!(!chained(11, 11 + PAD_READ_RECENTLY), "read once at the start, and not since");
+        assert!(chained(20, 10), "read by another thread just now");
     }
 
     #[test]

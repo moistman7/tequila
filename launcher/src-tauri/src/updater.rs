@@ -20,36 +20,47 @@ use zip::ZipArchive;
 
 use crate::{config::Config, process};
 
-pub const REPO: &str = match option_env!("TEQUILA_UPDATE_REPO") {
+/// Asked first, and the only one where the player turned off "Allow dev updates".
+pub const OFFICIAL_REPO: &str = "recompdev/tequila";
+/// Dev and release-candidate builds, asked only with "Allow dev updates" on (the default).
+pub const DEV_REPO: &str = "Ememas07/tequila";
+
+/// A build made with `TEQUILA_UPDATE_REPO` knows that repository alone.
+const PINNED_REPO: Option<&str> = option_env!("TEQUILA_UPDATE_REPO");
+
+pub const REPO: &str = match PINNED_REPO {
     Some(r) => r,
-    None => "recompdev/tequila",
+    None => OFFICIAL_REPO,
 };
 
-/// Where releases are published when `TEQUILA_UPDATE_REPO` is configured at build time.
+/// Where releases are published.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    GitHub,
+struct Source {
+    repo: &'static str,
+    /// What the player is told the update comes from.
+    name: &'static str,
+    /// GitHub's `/releases/latest` leaves pre-releases out: with them, the list of releases is read.
+    prereleases: bool,
 }
 
-impl Source {
-    fn name(self) -> &'static str {
-        match self {
-            Source::GitHub => "GitHub",
-        }
-    }
+const MAIN: Source = Source { repo: REPO, name: "GitHub", prereleases: false };
+const DEV: Source = Source { repo: DEV_REPO, name: "GitHub (Ememas07/tequila)", prereleases: true };
 
-    fn latest_api(self) -> String {
-        match self {
-            Source::GitHub => format!("https://api.github.com/repos/{REPO}/releases/latest"),
+impl Source {
+    fn api(self) -> String {
+        let releases = format!("https://api.github.com/repos/{}/releases", self.repo);
+        if self.prereleases {
+            format!("{releases}?per_page=15")
+        } else {
+            format!("{releases}/latest")
         }
     }
 
     fn latest_page(self) -> String {
-        match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases/latest"),
-        }
+        format!("https://github.com/{}/releases/latest", self.repo)
     }
 }
+
 pub const ASSET_NAME: &str = "tequila-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -69,7 +80,7 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub" or "git.gtahub.st").
+    /// [`Source::name`] of the release.
     pub source: String,
 }
 
@@ -92,7 +103,15 @@ struct GitHubRelease {
     #[serde(default)]
     html_url: String,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
     assets: Vec<GitHubAsset>,
+}
+
+impl GitHubRelease {
+    fn asset(&self, name: &str) -> Option<&GitHubAsset> {
+        self.assets.iter().find(|a| a.name.eq_ignore_ascii_case(name))
+    }
 }
 
 #[derive(Deserialize)]
@@ -124,25 +143,18 @@ impl Ord for SemVer {
     }
 }
 
-/// The parts after the `-` one by one, numbers as numbers: `marc.4` is before `marc.10`.
+/// The parts after the `-` one by one, numbers as numbers: `marc.4` is before `marc.10`, and `rc2` before `rc10`
+/// (which plain semver, comparing letters, has the other way round).
 fn compare_pre(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.split('.'), b.split('.'));
-    loop {
-        let order = match (a.next(), b.next()) {
-            (None, None) => return Ordering::Equal,
-            (None, _) => Ordering::Less,
-            (_, None) => Ordering::Greater,
-            (Some(a), Some(b)) => match (a.parse::<u64>(), b.parse::<u64>()) {
-                (Ok(a), Ok(b)) => a.cmp(&b),
-                (Ok(_), Err(_)) => Ordering::Less,
-                (Err(_), Ok(_)) => Ordering::Greater,
-                (Err(_), Err(_)) => a.cmp(b),
-            },
-        };
-        if order.is_ne() {
-            return order;
+    fn key(part: &str) -> (&str, Option<u64>) {
+        let word = part.trim_end_matches(|c: char| c.is_ascii_digit());
+        match part[word.len()..].parse() {
+            Ok(number) => (word, Some(number)),
+            Err(_) => (part, None),
         }
     }
+    // A number alone has no word, which sorts it before every part that has one, as semver does.
+    a.split('.').map(key).cmp(b.split('.').map(key))
 }
 
 impl PartialOrd for SemVer {
@@ -296,8 +308,9 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release, from GitHub when `TEQUILA_UPDATE_REPO` is configured.
-pub fn check() -> Result<UpdateInfo> {
+/// The release to offer: the official one if it is newer than this build, else, only where the player allowed it, a
+/// newer one from [`DEV_REPO`].
+pub fn check(allow_dev_updates: bool) -> Result<UpdateInfo> {
     if REPO.is_empty() {
         return Ok(UpdateInfo {
             current_version: CURRENT_VERSION.to_owned(),
@@ -312,17 +325,35 @@ pub fn check() -> Result<UpdateInfo> {
             source: "Local".to_owned(),
         });
     }
-    check_source(Source::GitHub)
+    check_sources(allow_dev_updates && PINNED_REPO.is_none(), check_source)
+}
+
+fn check_sources(
+    allow_dev_updates: bool,
+    mut fetch: impl FnMut(Source) -> Result<UpdateInfo>,
+) -> Result<UpdateInfo> {
+    let main = fetch(MAIN);
+    if !allow_dev_updates || main.as_ref().is_ok_and(|info| info.update_available) {
+        return main;
+    }
+    match fetch(DEV) {
+        Ok(dev) if dev.update_available => Ok(dev),
+        Ok(_) => main,
+        Err(error) => {
+            eprintln!("updater: {} could not be checked: {error:#}", DEV.repo);
+            main
+        }
+    }
 }
 
 fn check_source(source: Source) -> Result<UpdateInfo> {
     let client = http_client(Duration::from_secs(20))?;
     let response = client
-        .get(source.latest_api())
+        .get(source.api())
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
-        .with_context(|| format!("Checking {} for TEQUILA updates", source.name()))?;
+        .with_context(|| format!("Checking {} for TEQUILA updates", source.name))?;
     // Follow /latest without fetching the release HTML or spending another API request.
     check_response(source, response, || {
         client.head(source.latest_page()).send()
@@ -357,16 +388,16 @@ fn github_release_tag<'a>(repo: &str, url: &'a Url) -> Option<&'a str> {
 // Adapted from VK v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
 // Pin both downloads to the same tag. The normal SHA-256 check is mandatory
 // even when the REST API could not supply asset metadata.
-fn github_page_info(page: Response) -> Result<UpdateInfo> {
+fn github_page_info(source: Source, page: Response) -> Result<UpdateInfo> {
     ensure!(
         page.status().is_success(),
         "GitHub releases page returned HTTP {}",
         page.status()
     );
-    let tag = github_release_tag(REPO, page.url())
+    let tag = github_release_tag(source.repo, page.url())
         .context("GitHub did not redirect to a valid release tag for this repository")?;
     let version = tag.trim_start_matches(['v', 'V']);
-    let releases = format!("https://github.com/{REPO}/releases");
+    let releases = format!("https://github.com/{}/releases", source.repo);
     Ok(UpdateInfo {
         current_version: CURRENT_VERSION.to_owned(),
         latest_version: version.to_owned(),
@@ -377,7 +408,7 @@ fn github_page_info(page: Response) -> Result<UpdateInfo> {
         asset_url: Some(format!("{releases}/download/{tag}/{ASSET_NAME}")),
         asset_size: None,
         checksums_url: Some(format!("{releases}/download/{tag}/{CHECKSUMS_NAME}")),
-        source: Source::GitHub.name().to_owned(),
+        source: source.name.to_owned(),
     })
 }
 
@@ -386,7 +417,7 @@ fn check_response(
     response: Response,
     latest_page: impl FnOnce() -> reqwest::Result<Response>,
 ) -> Result<UpdateInfo> {
-    let name = source.name();
+    let name = source.name;
     let status = response.status();
     if !status.is_success() {
         if matches!(
@@ -399,7 +430,7 @@ fn check_response(
         {
             return latest_page()
                 .context("Resolving the latest GitHub release")
-                .and_then(github_page_info)
+                .and_then(|page| github_page_info(source, page))
                 .map_err(|e| {
                     anyhow!("{name} API returned HTTP {status}. Release fallback failed: {e:#}")
                 });
@@ -409,27 +440,43 @@ fn check_response(
     let body = response
         .text()
         .with_context(|| format!("Reading the {name} release response"))?;
-    let release: GitHubRelease = serde_json::from_str(&body)
-        .with_context(|| format!("Parsing the {name} release metadata"))?;
+    let release = if source.prereleases {
+        serde_json::from_str(&body).map(newest_release)
+    } else {
+        serde_json::from_str(&body).map(Some)
+    }
+    .with_context(|| format!("Parsing the {name} release metadata"))?
+    .with_context(|| format!("{name} has no release with {ASSET_NAME} and {CHECKSUMS_NAME}"))?;
+    Ok(release_info(source, release, CURRENT_VERSION))
+}
+
+/// The highest version of a list, pre-releases included, among those an update could be installed from.
+fn newest_release(releases: Vec<GitHubRelease>) -> Option<GitHubRelease> {
+    releases
+        .into_iter()
+        .filter(|r| !r.draft && r.asset(ASSET_NAME).is_some() && r.asset(CHECKSUMS_NAME).is_some())
+        .filter_map(|r| Some((parse_semver(&r.tag_name)?, r)))
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, release)| release)
+}
+
+fn release_info(source: Source, release: GitHubRelease, current: &str) -> UpdateInfo {
     let latest_version = release
         .tag_name
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_owned();
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(ASSET_NAME));
-    let checksums = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
-    let update_available = is_newer(CURRENT_VERSION, &latest_version) && asset.is_some();
+    let asset = release.asset(ASSET_NAME);
+    let checksums = release.asset(CHECKSUMS_NAME);
+    let update_available = is_newer(current, &latest_version) && asset.is_some();
 
-    Ok(UpdateInfo {
-        current_version: CURRENT_VERSION.to_owned(),
+    UpdateInfo {
+        current_version: current.to_owned(),
         latest_version,
         update_available,
+        asset_url: asset.map(|a| a.browser_download_url.clone()),
+        asset_size: asset.map(|a| a.size),
+        checksums_url: checksums.map(|a| a.browser_download_url.clone()),
         release_name: if release.name.trim().is_empty() {
             release.tag_name
         } else {
@@ -441,11 +488,8 @@ fn check_response(
             release.html_url
         },
         notes: release.body,
-        asset_url: asset.map(|a| a.browser_download_url.clone()),
-        asset_size: asset.map(|a| a.size),
-        checksums_url: checksums.map(|a| a.browser_download_url.clone()),
-        source: name.to_owned(),
-    })
+        source: source.name.to_owned(),
+    }
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
@@ -983,9 +1027,14 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
     Ok((launcher_bytes, installed_tequila_exe))
 }
 
-/// Download, SHA-256 verify, extract, self-replace, and relaunch VK from the latest GitHub Release.
-pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
-    let info = check()?;
+/// Download, SHA-256 verify, extract, self-replace, and relaunch TEQUILA from the release [`check`] offers.
+pub fn install_and_restart(
+    app: &AppHandle,
+    base: &Path,
+    core_exe: &Path,
+    allow_dev_updates: bool,
+) -> Result<UpdateInfo> {
+    let info = check(allow_dev_updates)?;
     if !info.update_available {
         bail!("TEQUILA v{} is already up to date", info.current_version);
     }
@@ -1138,7 +1187,7 @@ mod tests {
             if status == 503 {
                 api = api.header("x-ratelimit-remaining", "0");
             }
-            let info = check_response(Source::GitHub, api.body("limited").unwrap().into(), || {
+            let info = check_response(MAIN, api.body("limited").unwrap().into(), || {
                 Ok(page_response(200, "tag/v99.1.2?ref=latest"))
             })
             .unwrap();
@@ -1156,11 +1205,11 @@ mod tests {
                 format!("{base}/download/v99.1.2/SHA256SUMS.txt")
             );
             assert_eq!(info.asset_size, None);
-            assert_eq!(info.source, Source::GitHub.name());
+            assert_eq!(info.source, MAIN.name);
         }
         for version in ["0.0.0", CURRENT_VERSION] {
             let page = page_response(200, &format!("tag/v{version}"));
-            assert!(!github_page_info(page).unwrap().update_available);
+            assert!(!github_page_info(MAIN, page).unwrap().update_available);
         }
     }
 
@@ -1171,7 +1220,7 @@ mod tests {
             (page_response(200, "latest"), "valid release tag"),
         ] {
             let api = http::Response::builder().status(403).body("").unwrap();
-            let err = check_response(Source::GitHub, api.into(), || Ok(page)).unwrap_err();
+            let err = check_response(MAIN, api.into(), || Ok(page)).unwrap_err();
             let message = err.to_string();
             assert!(
                 message.contains("403") && message.contains(expected),
@@ -1191,7 +1240,7 @@ mod tests {
             .header("x-ratelimit-remaining", "0")
             .body(body)
             .unwrap();
-        let info = check_response(Source::GitHub, api.into(), no_page).unwrap();
+        let info = check_response(MAIN, api.into(), no_page).unwrap();
         assert_eq!(info.notes, "notes");
         assert_eq!(info.asset_size, Some(42));
         assert_eq!(info.asset_url.as_deref(), Some("https://github.com/zip"));
@@ -1201,7 +1250,7 @@ mod tests {
                 .status(status)
                 .body("invalid")
                 .unwrap();
-            assert!(check_response(Source::GitHub, api.into(), no_page).is_err());
+            assert!(check_response(MAIN, api.into(), no_page).is_err());
         }
     }
 
@@ -1217,6 +1266,145 @@ mod tests {
         assert!(!is_newer("0.2.0", "0.1.9"));
         assert!(!is_newer("0.2.0", "0.2.0-rc.1"));
         assert!(!is_newer("0.2.0", "not-a-version"));
+    }
+
+    #[test]
+    fn release_candidates_are_ordered_by_number_with_and_without_a_dot() {
+        let order = [
+            "0.8.0", "0.8.1-1", "0.8.1-beta9", "0.8.1-rc", "0.8.1-rc.1", "0.8.1-rc.9", "0.8.1-rc.10", "0.8.1-rc1",
+            "0.8.1-rc1.1", "0.8.1-rc2", "0.8.1-rc3", "0.8.1-rc10", "0.8.1", "0.8.2-rc1",
+        ];
+        for (i, a) in order.iter().enumerate() {
+            for (j, b) in order.iter().enumerate() {
+                assert_eq!(is_newer(a, b), i < j, "{a} -> {b}");
+            }
+        }
+    }
+
+    fn release(source: Source, tag: &str) -> serde_json::Value {
+        let file = |name| serde_json::json!({
+            "name": name, "size": 42,
+            "browser_download_url": format!("https://github.com/{}/releases/download/{tag}/{name}", source.repo),
+        });
+        serde_json::json!({
+            "tag_name": tag, "draft": false, "prerelease": tag.contains('-'), "assets": [file(ASSET_NAME), file(CHECKSUMS_NAME)],
+        })
+    }
+
+    fn newest_tag(list: &[serde_json::Value]) -> Option<String> {
+        newest_release(serde_json::from_value(list.into()).unwrap()).map(|r| r.tag_name)
+    }
+
+    /// A check by version `current`: what it offers, and the repositories it asked.
+    fn offered(current: &str, allow: bool, official: &str, dev: &[&str]) -> (UpdateInfo, Vec<&'static str>) {
+        let mut asked = Vec::new();
+        let info = check_sources(allow, |source| {
+            asked.push(source.repo);
+            let found = if source == MAIN {
+                serde_json::from_value(release(source, official))?
+            } else {
+                let list = dev.iter().map(|tag| release(source, tag)).collect::<Vec<_>>();
+                newest_release(serde_json::from_value(list.into())?).context("none")?
+            };
+            Ok(release_info(source, found, current))
+        })
+        .unwrap();
+        (info, asked)
+    }
+
+    #[test]
+    fn the_dev_repository_is_never_asked_unless_allowed() {
+        assert_eq!((MAIN.repo, DEV.repo), (REPO, "Ememas07/tequila"));
+        let (info, asked) = offered("0.8.0", false, "v0.8.0", &["v0.8.1-rc1"]);
+        assert!(!info.update_available);
+        assert_eq!(asked, [MAIN.repo]);
+        // Not even when the official one cannot be reached.
+        let mut asked = Vec::new();
+        assert!(check_sources(false, |source| { asked.push(source.repo); bail!("offline") }).is_err());
+        assert_eq!(asked, [MAIN.repo]);
+    }
+
+    #[test]
+    fn dev_updates_come_after_official_ones() {
+        for (current, official, dev, version, source) in [
+            ("0.8.0", "v0.8.0", &["v0.8.1-rc1"][..], "0.8.1-rc1", DEV),
+            ("0.8.1-rc1", "v0.8.0", &["v0.8.1-rc1", "v0.8.1-rc2"], "0.8.1-rc2", DEV),
+            ("0.8.1-rc2", "v0.8.0", &["v0.8.1-rc10", "v0.8.1-rc9", "v0.8.1-rc2"], "0.8.1-rc10", DEV),
+            ("0.8.1-rc2", "v0.8.1", &["v0.8.1-rc3"], "0.8.1", MAIN),
+            // Also over a higher one: that is offered once the official one is installed.
+            ("0.8.0", "v0.8.1", &["v0.8.2-rc1"], "0.8.1", MAIN),
+            ("0.8.1", "v0.8.1", &["v0.8.2-rc1"], "0.8.2-rc1", DEV),
+        ] {
+            let (info, asked) = offered(current, true, official, dev);
+            assert!(info.update_available, "{current}");
+            assert_eq!((info.latest_version.as_str(), info.source.as_str()), (version, source.name), "{current}");
+            assert_eq!(asked.contains(&DEV.repo), source == DEV, "{current}");
+            let base = format!("https://github.com/{}/releases/download/v{version}", source.repo);
+            assert_eq!(info.asset_url.unwrap(), format!("{base}/{ASSET_NAME}"));
+            assert_eq!(info.checksums_url.unwrap(), format!("{base}/{CHECKSUMS_NAME}"));
+        }
+        for (current, dev) in [("0.8.1", &["v0.8.1-rc3"][..]), ("0.8.1", &["v0.7.3-marc.4"]), ("0.8.2-rc2", &["v0.8.2-rc2"])] {
+            let (info, _) = offered(current, true, "v0.8.1", dev);
+            assert!(!info.update_available && info.source == MAIN.name, "{current}");
+        }
+    }
+
+    #[test]
+    fn a_failed_check_of_one_repository_leaves_the_other() {
+        let info = |source, tag: &str| {
+            release_info(source, serde_json::from_value(release(source, tag)).unwrap(), "0.8.0")
+        };
+        let dev_down = check_sources(true, |s| if s == MAIN { Ok(info(s, "v0.8.0")) } else { bail!("limited") });
+        assert_eq!(dev_down.unwrap().source, MAIN.name);
+        let main_down = |tag| check_sources(true, move |s| if s == DEV { Ok(info(s, tag)) } else { bail!("limited") });
+        assert_eq!(main_down("v0.8.1-rc1").unwrap().latest_version, "0.8.1-rc1");
+        // Nobody knows whether there is an official update: not "up to date".
+        assert!(main_down("v0.8.0").is_err());
+    }
+
+    #[test]
+    fn the_newest_release_is_a_published_one_with_both_files() {
+        let good = |tag| release(DEV, tag);
+        let mut draft = good("v0.8.1-rc9");
+        draft["draft"] = true.into();
+        let mut no_zip = good("v0.8.1-rc8");
+        no_zip["assets"].as_array_mut().unwrap().remove(0);
+        let mut no_sums = good("v0.8.1-rc7");
+        no_sums["assets"].as_array_mut().unwrap().remove(1);
+        let unusable = [draft, no_zip, no_sums, good("nightly")];
+        assert_eq!(newest_tag(&unusable), None);
+        let mut list = unusable.to_vec();
+        list.extend(["v0.8.1-rc1", "v0.8.1-rc2", "v0.7.3-marc.4"].map(good));
+        assert_eq!(newest_tag(&list).as_deref(), Some("v0.8.1-rc2"));
+        assert_eq!(newest_tag(&[good("v0.8.1-rc3"), good("v0.8.1")]).as_deref(), Some("v0.8.1"));
+    }
+
+    #[test]
+    fn dev_releases_are_read_from_the_list_and_fall_back_when_limited() {
+        assert_eq!(DEV.api(), "https://api.github.com/repos/Ememas07/tequila/releases?per_page=15");
+        assert!(MAIN.api().ends_with("/releases/latest"));
+        let respond = |status: u16, body: String| -> Response {
+            http::Response::builder().status(status).body(body).unwrap().into()
+        };
+        let list = serde_json::json!([release(DEV, "v99.0.0-rc2"), release(DEV, "v99.0.0-rc10")]).to_string();
+        let info = check_response(DEV, respond(200, list), || panic!("unexpected release fallback")).unwrap();
+        assert!(info.update_available);
+        assert_eq!(info.latest_version, "99.0.0-rc10");
+        assert!(check_response(DEV, respond(200, "[]".into()), || panic!("unexpected release fallback")).is_err());
+
+        let page = |repo: &str| -> Response {
+            let url = Url::parse(&format!("https://github.com/{repo}/releases/tag/v99.0.0")).unwrap();
+            http::Response::builder().url(url).body("").unwrap().into()
+        };
+        let info = check_response(DEV, respond(403, String::new()), || Ok(page(DEV.repo))).unwrap();
+        assert_eq!(
+            info.asset_url.unwrap(),
+            "https://github.com/Ememas07/tequila/releases/download/v99.0.0/tequila-win64.zip"
+        );
+        // Each repository's redirect has to stay in it.
+        for (source, other) in [(DEV, OFFICIAL_REPO), (MAIN, DEV_REPO)] {
+            assert!(check_response(source, respond(403, String::new()), || Ok(page(other))).is_err());
+        }
     }
 
     // Run the exact updater replacement/launch path in a disposable directory.
@@ -1507,6 +1695,9 @@ mod tests {
             "https://github.com/recompdev/tequila/releases/download/v0.2.0/tequila-win64.zip"
         ));
         assert!(allowed_update_url(
+            "https://github.com/Ememas07/tequila/releases/download/v0.8.1-rc1/tequila-win64.zip"
+        ));
+        assert!(allowed_update_url(
             "https://objects.githubusercontent.com/abc/tequila-win64.zip"
         ));
         assert!(!allowed_update_url("http://github.com/recompdev/tequila"));
@@ -1521,32 +1712,33 @@ mod tests {
     #[test]
     #[ignore]
     fn github_release_is_usable() {
-        let source = Source::GitHub;
         let client = http_client(Duration::from_secs(20)).unwrap();
-        let limited = http::Response::builder().status(403).body("").unwrap();
-        let fallback = check_response(source, limited.into(), || {
-            client.head(source.latest_page()).send()
-        })
-        .expect("GitHub release redirect");
-        for url in [&fallback.asset_url, &fallback.checksums_url] {
-            let response = client.head(url.as_deref().unwrap()).send().unwrap();
-            assert!(response.status().is_success(), "{}", response.status());
-        }
-        for info in [
-            fallback,
-            check_source(source).expect("GitHub release check"),
-        ] {
-            assert_eq!(info.source, source.name());
-            assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
-            assert!(
-                info.checksums_url
-                    .as_deref()
-                    .is_some_and(allowed_update_url)
-            );
-            println!(
-                "github latest v{} {:?}",
-                info.latest_version, info.asset_url
-            );
+        for source in [MAIN, DEV] {
+            let limited = http::Response::builder().status(403).body("").unwrap();
+            let fallback = check_response(source, limited.into(), || {
+                client.head(source.latest_page()).send()
+            })
+            .expect("GitHub release redirect");
+            for url in [&fallback.asset_url, &fallback.checksums_url] {
+                let response = client.head(url.as_deref().unwrap()).send().unwrap();
+                assert!(response.status().is_success(), "{}", response.status());
+            }
+            for info in [
+                fallback,
+                check_source(source).expect("GitHub release check"),
+            ] {
+                assert_eq!(info.source, source.name);
+                assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
+                assert!(
+                    info.checksums_url
+                        .as_deref()
+                        .is_some_and(allowed_update_url)
+                );
+                println!(
+                    "{} latest v{} {:?}",
+                    source.repo, info.latest_version, info.asset_url
+                );
+            }
         }
     }
 }

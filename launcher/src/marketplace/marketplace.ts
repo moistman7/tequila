@@ -108,6 +108,8 @@ const FORMATS: Record<Format, string> = {
 }
 const ARCHIVES = ['zip', '7z', 'rar', 'asi', 'dll', 'luau', 'lua']
 const TYPING_PAUSE = 120
+/** How often a source is asked to go on by itself, a few lists each time. What a very long one has left is behind a button. */
+const MOST_ROUNDS = 14
 
 const fill = (text: string, ...values: (string | number)[]): string =>
   text.replace(/\{(\d)\}/g, (key, index) => String(values[Number(index)] ?? key))
@@ -267,6 +269,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
       license: null,
       pageUrl: null,
       pictures: 0,
+      pictureOnPage: false,
       adult: false,
     }
   }
@@ -318,7 +321,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
   function thumbnail(mod: MarketplaceMod): string {
     if (mod.adult) return `<span class="market-thumb is-adult"><b data-no-i18n>${strings.adult}</b><small>${strings.adultText}</small></span>`
     // (What stands behind the picture shows when it does not come.)
-    const image = mod.pictures ? `<img src="${pictureUrl(mod.key, 't')}" alt="" loading="lazy" decoding="async" draggable="false">` : ''
+    const image = mod.pictures || mod.pictureOnPage ? `<img src="${pictureUrl(mod.key, 't')}" alt="" loading="lazy" decoding="async" draggable="false">` : ''
     return `<span class="market-thumb">${icons.mods}${image}</span>`
   }
 
@@ -583,6 +586,8 @@ export function createMarketPage(host: MarketHost): MarketPage {
         if (!own.id && sources().length === 1) closePanel()
         else drawPanel(true)
       }
+      // (Only its first list was read so far.)
+      if (saved.hasMore) void sync(saved.id, true)
     } catch (error) {
       own.busy = undefined
       own.failed = String(error)
@@ -812,7 +817,13 @@ export function createMarketPage(host: MarketHost): MarketPage {
     redraw()
     drawSources()
     try {
-      await invoke<Source>('marketplace_sync_source', { id, more })
+      let own = await invoke<Source>('marketplace_sync_source', { id, more })
+      // What was read is shown at once, and the reading goes on to the last list.
+      for (let round = 1; own.hasMore && own.status === 'ok' && round < MOST_ROUNDS; round++) {
+        await browse()
+        if (!sources().some(now => now.id === id && now.enabled && now.url === own.url)) break
+        own = await invoke<Source>('marketplace_sync_source', { id, more: true })
+      }
     } catch (error) {
       host.notice(error, true)
     }

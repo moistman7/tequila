@@ -7,7 +7,7 @@
 //! holds what the reset let go of. The upscaler itself is told anew by every reset, so a change of it is only a context of another kind
 //! ([`super::dlss`]). All from Darner's `dlss.rs` (GPL-3.0-or-later).
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
 use larp_game::hooks::Hooks;
@@ -67,6 +67,41 @@ static ASKED: AtomicU32 = AtomicU32::new(NOTHING);
 static ASKED_PART: AtomicU32 = AtomicU32::new(PART.to_bits());
 /// What the engine was told; nothing before it asks.
 static TAKEN: Mutex<Option<Choice>> = Mutex::new(None);
+
+/// Whether what the engine was told leaves DLSS out. Ray Reconstruction asks for every draw, so this is beside [`TAKEN`], without its lock.
+struct LeftOut(AtomicBool);
+
+impl LeftOut {
+    /// Before the engine has asked, nobody is left out.
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    fn told(&self, who: Who) {
+        self.0.store(who != Who::Dlss, Relaxed);
+    }
+
+    fn dlss_stands_in(&self) {
+        self.0.store(false, Relaxed);
+    }
+
+    fn may_be_dlss(&self) -> bool {
+        !self.0.load(Relaxed)
+    }
+}
+
+static DLSS_LEFT_OUT: LeftOut = LeftOut::new();
+
+/// Whether DLSS may make the picture: it was chosen, it stands in, or the engine has not asked yet.
+#[inline]
+pub(super) fn may_be_dlss() -> bool {
+    DLSS_LEFT_OUT.may_be_dlss()
+}
+
+/// DLSS makes the picture after all: the context of the chosen one could not be made.
+pub(super) fn dlss_stands_in() {
+    DLSS_LEFT_OUT.dlss_stands_in();
+}
 
 /// An upscaler by its number in the settings (none: the best there is).
 pub(crate) fn ask(which: Option<u32>) {
@@ -134,7 +169,11 @@ fn held<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 }
 
 fn taken() -> Choice {
-    *held(&TAKEN).get_or_insert_with(asked)
+    *held(&TAKEN).get_or_insert_with(|| {
+        let choice = asked();
+        DLSS_LEFT_OUT.told(choice.who);
+        choice
+    })
 }
 
 /// How much of the output's width and height the engine draws for its own upscaler, as the bits of a number.
@@ -271,6 +310,7 @@ extern "system" fn size(fsr: usize, width: *mut i32, height: *mut i32, of_width:
 extern "system" fn resetting() {
     let wish = asked();
     let was = held(&TAKEN).replace(wish);
+    DLSS_LEFT_OUT.told(wish.who);
     if was != Some(wish) {
         DRAWN.store(0, Relaxed);
         tracing::info!("upscaler: from now on {wish}");
@@ -319,6 +359,24 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlss_is_left_out_only_while_another_makes_the_picture() {
+        let left = LeftOut::new();
+        assert!(left.may_be_dlss(), "nothing was told yet");
+        for who in [Who::Own, Who::Fsr, Who::Xess] {
+            left.told(who);
+            assert!(!left.may_be_dlss(), "{who:?}");
+            left.told(Who::Dlss);
+            assert!(left.may_be_dlss(), "back from {who:?}");
+        }
+        // FSR's context could not be made: DLSS does it until the next reset tells otherwise.
+        left.told(Who::Fsr);
+        left.dlss_stands_in();
+        assert!(left.may_be_dlss());
+        left.told(Who::Fsr);
+        assert!(!left.may_be_dlss());
+    }
 
     #[test]
     fn sizes_are_in_full_squares_and_never_more_than_the_output_or_what_can_be_lit() {

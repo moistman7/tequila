@@ -7,7 +7,7 @@
 //!
 //! With work on more than one queue the report also says how long each of them worked and how long two did at once ([`beside`]), and with
 //! `LARP_PC_RENDER_TIMELINE=<folder>` the last lists before each report are written there, one a line: the queue, when it began and ended, and what
-//! was in it. (All queues of a card have one clock.)
+//! was in it. (The timings across queues assume their timestamps can be compared directly; the clock does not calibrate individual queues.)
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -75,7 +75,6 @@ pub(crate) struct Clock {
 #[derive(Default)]
 struct Sums {
     frames: u64,
-    queues: [Queue; 2],
     /// Ticks and stretches of a kind, by queue.
     kinds: HashMap<(usize, u64), (u64, u64)>,
     /// Lists beyond [`LISTS`].
@@ -177,6 +176,29 @@ struct Queue {
     lists: u64,
 }
 
+/// The work of the two groups of queues, and the gaps in their work. This assumes comparable timestamps, as does `beside`.
+fn queue_times(spans: &mut [Span], least: u64) -> ([Queue; 2], (u64, u64)) {
+    // (Lists land in queue order, not necessarily in time order. Counting the gaps already sorts them by time.)
+    let gaps = idle(spans, least);
+    let mut queues = [Queue::default(); 2];
+    let mut seen = [false; 2];
+    for &Span { from, to, queue } in spans.iter() {
+        let group = usize::from(queue != 0);
+        let q = &mut queues[group];
+        q.lists += 1;
+        if to < from {
+            continue;
+        }
+        if !seen[group] {
+            (q.first, q.last) = (from, from);
+            seen[group] = true;
+        }
+        q.busy += to.saturating_sub(from.max(q.last));
+        q.last = q.last.max(to);
+    }
+    (queues, gaps)
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -257,13 +279,6 @@ impl Clock {
             let name = lock(&self.called).remove(&number).unwrap_or(0);
             lists.push_back(Lined { queue: which, name, kinds: marks.to_vec(), at: at.to_vec() });
         }
-        let q = &mut s.queues[queue];
-        if q.lists == 0 {
-            (q.first, q.last) = (from, from);
-        }
-        q.lists += 1;
-        q.busy += to.saturating_sub(from.max(q.last));
-        q.last = q.last.max(to);
     }
 
     /// What keeps the card awake ran from then until then.
@@ -320,7 +335,8 @@ impl Clock {
         let frames = s.frames.max(1) as f64;
         let ms = |ticks: u64| ticks as f64 / self.rate / frames;
         let mut text = format!("the card's time per frame over {} frames ({} lists had no clock):", s.frames, s.without);
-        for (n, q) in s.queues.iter().enumerate() {
+        let (queues, (times, ticks)) = queue_times(&mut s.spans, self.rate as u64);
+        for (n, q) in queues.iter().enumerate() {
             let mut kinds: Vec<(u64, u64, u64)> = s.kinds.iter().filter(|((of, _), _)| *of == n).map(|((_, k), (t, c))| (*t, *c, *k)).collect();
             kinds.sort_by_key(|k| std::cmp::Reverse(k.0));
             let shown = kinds.len().min(named(n));
@@ -340,7 +356,6 @@ impl Clock {
             text.push(';');
         }
         // (What puts the picture on the screen has no clock: 0.35 to 0.55 ms at a frame's end look like a gap.)
-        let (times, ticks) = idle(&mut s.spans, self.rate as u64);
         text.push_str(&format!(" no queue had work {times} times for 1 ms or longer, {:.1} ms in all;", ticks as f64 / self.rate));
         if !s.counts.is_empty() {
             let all = |t: u64| t as f64 / self.rate;
@@ -427,6 +442,75 @@ mod tests {
         assert_eq!(beside(Vec::new()), ([0; CARDS], 0));
     }
 
+    fn queue_totals(spans: &mut [Span]) -> [(u64, u64, u64); 2] {
+        queue_times(spans, 1)
+            .0
+            .map(|q| (q.busy, q.last - q.first, q.lists))
+    }
+
+    #[test]
+    fn queue_times_do_not_depend_on_when_the_lists_landed() {
+        let span = |queue, from, to| Span { from, to, queue };
+        for (mut spans, expected) in [
+            ([span(1, 40, 50), span(2, 10, 20)], (20, 40, 2)),
+            ([span(1, 20, 40), span(2, 10, 30)], (30, 30, 2)),
+        ] {
+            assert_eq!(queue_totals(&mut spans), [(0, 0, 0), expected]);
+            spans.reverse();
+            assert_eq!(queue_totals(&mut spans), [(0, 0, 0), expected]);
+        }
+        let spans = [span(1, 10, 20), span(2, 40, 50), span(7, 15, 30)];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            assert_eq!(
+                queue_totals(&mut order.map(|i| spans[i])),
+                [(0, 0, 0), (30, 40, 3)]
+            );
+        }
+    }
+
+    #[test]
+    fn queue_times_count_overlaps_once_and_keep_all_the_lists() {
+        let span = |queue, from, to| Span { from, to, queue };
+        let mut spans = [
+            span(7, 20, 30),
+            span(0, 100, 110),
+            span(1, 10, 20),
+            span(2, 12, 15),
+            span(1, 10, 20),
+            span(0, 90, 100),
+            span(3, 25, 35),
+        ];
+        let expected = [(20, 20, 2), (25, 25, 5)];
+        assert_eq!(queue_totals(&mut spans), expected);
+        spans.reverse();
+        assert_eq!(queue_totals(&mut spans), expected);
+    }
+
+    #[test]
+    fn empty_and_inverted_spans_do_not_add_work_to_the_queue() {
+        let span = |queue, from, to| Span { from, to, queue };
+        assert_eq!(queue_totals(&mut []), [(0, 0, 0); 2]);
+        assert_eq!(
+            queue_totals(&mut [span(2, 30, 20), span(1, 10, 5)]),
+            [(0, 0, 0), (0, 0, 2)]
+        );
+        assert_eq!(
+            queue_totals(&mut [span(2, 60, 50), span(2, 10, 10), span(7, 20, 30)]),
+            [(0, 0, 0), (10, 20, 3)]
+        );
+        assert_eq!(
+            queue_totals(&mut [span(0, u64::MAX - 2, u64::MAX), span(0, 0, 1)]),
+            [(3, u64::MAX, 2), (0, 0, 0)]
+        );
+    }
+
     #[test]
     fn a_list_that_begins_while_the_card_is_kept_awake_is_seen() {
         let span = |queue, from, to| Span { from, to, queue };
@@ -476,7 +560,8 @@ mod tests {
         (0..2).for_each(|_| clock.frame());
         {
             let s = lock(&clock.sums);
-            let (large, small, q) = (s.kinds[&(0, 11)], s.kinds[&(0, 12)], s.queues[0]);
+            let (queues, _) = queue_times(&mut s.spans.clone(), 1);
+            let (large, small, q) = (s.kinds[&(0, 11)], s.kinds[&(0, 12)], queues[0]);
             assert_eq!((large.1, small.1, q.lists, s.without), (2, 2, 2, 1));
             assert!(large.0 > small.0, "{large:?} {small:?}");
             assert!(q.busy >= large.0 && q.busy <= q.last - q.first, "{} of {}", q.busy, q.last - q.first);

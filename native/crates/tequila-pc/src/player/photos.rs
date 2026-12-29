@@ -16,6 +16,7 @@ use std::sync::{Mutex, PoisonError};
 
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
+use crate::render::read_back::rows_in;
 use crate::screenshot;
 
 /// Where the game's program begins; nothing before [`install`].
@@ -95,10 +96,12 @@ unsafe fn as_they_lie(layout: usize, desc: usize) {
     if layout == 0 || desc <= 8 {
         return;
     }
-    // SAFETY: by contract. The address the item is read from is that of its copy only as long as that is there.
+    // SAFETY: by contract. The item is read from the rows in the memory of its own only as long as that is there. (They begin behind the memory's
+    // beginning, on their own step: the two addresses are seldom the same.)
     unsafe {
         let at = ((desc + 0x10) as *const usize).read_unaligned();
-        if at == 0 || at != ((desc + 0x48) as *const usize).read_unaligned() {
+        let own = ((desc + 0x48) as *const usize).read_unaligned();
+        if at == 0 || rows_in(own) != Some(at) {
             return;
         }
         let own = |offset: usize| ((layout + offset) as *const u32).read_unaligned();
@@ -263,6 +266,16 @@ mod tests {
         assert_eq!(read(&mut layout, &item), [0, 0, 3456, 0], "its copy is gone");
         item[10] = item[3];
         assert_eq!(read(&mut layout, &item), [3584, 3584 * 536, 3584, 3584 * 536]);
+        // The engine's memory begins on 16 bytes, the rows in it on 512.
+        for before in [16, 0x130, 496] {
+            (layout[6], item[10]) = (3456, item[3] - before);
+            assert_eq!(read(&mut layout, &item), [3584, 3584 * 536, 3584, 3584 * 536], "{before} bytes before the rows");
+        }
+        // Memory of another item's: its rows are elsewhere.
+        for other in [item[3] - 512, item[3] + 16, usize::MAX] {
+            ([layout[2], layout[3], layout[6], layout[7]], item[10]) = ([0, 0, 3456, 0], other);
+            assert_eq!(read(&mut layout, &item), [0, 0, 3456, 0], "{other:#x}");
+        }
         for off in ["0", " off ", "FALSE", "no"] {
             assert!(!wanted(Some(off)));
         }

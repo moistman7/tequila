@@ -75,13 +75,29 @@ static VIEW: OnceLock<fn() -> Option<(u32, u64)>> = OnceLock::new();
 static SCENE_RESOLVER: OnceLock<fn() -> Option<SceneHandle>> = OnceLock::new();
 static RESET_HOOK: OnceLock<fn()> = OnceLock::new();
 static REFUSED: [AtomicU64; REFUSAL_COUNT] = [const { AtomicU64::new(0) }; REFUSAL_COUNT];
-const NEED_RR: &str = "Path Tracing requires DLSS Ray Reconstruction and DXR 1.1.";
+const NEED_RR: &str = "Needs DLSS with Ray Reconstruction on, and a GeForce RTX card.";
 const NEED_UPSCALER: &str = "Standalone RTAO requires DLSS, FSR or XeSS.";
-const NO_HOOKS: &str = if cfg!(retail_pt_hooks) {
-    "Restart with tracing enabled to install the title hooks."
-} else {
-    "The path tracing hooks are unavailable for this game build."
-};
+const NEED_RESTART: &str = "Saved. Restart the game once to turn tracing on.";
+const NO_HOOKS: &str = "Not possible with this game build or a mod that changes it. The log says more.";
+/// The title was to be changed for it at this start. If it is not, another start does not help.
+static HOOKS_TRIED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(retail_pt_hooks)]
+pub(super) fn hooks_tried() {
+    HOOKS_TRIED.store(true, Release);
+}
+fn why_not_installed(tried: bool) -> &'static str {
+    if cfg!(retail_pt_hooks) && !tried {
+        NEED_RESTART
+    } else {
+        NO_HOOKS
+    }
+}
+fn hooked() -> Result<(), &'static str> {
+    is_installed()
+        .then_some(())
+        .ok_or_else(|| why_not_installed(HOOKS_TRIED.load(Acquire)))
+}
 
 #[derive(Default, Clone, Copy)]
 struct Request {
@@ -115,8 +131,8 @@ pub fn publish() {
     if let Ok(raw) = std::env::var("LARP_STANDALONE_RTAO") {
         q.ao = config::boot_rtao(Some(&raw));
     }
-    if std::env::var_os("LARP_PT_LITE").is_some() {
-        q.mode = config::boot_profile_mode() as u8;
+    if let Some(mode) = config::boot_override() {
+        q.mode = mode as u8;
     }
     if q.mode != 0 || q.ao || switches::gi_only_asked() {
         STATE.fetch_or(PENDING, Release);
@@ -187,7 +203,22 @@ pub fn last_error() -> Option<&'static str> {
 }
 pub fn suspended() -> Option<(u8, &'static str)> {
     let q = request();
-    (q.mode != 0 && !switch_pending() && !is_active()).then_some((q.mode, q.error.unwrap_or(NEED_RR)))
+    let why = held_by(q.error, rr::enabled() && rr::no_room_active());
+    (q.mode != 0 && !switch_pending() && !is_active()).then_some((q.mode, why))
+}
+fn held_by(error: Option<&'static str>, no_room: bool) -> &'static str {
+    match error.unwrap_or(NEED_RR) {
+        NEED_RR if no_room => crate::render::raw::LOW_VRAM,
+        why => why,
+    }
+}
+/// Whether this card and driver have Ray Reconstruction at all.
+pub fn rr_offered() -> bool {
+    rr::is_offered()
+}
+/// Why a profile chosen just now does not start with the next frame reset.
+pub fn why_not_now() -> Option<&'static str> {
+    available().err().or((!rr_offered()).then_some(NEED_RR))
 }
 pub fn rtao_held() -> Option<&'static str> {
     let q = request();
@@ -208,7 +239,7 @@ pub fn check_hardware_support() -> Result<(), &'static str> {
 }
 pub fn available() -> Result<(), &'static str> {
     check_hardware_support()?;
-    is_installed().then_some(()).ok_or(NO_HOOKS)
+    hooked()
 }
 pub fn pickable() -> Result<(), &'static str> {
     available()?;
@@ -228,11 +259,13 @@ fn change(f: impl FnOnce(&mut Request)) -> Result<(), &'static str> {
     q.error = None;
     // Title patches are only safe before startup. Preserve a cold-start choice
     // for next launch without requesting a pointless in-game reset.
-    if !is_installed() && hooks::pt_renderer().is_some() {
+    if let Err(why) = hooked()
+        && hooks::pt_renderer().is_some()
+    {
         STATE.store(0, Release);
         if q.mode != 0 || q.ao {
-            q.error = Some(NO_HOOKS);
-            return Err(NO_HOOKS);
+            q.error = Some(why);
+            return Err(why);
         }
         return Ok(());
     }
@@ -538,5 +571,15 @@ mod tests {
         q.mode = 0;
         assert_eq!(select(q, false, false, true, Ok(())), Ok(AO));
         assert_eq!(select(q, false, false, false, Ok(())), Err(NEED_UPSCALER));
+    }
+
+    #[test]
+    fn a_held_profile_says_what_the_player_can_do() {
+        assert_eq!(why_not_installed(false), if cfg!(retail_pt_hooks) { NEED_RESTART } else { NO_HOOKS });
+        // Refused at this start: the next one would be refused too.
+        assert_eq!(why_not_installed(true), NO_HOOKS);
+        assert_eq!(held_by(None, false), NEED_RR);
+        assert_eq!(held_by(Some(NEED_RR), true), crate::render::raw::LOW_VRAM);
+        assert_eq!(held_by(Some(NEED_RESTART), true), NEED_RESTART);
     }
 }

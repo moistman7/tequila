@@ -400,7 +400,7 @@ impl Evidence {
     }
 
     pub(super) fn blocked(&self) -> bool {
-        super::guardrails() && self.conflict(
+        super::guardrails() && !super::forced() && self.conflict(
             super::DIRECT_LEGACY.load(std::sync::atomic::Ordering::Relaxed),
             // The MFG Unlocker, or the INT8 package's DLSS-G hook: either
             // drives DLSS-G past what the card does natively.

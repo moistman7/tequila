@@ -23,7 +23,7 @@ use crate::d3d::err;
 /// The parts of a [`StaticSampler`] one after the other, the decimals as their words.
 type Words = [u32; 10];
 
-/// New ones come at the end, and none ever moves: what is on players' disks was compiled with these places.
+/// New ones come at the end (of [`WIDE`]), and none ever moves: what is on players' disks was compiled with these places.
 const ORDER: [Words; 27] = [
     [0x15, 3, 3, 3, 0, 1, 1, 0, 0, TWELVE],
     [0x15, 1, 1, 1, 0, 1, 1, 0, 0, TWELVE],
@@ -52,6 +52,15 @@ const ORDER: [Words; 27] = [
     [0x15, 3, 3, 1, 0, 1, 1, 0, 0, TWELVE],
     [0x15, 2, 2, 2, 0, 1, 1, 0, 0, TWELVE],
     [0x00, 3, 3, 1, 0, 1, 1, 0, 0, TWELVE],
+];
+/// The anisotropic ones of [`ORDER`] with 16 texels ([`texels`]). They take their places behind it whether they are wanted or not, so the places above
+/// stay what they were and the probe goes on telling of them: whoever comes before these comes before those too. New ones come at the end here as well,
+/// and none can go to [`ORDER`] anymore. Adapted from VK v0.9.2 (GPL-3.0-or-later).
+const WIDE: [Words; 4] = [
+    [0x55, 1, 1, 1, 0, 16, 1, 0, 0, TWELVE],
+    [0x55, 4, 4, 4, 0, 16, 1, 0, 0, TWELVE],
+    [0x55, 3, 3, 3, 0, 16, 1, 0, 0, TWELVE],
+    [0x55, 1, 1, 1, 0xbfc0_0000, 16, 1, 0, 0, TWELVE],
 ];
 /// 12.0
 const TWELVE: u32 = 0x4140_0000;
@@ -138,7 +147,15 @@ fn words(s: &StaticSampler) -> Words {
     [s.filter, u, v, w, s.lod_bias.to_bits(), s.max_anisotropy, s.comparison, s.border, s.min_lod.to_bits(), s.max_lod.to_bits()]
 }
 
-/// Whether each of these has its place in every run. What has another one is of no use on disk.
+/// How many texels a program's own sampler takes at most. `wide` ([`super::samplers::programs_finer`]): 16 if it is an anisotropic one of the list, as
+/// those the engine makes do. The ground and other surfaces are read through such ones, which ask for 2 to 8.
+pub(super) fn texels(s: &StaticSampler, wide: bool) -> u32 {
+    let mut finer = words(s);
+    finer[5] = 16;
+    if wide && s.max_anisotropy > 1 && WIDE.contains(&finer) { 16 } else { s.max_anisotropy }
+}
+
+/// Whether each of these has its place in every run, also with more [`texels`]. What has another one is of no use on disk.
 pub(super) fn lasting(samplers: &[StaticSampler]) -> bool {
     samplers.iter().all(|s| ORDER.contains(&words(s)))
 }
@@ -206,7 +223,7 @@ fn signature(device: &ID3D12Device, samplers: &[Words], number: u32) -> Result<I
 
 /// Every sampler of the list takes its place, for a device nothing was made with yet. They have it for as long as what comes back is there.
 pub(super) fn take(device: &ID3D12Device) -> Result<Vec<ID3D12RootSignature>, String> {
-    ORDER.iter().map(|&w| signature(device, &[w], 0)).collect()
+    ORDER.iter().chain(&WIDE).map(|&w| signature(device, &[w], 0)).collect()
 }
 
 const WHAT: &str = "a pipeline that reads through samplers";
@@ -451,6 +468,39 @@ mod tests {
         let of = |max_lod| StaticSampler { filter: 0x15, address: [3; 3], lod_bias: 0.0, max_anisotropy: 1, comparison: 1, border: 0, min_lod: 0.0, max_lod };
         assert!(lasting(&[]) && lasting(&[of(12.0), of(12.0)]));
         assert!(!lasting(&[of(12.0), of(11.0)]));
+    }
+
+    #[test]
+    fn anisotropic_samplers_in_programs_take_16_texels_and_have_a_place() {
+        let of = |&[filter, u, v, w, bias, max_anisotropy, comparison, border, min, max]: &Words| StaticSampler {
+            filter,
+            address: [u, v, w],
+            lod_bias: f32::from_bits(bias),
+            max_anisotropy,
+            comparison,
+            border,
+            min_lod: f32::from_bits(min),
+            max_lod: f32::from_bits(max),
+        };
+        let mut raised = Vec::new();
+        for w in &ORDER {
+            let s = of(w);
+            assert_eq!(texels(&s, false), w[5], "as the engine wants it");
+            let now = Words::from([w[0], w[1], w[2], w[3], w[4], texels(&s, true), w[6], w[7], w[8], w[9]]);
+            if w[0] == 0x55 {
+                assert!(WIDE.contains(&now), "{w:x?}");
+                raised.push(now);
+            } else {
+                assert_eq!(&now, w, "points, plain mixes and those that compare stay");
+            }
+        }
+        assert_eq!(raised.len(), 5);
+        for (i, w) in WIDE.iter().enumerate() {
+            assert!(raised.contains(w) && !ORDER.contains(w) && !WIDE[..i].contains(w), "{i}");
+        }
+        // One that is in no list keeps what it has: with more it would still have no place.
+        let other = StaticSampler { max_lod: 11.0, ..of(&WIDE[0]) };
+        assert_eq!(texels(&StaticSampler { max_anisotropy: 4, ..other }, true), 4);
     }
 
     #[test]

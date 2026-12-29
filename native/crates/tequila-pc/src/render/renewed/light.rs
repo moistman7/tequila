@@ -2,7 +2,6 @@
 //! writes the history the next one reads, as in the game.
 use std::mem::ManuallyDrop;
 
-use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -259,14 +258,15 @@ impl<'a> Wall<'a> {
             l.SetComputeRootDescriptorTable(8, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table });
             l.Dispatch(self.size[0] / 8, self.groups, 1);
         });
-        LIGHTS.map(|i| self.seen(&self.written[turn][i]))
+        LIGHTS.map(|i| self.seen(i))
     }
 
     /// The red of a picture's pixels.
-    fn seen(&self, picture: &ID3D12Resource) -> Vec<f32> {
+    fn seen(&self, output: usize) -> Vec<f32> {
+        let picture = &self.written[((self.frame - 1) % 2) as usize][output];
         let bytes = u64::from(self.size[0] * self.size[1]) * 16;
         let to = committed(&self.gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_NONE);
-        self.gpu.copy_rows(picture, &to, format(false), self.size, self.size[0] * 16, false);
+        self.gpu.copy_rows(picture, &to, format(WHOLE_WRITES.contains(&output)), self.size, self.size[0] * 16, false);
         let bytes = self.gpu.read_buffer(&to, 0, bytes);
         bytes.as_chunks::<16>().0.iter().map(|t| f32::from_le_bytes([t[0], t[1], t[2], t[3]])).collect()
     }
@@ -365,19 +365,123 @@ fn what_is_no_number_does_not_stay() {
     }
 }
 
+/// The original, whether the replacement was selected for this run or not.
+fn packed_light() -> Vec<u8> {
+    let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
+    let code = pack.program(LIGHT, super::Stage::Compute).unwrap().code;
+    let old = if *code == *ours() { pack.alternate(LIGHT, super::Stage::Compute, &code).unwrap() } else { code };
+    assert!(super::of_with(LIGHT, super::Stage::Compute, &old, false) == Some(ours()));
+    old.to_vec()
+}
+
 /// The same with the program the pack has.
 #[test]
 #[ignore = "needs the pack of the game's programs"]
 fn the_packs_own_lets_more_of_it_through() {
     let Some(gpu) = card() else { return };
-    let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
-    let new = pack.program(LIGHT, super::Stage::Compute).unwrap().code;
-    assert!(*new == *ours(), "the newer one fits this pack");
-    let old = pack.alternate(LIGHT, super::Stage::Compute, &new).unwrap();
+    let old = packed_light();
     for step in [0.0, 1.0, 3.0] {
         let [old, new] = [unrest(&gpu, &old, 8, step), unrest(&gpu, ours(), 4, step)];
         println!("{step} pixels a frame, the pack's: {old:.4?}, ours: {new:.4?}");
         assert!(new.iter().zip(&old).all(|(new, old)| new[0] * 2.0 < old[0]));
+    }
+}
+
+/// A shoe just above the road. The view moves a pixel, the shoe another pixel. Its dark edge is within the
+/// ordinary 5% depth tolerance of the road. Farther right the full-size tap is road but the rounded half-size
+/// writer was a tyre (different depth), another material, or the road itself (control).
+///
+/// The road is looked at in the frame after: one bright frame alone may be a probe's stray hit.
+fn contacts(gpu: &Gpu, code: &[u8], group: u32) -> (f32, [u32; 3]) {
+    let mut wall = Wall::new(gpu, code, group, 1.0);
+    let width = SIZE[0] as usize;
+    let count = width * SIZE[1] as usize;
+    let old = lit(SIZE, |x, _| if x < 96 { 0.45 } else { 1.0 });
+    wall.draw(&old);
+    let mut meta = vec![[7; 4]; count];
+    for row in meta.chunks_exact_mut(width) {
+        row[132] = [7 | 64; 4];
+    }
+    fill(gpu, SIZE, &wall.written[0][1], true, &meta);
+    fill(gpu, SIZE, &wall.written[0][0], false, &lit(SIZE, |x, _| if x == 128 { -NEAR } else { -FAR }));
+    let shoe = |x| (66..=72).contains(&x);
+    let depth = lit(SIZE, |x, _| if shoe(x) { 1.0 - 0.5 / 0.97 } else { 0.5 });
+    fill(gpu, SIZE, &wall.read[0], false, &depth);
+    let motion: Vec<_> = (0..count).map(|i| f([if shoe((i % width) as u32) { 0.0 } else { 1.0 / width as f32 }, 0.0, 0.0, 0.0])).collect();
+    fill(gpu, SIZE, &wall.read[6], false, &motion);
+    fill(gpu, SIZE, &wall.read[18], true, &vec![[65535; 4]; count]);
+    let new = lit(SIZE, |x, _| if shoe(x) { 0.0 } else { 1.0 });
+    wall.draw(&new);
+    let half = wall.seen(HALF.1);
+    let [diffuse, ..] = wall.draw(&new);
+    (diffuse[16 * width + 64], [128, 132, 136].map(|x| half[8 * width + x / 2].to_bits()))
+}
+
+#[test]
+fn a_moving_shoe_and_an_uncovered_half_pixel_leave_no_dark_edge() {
+    let Some(gpu) = card() else { return };
+    let (road, half) = contacts(&gpu, ours(), 4);
+    println!("road {road}, half {half:?}");
+    assert!((road - 1.0).abs() < 0.01);
+    assert_eq!(&half[..2], &[65535, 65535]);
+    assert!(half[2] > 0 && half[2] < 65535);
+}
+
+/// Somebody stands or sits on the road and sways `sways` pixels a frame, less than what counts as moving by itself. `light`: how bright the road is in
+/// a frame, at a pixel. What the matte light of the road beside them is in each frame.
+fn beside_somebody(gpu: &Gpu, code: &[u8], sways: f32, frames: u32, light: impl Fn(u32, u32, u32) -> f32) -> Vec<Vec<f32>> {
+    let mut wall = Wall::new(gpu, code, 4, 0.0);
+    let width = SIZE[0] as usize;
+    let body = |x: u32| (66..=72).contains(&x);
+    fill(gpu, SIZE, &wall.read[0], false, &lit(SIZE, |x, _| if body(x) { 1.0 - 0.5 / 0.97 } else { 0.5 }));
+    (0..frames)
+        .map(|n| {
+            // To one side and back.
+            let by = if n % 2 == 0 { sways } else { -sways } / SIZE[0] as f32;
+            let moved: Vec<Texel> = (0..SIZE[1]).flat_map(|_| 0..SIZE[0]).map(|x| f([if body(x) { by } else { 0.0 }, 0.0, 0.0, 0.0])).collect();
+            fill(gpu, SIZE, &wall.read[6], false, &moved);
+            let [matte, ..] = wall.draw(&lit(SIZE, |x, y| light(n, x, y)));
+            let beside = (4..SIZE[1] as usize - 4).flat_map(|y| (44..96).filter(|x| !(62..=76).contains(x)).map(move |x| y * width + x));
+            beside.map(|at| matte[at]).collect()
+        })
+        .collect()
+}
+
+/// By how much it changes from frame to frame once the history is whole, as a share of the light, and how bright it is.
+fn flicker(all: &[Vec<f32>]) -> [f32; 2] {
+    let all = &all[60..];
+    let level = all.iter().flatten().sum::<f32>() / all.iter().flatten().count() as f32;
+    let steps: Vec<f32> = all.windows(2).flat_map(|w| w[0].iter().zip(&w[1]).map(|(a, b)| (a - b).abs())).collect();
+    [steps.iter().sum::<f32>() / steps.len() as f32 / level, level]
+}
+
+/// The grain, and in one patch of six light that a probe hit or missed by chance: more than twice as much, or less than half.
+fn strays(n: u32, x: u32, y: u32) -> f32 {
+    let chance = (grain_at(n ^ 0x5555, x, y) - 0.6) / 0.8 * 12.0;
+    grain_at(n, x, y) * if chance < 1.0 { 2.5 } else if chance < 2.0 { 0.4 } else { 1.0 }
+}
+
+#[test]
+fn the_grain_beside_somebody_who_hardly_moves_is_no_shadow_that_went() {
+    let Some(gpu) = card() else { return };
+    for (name, light) in [("grain", grain_at as fn(u32, u32, u32) -> f32), ("strays", strays)] {
+        let [still, sways] = [0.0, 1.0].map(|by| flicker(&beside_somebody(&gpu, ours(), by, 160, light)));
+        println!("{name}, beside somebody still: {still:.4?}, swaying: {sways:.4?}");
+        assert!(sways[0] < 0.02 && (sways[1] / still[1] - 1.0).abs() < 0.02, "{name}, still: {still:?}, swaying: {sways:?}");
+    }
+}
+
+/// What the frames after keep of a shade that somebody close by cast and that is gone, as a share.
+#[test]
+fn a_shade_that_went_beside_somebody_who_hardly_moves_goes_within_a_few_frames() {
+    let Some(gpu) = card() else { return };
+    let without = beside_somebody(&gpu, ours(), 1.0, 66, grain_at);
+    for (was, after, most) in [(0.35, 2, 0.35), (0.6, 8, 0.25)] {
+        let with = beside_somebody(&gpu, ours(), 1.0, 66, |n, x, y| grain_at(n, x, y) * if n < 50 { was } else { 1.0 });
+        let (without, with) = (&without[49 + after], &with[49 + after]);
+        let left = without.iter().zip(with).map(|(a, b)| a - b).sum::<f32>() / with.len() as f32 / (1.0 - was);
+        println!("a shade of {was}, {after} frames after: {left:.3}");
+        assert!(left < most, "a shade of {was}, {after} frames after: {left}");
     }
 }
 
@@ -462,7 +566,7 @@ fn a_vehicle_leaves_no_trail_of_shade_or_light() {
         for (times, left) in [0.6, 3.0].iter().zip(left_behind(&gpu, ours(), 4, 32.0, step, &[0.6, 3.0])) {
             println!("view {step}, light x{times}: {left:.3?}");
             for light in left {
-                assert!(light[1] < 0.07 && light[2] < 0.015 && light[3] < 0.008, "view {step}, light x{times}: {left:?}");
+                assert!(light[1] < 0.03 && light[2] < 0.015 && light[3] < 0.008, "view {step}, light x{times}: {left:?}");
             }
         }
     }
@@ -473,10 +577,7 @@ fn a_vehicle_leaves_no_trail_of_shade_or_light() {
 #[ignore = "needs the pack of the game's programs"]
 fn what_a_vehicle_leaves_beside_the_packs_own() {
     let Some(gpu) = card() else { return };
-    let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
-    let new = pack.program(LIGHT, super::Stage::Compute).unwrap().code;
-    let old = pack.alternate(LIGHT, super::Stage::Compute, &new).unwrap();
-    let mut all = vec![("title".to_owned(), old.to_vec(), 8), ("ours".to_owned(), ours().to_vec(), 4)];
+    let mut all = vec![("title".to_owned(), packed_light(), 8), ("ours".to_owned(), ours().to_vec(), 4)];
     for file in std::env::var("TEQUILA_LIGHT_PROGRAMS").unwrap_or_default().split(';').filter(|f| !f.is_empty()) {
         all.push((file.rsplit(['/', '\\']).next().unwrap().to_owned(), std::fs::read(file).unwrap(), 4));
     }
@@ -492,6 +593,7 @@ fn what_a_vehicle_leaves_beside_the_packs_own() {
         }
     }
     for (name, code, group) in &all {
+        println!("contact, {name}: {:?}", contacts(&gpu, code, *group));
         for step in [0.0, 3.0] {
             println!("flash, view {step}, {name}: {:.4?}", unrest(&gpu, code, *group, step));
         }

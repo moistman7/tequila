@@ -24,6 +24,7 @@ use super::bindings::{Bindings, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, 
 use super::desc::Stage;
 use super::fast::Map;
 use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, Source, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt};
+use super::{sampler_places, samplers};
 
 /// The words a root signature holds at most.
 pub const MOST_WORDS: u32 = 64;
@@ -299,13 +300,17 @@ fn flags(stages: &[(Stage, &Bindings)], inputs: bool) -> D3D12_ROOT_SIGNATURE_FL
 }
 
 fn static_samplers(b: &Bindings, seen: D3D12_SHADER_VISIBILITY) -> impl Iterator<Item = D3D12_STATIC_SAMPLER_DESC> + '_ {
+    static_samplers_with(b, seen, samplers::programs_finer())
+}
+
+fn static_samplers_with(b: &Bindings, seen: D3D12_SHADER_VISIBILITY, wide: bool) -> impl Iterator<Item = D3D12_STATIC_SAMPLER_DESC> + '_ {
     b.static_samplers.iter().zip(0..).map(move |(s, register)| D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(s.filter as i32),
         AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
         AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
         AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
         MipLODBias: s.lod_bias,
-        MaxAnisotropy: s.max_anisotropy,
+        MaxAnisotropy: sampler_places::texels(s, wide),
         ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
         BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
         MinLOD: s.min_lod,
@@ -654,6 +659,29 @@ pub(crate) mod tests {
             unsafe { device.CreateRootSignature::<ID3D12RootSignature>(0, &hit.bytes) }.unwrap();
         }
         assert_eq!(crate::d3d::tests::complaints(&device), Vec::<String>::new());
+    }
+
+    #[test]
+    fn surfaces_read_through_a_programs_own_sampler_get_16_texels() {
+        let mut data = full();
+        let plain = [0x15, 1, 1, 1, 0, 1, 1, 0, 0, 12f32.to_bits()];
+        let ground = [0x55, 1, 1, 1, 0, 4, 1, 0, 0, 12f32.to_bits()];
+        data.static_samplers = vec![plain, ground];
+        let b = data.read().unwrap();
+        let texels = |wide| static_samplers_with(&b, D3D12_SHADER_VISIBILITY_PIXEL, wide).map(|s| (s.Filter.0, s.MaxAnisotropy, s.MipLODBias, s.ShaderRegister)).collect::<Vec<_>>();
+        assert_eq!(texels(false), [(0x15, 1, 0.0, 0), (0x55, 4, 0.0, 1)]);
+        assert_eq!(texels(true), [(0x15, 1, 0.0, 0), (0x55, 16, 0.0, 1)]);
+        // What D3D12 reads back out of the finished bytes.
+        let made = build(&[(Stage::Pixel, &b)], false).unwrap();
+        let mut reader: Option<ID3D12VersionedRootSignatureDeserializer> = None;
+        // SAFETY: the bytes and the reader outlive the description read from them.
+        let read: Vec<_> = unsafe {
+            D3D12CreateVersionedRootSignatureDeserializer(made.bytes.as_ptr().cast(), made.bytes.len(), &<ID3D12VersionedRootSignatureDeserializer as windows::core::Interface>::IID, (&raw mut reader).cast()).unwrap();
+            let reader = reader.unwrap();
+            let desc = &(*reader.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1).unwrap()).Anonymous.Desc_1_1;
+            std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize).iter().map(|s| s.MaxAnisotropy).collect()
+        };
+        assert_eq!(read, [1, if samplers::programs_finer() { 16 } else { 4 }]);
     }
 
     #[test]

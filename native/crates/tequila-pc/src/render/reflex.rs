@@ -14,8 +14,9 @@
 //! always, `hold` always the hold, `0` nobody. The rules are those of Tequila's `crates/larp-gpu/src/reflex.rs`.
 //!
 //! Where NVIDIA's Streamline is set up ([`super::streamline`]) the mode, the sleeps and the markers go through it, which passes them on to the driver: its
-//! frame generation goes by them. At native DLSS 2x the hold can feed the card earlier, as in Classic. `LARP_PC_REFLEX_FG_FIX=0` restores the driver's
-//! sleep at 2x too. The driver itself is asked for nothing but what Streamline has no word for
+//! frame generation goes by them. At native DLSS 2x the hold can feed the card earlier, as in Classic. When the flip clock regularly holds frames
+//! the driver paces the ticks instead (`LARP_PC_REFLEX_FG_CAP=0` restores the old hold). `LARP_PC_REFLEX_FG_FIX=0` leaves all 2x ticks to the
+//! driver in auto mode. The driver itself is asked for nothing but what Streamline has no word for
 //! (the card's clocks without the mode; the mode left off behind Streamline while we hold the ticks of a game with generated pictures), and need not be
 //! there.
 //!
@@ -152,9 +153,15 @@ fn fg_fix() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_PC_REFLEX_FG_FIX").ok().as_deref().and_then(shared_by) != Some(false))
 }
 
-/// Classic's native 2x case (one generated picture). Keep the driver's pacing for multi-frame generation and proxies.
-fn driver_paces(each: u32, fix: bool, refused: bool, unlocked: impl FnOnce() -> bool) -> bool {
-    each != 1 || !fix || refused || unlocked()
+fn cap_holds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_REFLEX_FG_CAP")) && super::pace::capped()
+}
+
+/// With a binding flip cap, an idle GPU can coexist with several queued ticks.
+/// Keep slReflexSleep before input instead of disabling low latency behind Streamline.
+fn driver_paces(each: u32, fix: bool, refused: bool, capped: bool, unlocked: impl FnOnce() -> bool) -> bool {
+    each != 1 || !fix || refused || capped || unlocked()
 }
 
 /// Whether we hold the ticks. `each`: pictures generated to a frame; `useful`: what the hold says of itself with those; `refresh`: the screen holds the
@@ -283,7 +290,7 @@ fn meant() -> (u8, u32) {
     let least = least(mode != OFF, each, dlss);
     let streamline = super::streamline::active();
     let policy = holder();
-    let paced = streamline && dlss && driver_paces(each, fg_fix(), FG_REFUSED.load(Relaxed), super::generate::unlocked);
+    let paced = streamline && dlss && driver_paces(each, fg_fix(), FG_REFUSED.load(Relaxed), cap_holds(), super::generate::unlocked);
     // Streamline does not report refresh headroom for generated pictures. Don't infer it from the last ordinary frame.
     let refresh = if each == 0 {
         super::refresh::holds()
@@ -799,7 +806,7 @@ pub(super) mod tests {
         for mode in [ON, BOOST] {
             for each in 1..=3 {
                 for fix in [false, true] {
-                    let paced = driver_paces(each, fix, false, || false);
+                    let paced = driver_paces(each, fix, false, false, || false);
                     let own = own_hold(Holder::Auto, each, true, false, false, paced);
                     assert_eq!(own, fix && each == 1);
                     let given = mode | STREAMLINE | GENERATES | if own { OWN } else { 0 };
@@ -808,12 +815,27 @@ pub(super) mod tests {
                 }
             }
         }
-        assert!(driver_paces(1, true, false, || true), "proxy");
-        assert!(driver_paces(1, true, true, || false), "driver refused the hold");
+        assert!(driver_paces(1, true, false, false, || true), "proxy");
+        assert!(driver_paces(1, true, true, false, || false), "driver refused the hold");
         assert!(!own_hold(Holder::Auto, 1, true, true, false, false), "refresh holds the pictures");
         assert!(!own_hold(Holder::Auto, 1, true, false, true, false), "the hold gave up");
         assert!(!driver_sleeps(BOOST | STREAMLINE | GENERATES, Holder::Nobody));
         assert!(!driver_sleeps(BOOST | PAUSED, Holder::Driver));
+    }
+
+    #[test]
+    fn a_binding_cap_leaves_2x_ticks_to_reflex_without_an_output_limit() {
+        for mode in [ON, BOOST] {
+            for policy in [Holder::Auto, Holder::Hold, Holder::Driver, Holder::Nobody] {
+                let paced = driver_paces(1, true, false, true, || false);
+                let own = own_hold(policy, 1, true, false, false, paced);
+                assert_eq!(own, policy == Holder::Hold);
+                let given = mode | STREAMLINE | GENERATES | if own { OWN } else { 0 };
+                assert_eq!(through_streamline(given), (u32::from(mode), own));
+                assert_eq!(driver_sleeps(given, policy), matches!(policy, Holder::Auto | Holder::Driver));
+            }
+        }
+        assert_eq!(least_of((None, Limit::None), 33_333, 1, true), 0);
     }
 
     #[test]

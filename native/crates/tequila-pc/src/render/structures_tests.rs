@@ -1,5 +1,6 @@
 //! Structures from the engine's records to what rays hit in them: built, brought up to date, made smaller, traced, and the corners of what was
 //! hit looked up.
+use super::super::super::card::{Radeon, TEST_RADEON};
 use super::super::super::rays::{ALLOW_COMPACTION, ALLOW_UPDATE, Inputs, TOP};
 use super::super::super::records;
 use super::*;
@@ -268,6 +269,46 @@ fn a_structure_asked_for_twice_is_built_in_order() {
     s.d.quiet();
 }
 
+#[test]
+fn shared_packed_inputs_follow_refits_and_same_address_rebuilds() {
+    let Some(mut s) = Scene::new("rays-shared-packed") else { return };
+    let (plain, packed) = (HIGH + 0x100, HIGH + 0x404);
+    let g = s.geometry([53, 6], [3, 6], 0, packed, plain, 12);
+    let [(a, left), (b, right)] = std::array::from_fn(|_| s.record(ALLOW_UPDATE | 4, &[g], 0));
+    for frame in 0..4 {
+        // Refit moving vertices, then rebuild from different indices at the same
+        // address and refit again. Both the ray hit and the pool must follow.
+        let z = 3.0 + frame as f32;
+        let vertices = [corners(0.0, z), corners(0.0, z + 8.0)].concat();
+        s.d.write(plain, &vertices.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        let first = if frame < 2 { 0 } else { 3 };
+        s.d.write(packed, &[1, 1, 0, 0, 0, 0, 0, 1 << 7 | 2 << 14, first | (first + 1) << 16, first + 2]);
+        // SAFETY: two distinct destinations, sharing the test's input ranges.
+        unsafe {
+            if frame % 2 == 0 {
+                s.d.rec.unpack(&[left, right], &[a, b]);
+            } else {
+                s.d.rec.build(&[a, b], &[left, right], &[1, 1]);
+            }
+        }
+        s.top(&[(0.0, 1, left), (2.0, 2, right)]);
+        let expected = if frame < 2 { z } else { z + 8.0 };
+        assert_eq!(s.hits()[..3], [hit(10000, expected, 1, 0.0), hit(20000, expected, 1, 0.0), MISS]);
+        s.d.rec.end();
+    }
+    let c = &s.d.r.rays.counts;
+    let sharing = crate::render::rays::rt_opt();
+    assert_eq!(c.unpacked.load(Relaxed), if sharing { 4 } else { 8 });
+    assert_eq!(c.indices_reused.each_ref().map(|n| n.load(Relaxed)), if sharing { [2, 2] } else { [0, 0] });
+    assert_eq!(c.repeated_files.load(Relaxed), 2);
+    assert_eq!(c.updated.load(Relaxed), 4);
+    if crate::render::recorder::structures::beside_on() {
+        assert_eq!(c.copied.load(Relaxed), 72 * if sharing { 4 } else { 8 });
+    }
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
 /// A burst: hundreds of structures in a call, some brought up to date and some new, with room for all of them kept from the frame before.
 #[test]
 fn a_burst_of_builds_is_what_was_asked_for_every_frame() {
@@ -350,10 +391,103 @@ fn rays_hit_what_the_engine_described() {
 /// The same with the care AMD's driver wants, which changes nothing of what is hit.
 #[test]
 fn rays_hit_what_the_engine_described_on_a_card_of_amds() {
-    use super::super::super::card::{Radeon, TEST_RADEON};
-    let before = TEST_RADEON.replace(Some(Radeon::Rdna2));
-    rays_hit_what_was_described("rays-rdna2");
-    TEST_RADEON.set(before);
+    for (kind, pack_name) in [(Radeon::Rdna2, "rays-rdna2"), (Radeon::Rdna3, "rays-rdna3"), (Radeon::Later, "rays-rdna4")] {
+        let _card = OnCard::new(Some(kind));
+        rays_hit_what_was_described(pack_name);
+    }
+}
+
+/// The renderers made on this thread meanwhile think they draw with this card.
+struct OnCard(Option<Radeon>);
+
+impl OnCard {
+    fn new(kind: Option<Radeon>) -> OnCard {
+        OnCard(TEST_RADEON.replace(kind))
+    }
+}
+
+impl Drop for OnCard {
+    fn drop(&mut self) {
+        TEST_RADEON.set(self.0);
+    }
+}
+
+/// VK's #4149 and #4322: making the structures of the game's files smaller of its own accord lost RTX 50 cards. Here nobody does. They are built out of
+/// their geometry, even if their record allows a smaller copy no size of one is asked for, and without a size the engine makes none.
+#[test]
+fn structures_of_the_games_files_are_never_made_smaller() {
+    let Some(mut s) = Scene::new("rays-files") else { return };
+    let plain = HIGH + 0x100;
+    s.d.write(plain, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    s.d.write(SIZES, &[77, 78, 77, 78]);
+    let one = s.geometry([0, 6], [0, 3], 0, 0, plain, 12);
+    let (of_file, own) = (s.size_object(SIZES), s.size_object(SIZES + 8));
+    let (a, a_at) = s.record(ALLOW_COMPACTION | 4, &[one], of_file);
+    let (b, b_at) = s.record(ALLOW_COMPACTION | 4, &[one], own);
+    // SAFETY: records of the test's.
+    unsafe {
+        s.d.rec.unpack(&[a_at], &[a]);
+        s.d.rec.build(&[b], &[b_at], &[0]);
+    }
+    s.top(&[(0.0, 1, a_at), (2.0, 2, b_at)]);
+    assert_eq!(s.hits()[..3], [hit(10000, 5.0, 1, 0.0), hit(20000, 5.0, 1, 0.0), MISS]);
+    let sizes = s.d.memory(SIZES, 4);
+    assert_eq!(sizes[..2], [77, 78], "nobody wrote a size for the file's");
+    assert!(sizes[2] > 0x40 && sizes[3] == 0, "the engine's own has one: {sizes:?}");
+    let c = &s.d.r.rays.counts;
+    assert_eq!([&c.of_files, &c.built, &c.made_small].map(|c| c.load(Relaxed)), [1, 2, 0]);
+    assert!([a_at, b_at].iter().all(|&at| s.d.r.rays.at(at).is_some_and(|(_, built)| built.is_some_and(|b| !b.small))));
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+/// VK's #3699: on every Radeon a structure of instances is built anew even if an update is asked for, and what it is made of is built before it although
+/// nothing was sent in between: the last instance is there as the first is. (Others may update; that is what the first case is for.)
+#[test]
+fn instances_are_built_anew_on_a_radeon_and_behind_what_they_name() {
+    for (kind, pack_name) in [(None, "rays-tops"), (Some(Radeon::Rdna2), "rays-tops2"), (Some(Radeon::Rdna3), "rays-tops3"), (Some(Radeon::Later), "rays-tops4")] {
+        let _card = OnCard::new(kind);
+        let Some(mut s) = Scene::new(pack_name) else { return };
+        assert_eq!(s.d.r.rays.at_once().is_some(), kind == Some(Radeon::Rdna2), "{kind:?}: only RX 6000 cards take few builds at a time");
+        // More than one group of builds where they are counted off by four.
+        const MANY: usize = 7;
+        let place = |i: usize| HIGH + 0x1000 + 48 * i as u64;
+        let mut all = Vec::new();
+        for i in 0..MANY {
+            let g = s.geometry([0, 6], [0, 3], 0, 0, place(i), 12);
+            all.push(s.record(ALLOW_UPDATE | 4, &[g], 0));
+        }
+        let (records, to): (Vec<usize>, Vec<u64>) = all.into_iter().unzip();
+        for (i, &at) in to.iter().enumerate() {
+            let mut words = [1.0, 0.0, 0.0, 2.0 * i as f32, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_bits).to_vec();
+            words.extend([i as u32 | 0xff << 24, 0, at as u32, (at >> 32) as u32]);
+            s.d.write(INSTANCES + 64 * i as u64, &words);
+        }
+        let (tops, top) = s.record_of(Inputs::new(TOP, ALLOW_UPDATE | 8, MANY as u32, INSTANCES), 0);
+        for frame in 0..3u32 {
+            let z = 3.0 + frame as f32;
+            for i in 0..MANY {
+                s.d.write(place(i), &corners(0.0, z + i as f32).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+            }
+            let again = u8::from(frame != 0);
+            // SAFETY: records of the test's.
+            unsafe {
+                s.d.rec.build(&records, &to, &[again; MANY]);
+                s.d.rec.build(&[tops], &[top], &[again]);
+            }
+            if crate::render::recorder::structures::beside_on() {
+                let waits: Vec<Vec<bool>> = s.d.rec.apart.iter().map(|group| group.iter().map(|b| b.updates()).collect()).collect();
+                assert_eq!(waits, [vec![frame != 0; MANY], vec![frame != 0 && kind.is_none()]], "{kind:?}, frame {frame}");
+            }
+            s.show(top);
+            let mut want: Vec<Hit> = (0..MANY).map(|i| hit(10000 * i as u32, z + i as f32, 1, 0.0)).collect();
+            want.push(MISS);
+            assert_eq!(s.hits(), want, "{kind:?}, frame {frame}");
+            s.d.rec.end();
+        }
+        s.d.rec.segment();
+        s.d.quiet();
+    }
 }
 
 fn rays_hit_what_was_described(pack_name: &str) {

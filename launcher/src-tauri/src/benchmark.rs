@@ -14,6 +14,9 @@ use crate::{Reply, process, reply};
 
 const FOLDER: &str = "benchmark";
 const PLUGIN: &str = "VIrage.asi";
+/// Where VIrage writes, seen from the folder of its `.asi`. It takes only a relative `VIRAGE_OUTPUT`: an absolute one
+/// is ignored, and the results go here all the same.
+const OUTPUT: &str = r"VIrage\results";
 /// The results a series leaves, the one that says most first.
 const RESULTS: [&str; 2] = ["series_summary.txt", "run_01.txt"];
 /// How deep below `results` a series may lie.
@@ -33,8 +36,23 @@ fn available(dir: &Path) -> bool {
     dir.join(FOLDER).join(PLUGIN).is_file()
 }
 
+/// [`OUTPUT`] below the launcher's folder.
 fn results_dir(dir: &Path) -> PathBuf {
+    dir.join(FOLDER).join("VIrage").join("results")
+}
+
+/// The folder the launcher named up to 0.8.2-rc3. Results may still lie there.
+fn old_results_dir(dir: &Path) -> PathBuf {
     dir.join(FOLDER).join("results")
+}
+
+/// The folder the Results button opens: VIrage's own, or the old one while only that one has a result.
+fn shown_results_dir(dir: &Path) -> Result<PathBuf> {
+    let old = old_results_dir(dir);
+    if newest(&results_dir(dir), DEPTH).is_none() && newest(&old, DEPTH).is_some() {
+        return Ok(old);
+    }
+    make_results_dir(dir)
 }
 
 fn make_results_dir(dir: &Path) -> Result<PathBuf> {
@@ -63,20 +81,20 @@ fn prepare_in(child: &mut Command, dir: &Path, root: &Path, native: bool) -> Res
             mods.display()
         );
     }
-    let results = make_results_dir(dir)?;
+    make_results_dir(dir)?;
     // Both engines look in this folder before `mods`. Only this child gets it: a normal start never sees the benchmark.
     // Keep job-system hooks active so VIrage measures real game performance rather than disabling our CPU hooks.
     child
         .env("LARP_MODS_DIR", &folder)
         .env("LARP_MODS_KEEP_JOB_HOOKS", "1")
         .env_remove("LARP_NO_MODS")
-        .env("VIRAGE_OUTPUT", results)
+        .env("VIRAGE_OUTPUT", OUTPUT)
         .env(
             "VIRAGE_LABEL",
             if native {
-                "tequila-0.7-native"
+                concat!("tequila-", env!("CARGO_PKG_VERSION"), "-native")
             } else {
-                "tequila-0.7-classic"
+                concat!("tequila-", env!("CARGO_PKG_VERSION"), "-classic")
             },
         );
     Ok(())
@@ -150,7 +168,10 @@ fn snippet(text: &str) -> Option<String> {
 }
 
 fn latest(dir: &Path) -> Option<String> {
-    let (_, _, path) = newest(&results_dir(dir), DEPTH)?;
+    let (_, _, path) = [results_dir(dir), old_results_dir(dir)]
+        .iter()
+        .filter_map(|results| newest(results, DEPTH))
+        .max()?;
     let text = fs::read(&path)
         .ok()
         .and_then(|bytes| snippet(&String::from_utf8_lossy(&bytes)));
@@ -171,7 +192,7 @@ pub fn open_benchmark_results() -> Reply<()> {
             "The benchmark is missing: {}",
             dir.join(FOLDER).join(PLUGIN).display()
         );
-        let results = make_results_dir(&dir)?;
+        let results = shown_results_dir(&dir)?;
         let explorer = std::env::var_os("WINDIR")
             .map(PathBuf::from)
             .context("The Windows folder could not be located")?
@@ -210,7 +231,7 @@ mod tests {
 
     #[test]
     fn a_benchmark_start_loads_the_plugin_in_both_engines() {
-        for (native, label) in [(true, "tequila-0.7-native"), (false, "tequila-0.7-classic")] {
+        for (native, engine) in [(true, "native"), (false, "classic")] {
             let dir = with_plugin();
             let mut child = Command::new("tequila.exe");
             child.env("LARP_NO_MODS", "1");
@@ -221,11 +242,13 @@ mod tests {
             );
             assert_eq!(env(&child, "LARP_MODS_KEEP_JOB_HOOKS"), Some(Some(OsStr::new("1"))));
             assert_eq!(env(&child, "LARP_NO_MODS"), Some(None));
-            assert_eq!(
-                env(&child, "VIRAGE_OUTPUT"),
-                Some(Some(results_dir(dir.path()).as_os_str()))
-            );
-            assert_eq!(env(&child, "VIRAGE_LABEL"), Some(Some(OsStr::new(label))));
+            // VIrage ignores an absolute folder, and resolves a relative one against its own.
+            let output = Path::new(env(&child, "VIRAGE_OUTPUT").unwrap().unwrap());
+            assert!(output.is_relative());
+            #[cfg(windows)]
+            assert_eq!(dir.path().join(FOLDER).join(output), results_dir(dir.path()));
+            let label = format!("tequila-{}-{engine}", env!("CARGO_PKG_VERSION"));
+            assert_eq!(env(&child, "VIRAGE_LABEL"), Some(Some(OsStr::new(&label))));
             assert!(results_dir(dir.path()).is_dir());
         }
     }
@@ -269,6 +292,34 @@ mod tests {
         write("new", "series_summary.txt", "Series\n\n  avg   71 fps\n", 5);
         write("new", "run_01.csv", "newer, but no summary", 0);
         assert_eq!(latest(dir.path()).as_deref(), Some("avg 71 fps"));
+    }
+
+    #[test]
+    fn the_results_button_opens_virages_own_folder() {
+        let dir = with_plugin();
+        let virage = dir.path().join(FOLDER).join("VIrage").join("results");
+        // Before the first run there is nothing to show, and the folder is made.
+        assert_eq!(shown_results_dir(dir.path()).unwrap(), virage);
+        assert!(virage.is_dir());
+        assert!(!old_results_dir(dir.path()).exists());
+    }
+
+    #[test]
+    fn older_results_are_shown_only_while_virages_folder_has_none() {
+        let dir = with_plugin();
+        let write = |results: PathBuf, text: &str| {
+            let series = results.join("series");
+            fs::create_dir_all(&series).unwrap();
+            fs::write(series.join("series_summary.txt"), text).unwrap();
+        };
+        // An empty old folder, as earlier launchers left it, is not shown.
+        fs::create_dir_all(old_results_dir(dir.path())).unwrap();
+        assert_eq!(shown_results_dir(dir.path()).unwrap(), results_dir(dir.path()));
+        write(old_results_dir(dir.path()), "avg 40 fps");
+        assert_eq!(shown_results_dir(dir.path()).unwrap(), old_results_dir(dir.path()));
+        assert_eq!(latest(dir.path()).as_deref(), Some("avg 40 fps"));
+        write(results_dir(dir.path()), "avg 80 fps");
+        assert_eq!(shown_results_dir(dir.path()).unwrap(), results_dir(dir.path()));
     }
 
     #[test]

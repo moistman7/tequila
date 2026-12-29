@@ -176,11 +176,30 @@ fn the_page_gets_the_names_it_reads() {
         keys.sort();
         keys.join(" ")
     };
-    assert_eq!(keys(&json), "allOff dir envOff gameFolder mods");
+    assert_eq!(keys(&json), "allOff compatibility dir envOff gameFolder library mods");
     let row = &json["mods"][0];
     assert_eq!(
         keys(row),
         "enabled host isHost kind name path position problem size"
     );
     assert_eq!(keys(&row["problem"]), "code names");
+}
+
+#[test]
+fn separate_portable_folder_under_a_loose_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let loose=dir.path();
+    let root=loose.join("portable");
+    fs::create_dir(&root).unwrap();
+    fs::write(loose.join(larp_modman::GAME_EXE),b"download").unwrap();
+    assert!(install::check_writable(&root.join("mods")).is_err());
+    for name in ["tequila-portable.txt","tequila-launcher.exe","tequila.exe"] {
+        fs::write(root.join(name),b"test").unwrap();
+    }
+    assert!(install::check_writable(&root.join("mods")).is_ok());
+    fs::write(loose.join("shaders.rpf"),b"archive").unwrap();
+    assert!(install::check_writable(&root.join("mods")).is_err());
+    fs::remove_file(loose.join("shaders.rpf")).unwrap();
+    fs::write(root.join(larp_modman::GAME_EXE),b"game").unwrap();
+    assert!(install::check_writable(&root.join("mods")).is_err());
 }

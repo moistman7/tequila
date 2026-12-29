@@ -194,7 +194,7 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
         window::watched(base);
         files::install(base, &game.folder, &game.temporary, &game.storage)?;
         streams::install(base)?;
-        services::install(base, game)?;
+        services::install(base, game, own.story)?;
         memory::install(base)?;
         heap_check::install(base)?;
         heap_watch::install(base)?;

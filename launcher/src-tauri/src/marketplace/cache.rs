@@ -25,6 +25,8 @@ pub struct Index {
     pub mods: Vec<StoredMod>,
     /// The list that was not read yet.
     pub next: Option<String>,
+    /// When its last list was reached.
+    pub whole_at: Option<u64>,
     pub synced_at: Option<u64>,
     /// When it was last asked, whatever it answered.
     pub tried_at: Option<u64>,

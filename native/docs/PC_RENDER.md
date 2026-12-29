@@ -98,6 +98,11 @@ which stops as soon as the engine draws again: the graphics queue waits until su
 frame, the one between two shots too, and the frame behind it stood for 39.5 ms (`LARP_CARD_AWAKE=boost`: no pieces at all). `LARP_FRAME_CAP` (`off`, `auto`, a rate) limits what is shown, generated pictures counted, `LARP_UNFOCUSED_FPS` the
 engine's frames while another program is in front; both are off by themselves.
 
+After the player raises the frame rate the engine asks for the old length once more and then for nothing, so a game that went from 30 to 60 stayed at 30
+until something else made it ask (the map and the menus too). A request for the old limit's length within eight frames of the change is left out
+(`frames.rs`, `Changed`), as in Tequila; a film's 30 pictures a second are not. `LARP_FRAME_CAP` counts generated pictures only while some are shown: with 2x
+and a cap of 60 the map, which has none, was held to 30. `LARP_PC_MAP_FPS_FIX=0`: both as before.
+
 ## Memory
 
 `space.rs`. The engine has one address for processor and card, does arithmetic on it and stores it in views. So the card has the same space:
@@ -256,6 +261,26 @@ there before and back behind. The engine's formats 118, 119 and 120 are depth fo
 (The light classes depend on it: a program writes each block's class into a depth texture, and the lighting's draws test for "equal". Without the
 twin whole blocks of 128 pixels stayed dark.)
 
+The twins are made when it comes to that: before a barrier of the engine's that says shaders write the texture, or before a view of one draw for
+writing (`Textures::to_write`). A view for writing in a slot of the title's own is no reason. The title has one of nearly every texture from the
+start (1,011 of the 1,166 nothing was done with at boot), and most are never written: such a slot shows nothing until the twins are there, and
+`Views::twins_turned` writes it anew when they come or go. A barrier for shaders' writes names the twins and never the depth texture, which has no
+such layout; while there are none, nothing is said to the card.
+
+When the card's memory is short (`limit::Pressure::Tight`), twins that nobody was to write for 1,800 frames go, 128 MiB at a time, those first that
+wait longest. The texels lie in the depth texture between lists, so nothing is lost: when shaders are to write it again, there are new twins, which
+have the texels first and stay twice as long (up to sixteen times). A recorder that named them in a barrier holds them, and then they stay. What
+went waits for its frames like a texture that was given up, because lists on their way may have copies of the views.
+
+Nothing else goes by its age. That no list wrote a texture for long does not say that none reads it: programs find it by the number of its slot, and
+nobody hears of that. The engine also draws many things once and keeps them; one that came back empty would stay empty. But a texture the
+engine gave up can live on in a slot the title left as it was. When memory is short, slots that show one 600 frames after its own had passed are
+emptied.
+
+The log's line `textures:` has how many depth textures have twins, their MiB (`twins_mib`), how many were made again, refused and evicted, and what
+was given up and is held yet. `LARP_PC_LAZY_DEPTH_TWINS=0` makes the twins with their texture, as before; `LARP_PC_IDLE_TEX_EVICT=0` lets nothing go
+for want of memory.
+
 ### What the processor reads
 
 The game's code reads a few textures the card draws (the exposure, what lies under the crosshair, a map's tiles, the water's heights). Those it lays out in
@@ -347,9 +372,13 @@ an object there, when it closes a lock it wrote through, when its film player ha
 
 ## A limit for the card's memory
 
-By itself the renderer goes by what Windows gives the game of the card's memory, and keeps a part of that free (`SHORT`, `RESERVE`). `limit.rs` takes
+By itself the renderer goes by what Windows gives the game of the card's memory, and keeps a part of that free (`limit::margin`, `RESERVE`). `limit.rs` takes
 less than that as the whole: `LARP_CARD_BUDGET_MB`, or the menu's "Video memory limit" while the game runs. Everything that asks how much there is goes
 by it: whether a card counts as a small one (at the start only), when textures of the files are taken away, the figures, the log.
+
+A card of 6 GB counts as one with 5,632 MiB, though Windows gives about 5,150, and its margins are 512 MiB (768 with generated pictures) instead of 768
+and 1,024: the game needs 5.0 to 5.6 GiB there. That ends for 30 seconds when Windows puts some of ours away (`strayed.rs`), and while it gives less than
+5 GiB. The player's own limit still holds. `LARP_PC_VRAM_6GB_OPT=0`: as other cards.
 
 `LARP_RRB=1` (the menu's "Reverse ReBAR") is for a card that is too small for the textures of the files: when there is no more room, further heaps for
 them are made in the PC's memory, where the card reads them over the bus, instead of taking textures away. Only these textures go there: the card
@@ -448,6 +477,10 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   ("D3D Background Thread") go on for 0.28 s behind the game's back. So `finished.rs` writes down the names of those that were made in a program at this
   path (`finished-<number>.bin`, beside the blobs). It begins with the time Windows' file was made: if somebody empties the folder, as Windows
   offers when it tidies up, there is another file afterwards, and nothing counts as finished.
+  The file can also stay and lack some of what it is to have. A report of 12-28 (RTX 5080, everything prepared) had 36 draws that waited for 50 ms and
+  more of the driver's work, for pipelines from disk. The game counts those; six in one run, and the next step before play goes through all names once more.
+  What Windows has is loaded in a millisecond or two, what it lacks is made from its first half. That is done once for each of Windows' files, and the log
+  says when it did not help. Why Windows lacks them is not known.
 * **And Windows' file is not always at hand.** It is a database that every lookup of the driver's goes through. While the game runs the driver compiles some
   programs again by what it saw of them, and puts them in there; once a minute or so Windows works 4 MB of its journal into the file, which takes 60 to 90 ms on
   this PC's disk, and whoever looks for a program meanwhile waits that long (`D3DSCache.dll` holds a lock; seen in the stacks of the long frames of 12-23). In
@@ -473,8 +506,8 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   (The lists of the last minutes begin so that a version that does not know them passes over them. When there is too much of them, a start writes the
   file anew in the order they say.)
 * **Not all stay.** The driver has 0.3 to 0.5 MB of ordinary memory for a state, none of the card's. The engine's 84,000 are out of the question, and all
-  that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 8,192 on a PC with 32 GB and 16,384 on one with more
-  (`LARP_PC_RENDER_PIPELINES=<n>`): once a second
+  that was ever drawn with grows with every hour of play. So 4,096 stay at the most, 12,288 on a PC with 12 GB or more and 16,384 on one with
+  more than 32 (`LARP_PC_RENDER_PIPELINES=<n>`; with less than 1 GiB free it is 4,096 again): once a second
   (`Pipelines::turn`, the thread `pc-pipelines`) those nobody wanted for longest go, but none that a draw wanted within the last minute. When a
   draw wants one again it is made from disk, in two thousandths of a second. On a PC with more than 20 GB what a draw ever wanted stays altogether, and only
   what was made ahead goes (`LARP_COLD_PSO_EVICT=1`: that too). The driver does not give the memory back to Windows, but takes it for the
@@ -484,10 +517,14 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     of the two always sees the other. A draw that finds none asks for it behind the same lock the state is taken away under.
   * A list does not hold on to the states set in it. One that was taken away goes when the card is through with all lists begun before that
     (`Submission::through`).
-* **`src/often.bin`: what others drew with.** Names of 5,544 pipelines that Tequila's own drives through the map wanted, by the
+* **`src/often.bin`: what others drew with.** Names of 6,403 pipelines that Tequila's and Water's own drives through the map wanted, by the
   number of runs. They are compiled right behind this PC's own `drawn.bin`, and read from disk behind it at every start. A first start prepares 99,787
   forms instead of 96,022: those that fade outside the world's own passes were left to play before.
   `ahead::tests::what_was_drawn_with_is_written_down_for_others` writes the list anew.
+* **All compute programs** are made ahead on a PC with 12 GB or more, behind `drawn.bin` and before `often.bin`, those first that are often drawn with
+  (`ahead::rest_of_compute`). There are 2,682, and they take longest: on a drive of three minutes 119 of the 127 pipelines that draws stood still for and
+  no list had were of these. The first 3,072 pipelines come in any case, more only while 2 GiB of memory are free. When less is, the driver's own cache
+  files are taken out of the process' memory first (`trim::the_drivers`), and that is looked at again (`Programs::ahead`).
 * **`src/met.bin`: what others created.** The engine creates some pipelines in the middle of play that the list beside the pack does not have: in 98 on this PC
   the programs are known together (but for 3), and the state is another one (depth test, bias, blending, or the world's programs into one target). A draw
   wants such a one in the same frame, and it is a compile: 77 to 500 ms each in a player's log of 12-27, two in one second. So 118 of them from four
@@ -515,6 +552,17 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     runs below normal priority, on all of the processor's threads but two. The two share a page of memory: how many are done of how many, whether the game
     wants to begin, and at the end which files the driver and Windows have something of it in. If the game goes, the other one does, too, and one that
     gives no sign of life for two minutes before it has said how much there is to do is ended.
+  * **When the driver's compiler crashes** it takes that process with it (`broken.rs`). What is written by then stays. In the shared page each thread also
+    notes the name of what it compiles, and that outlives the process; so whoever started it starts another, which first makes what was in hand then,
+    one at a time. A pipeline it crashes on alone, too, goes on a list, `broken.txt` beside the blobs, with its name and programs, and the log says so. What is on the list
+    is not compiled, here or in play: what draws or computes with it is left out, as with one the driver refuses. The names are those of the
+    blobs and the list begins with the same card, driver and build of Direct3D, so with another driver or another program everything is tried again.
+    So that no PC stands still over such a program even once, the process looks at its own memory ten times a second (`filling.rs`). With 16 GB, or with
+    half of the PC's while less than an eighth of that is free (or Windows has less than 2 GB left to give), it ends itself with Windows' error for no memory.
+    That counts as a crash: what was in hand is made alone, and what takes as much again alone goes on the list. (4,000 pipelines on 14 threads: 1.2 GB at
+    the most, no more at the end than after the first thousand.) What is first compiled in play or beside it, after "Play now", has no such guard.
+    After 30 crashes, or three in a row that brought nothing, it is over, and the next start goes on there. Only an end by an error of
+    Windows' (0xc...) is a crash; one that was ended from outside is none.
   * How far it is goes by what is left to do and not by how many: a pipeline whose two programs the driver has just had takes it 3 ms, the first of a pair
     220 on average and one of the large programs of compute 15 seconds. The driver's time goes with the length of a program's code
     (`Pipelines::work`: so many milliseconds for each KiB, by kind), and what is expected this way was within 5 % of what it took.
@@ -614,6 +662,10 @@ Hence `sampler_places.rs`: the 27 samplers of the game's 27,649 programs are nam
 one order, and stay. **The list may only grow at its end.** A pipeline with a sampler that is not in it is not kept. And because somebody else may
 have been first, an overlay or a mod, one program is kept with the others (`places.bin`) that reads through all 27 and has to read what it should;
 if it does not, the kept pipelines are left alone in this run, and the log says why. That takes 5 ms.
+
+Five of the 27 are anisotropic, with 2 to 8 samples: 276 pixel programs read surfaces through them, the ground among them. They get 16 in the root
+signature, as the engine's own samplers do (`samplers.rs`). The four that makes have places behind the 27, whether they are used or not, so the places
+before them and `places.bin` stay good. Pipelines with them have other names, and one more preparation compiles those. `LARP_PC_STATIC_ANISO=0`: as the game has them.
 
 ## Structures for rays
 
@@ -760,6 +812,11 @@ draws a triangle into the next buffer of the window: the engine's picture, its i
 Then the window's present (`screen.rs`; the window itself is `system/window.rs`). The picture's
 buffers are ours, three of them. HDR is the player's setting and changes the buffers' format and the last step of the shader (`shaders/screen.hlsl`).
 
+**UI recomposition with Streamline.** Set `LARP_FG_UI_ALPHA=1` to try it with DLSS Frame Generation on an SDR screen. Native draws the interface's
+coverage into an R8 texture using the same coordinates as the final image, including radar scaling. Streamline receives the mask and the picture without
+the interface together. This can help keep subtitle edges stable over moving scenery. Text already drawn into the scene cannot be separated this way.
+The extra pass is off by default on Native Streamline. If the runtime rejects the option, Native retries the same multiplier without recomposition.
+
 With generated pictures, with neural rendering beside the engine's frame, with Ray Reconstruction (see below) and on cards with less than 10 GB the window has a queue of its own, which goes before the engine's
 (`LARP_PRESENT_QUEUE`; `0`: never, `1`: always). A present waits for all its queue was given earlier; on the engine's a generated picture would wait for a good part
 of the next frame. With Frame Warp alone it has none: the engine's queue would wait for it between two frames, 0.2 ms at 4K. Fences keep the order: the window's list comes after the engine's picture is finished, and the engine goes on with that picture after the list.
@@ -878,8 +935,10 @@ ordinary chain through DirectComposition with tearing disabled. The log records 
 What the player wants of the finished picture stands in `laid.rs`, and the same draw does it. `exposure` multiplies the light of the engine's picture, on a
 screen in HDR in nits, on another one with a gamma of 2.2; the interface and the panels stay as they are. `hud_scale` and `hud_placement` are for the radar: the
 lower left corner of the interface's picture (a fifth of its width, a quarter of its height) is laid down larger, smaller or further left than the rest.
+On a picture wider than 16:9 the game's slider for its Safe Zone (Settings > Display) goes on past its own 93 % until the interface is as wide as 16:9, 2560 of 5120 pixels; the world keeps the whole width (`engine/hud_width.rs`). In such a zone that corner begins at the edge of the zone, and is only as wide as the radar needs.
 A menu may have something in that corner, so this is done only while the engine draws into the texture its radar has for itself. On a picture wider than
-the interface, that lies in the middle in its own shape. At 3840x2160 the engine would draw it into the picture; ours
+the interface, that lies in the middle in its own shape. (An interface laid out for the whole picture has no other edge to go to: `hud_placement` does nothing
+then, and the menus say so or leave it out.) At 3840x2160 the engine would draw it into the picture; ours
 has it keep the picture of its own there too (`engine/budget.rs`; `LARP_UI_PLANE_4K=0`: it does not, and neither option does anything).
 
 F10 **Native** previews the following controls live and saves them in `settings.ini`. Drag a slider or use Left and Right. Down resets a slider,
@@ -1135,11 +1194,12 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
 | `LARP_PC_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
 | `LARP_PC_RENDER_REST=<n>` | on so many threads what was left after "Play now" is compiled beside the game; `0` or unset: only when it is wanted, or at the next start |
+| `LARP_PC_STALE_CACHE_REPAIR=0` | the game does not look whether Windows lost finished pipelines, and none are gone through again because of it |
 | `LARP_PC_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
 | `LARP_PC_STARTUP_PRELOAD=0` | only what lists name is made ahead (`drawn.bin`, `often.bin`), as before `preload.rs` |
 | `LARP_PC_PRELOAD_ALL=1` | as many pipelines as there is memory for are made ahead, and stay; what is left when play begins goes on one by one |
 | `LARP_PC_PRELOAD_LIMIT=<n>` | the same for `n` altogether (`auto`: as without it) |
-| `LARP_PC_PRELOAD_WAIT=1` | the game begins when that is done, behind the window with "Play now" |
+| `LARP_PC_PRELOAD_WAIT=0` | the game begins at once. Without it, it begins when what is made ahead is there, at most 75 seconds later, behind the window with "Play now" |
 | `LARP_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `LARP_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
 | `LARP_RRB=1` | textures of the files that the card has no room for lie in the PC's memory |
@@ -1154,7 +1214,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_FSR_AUTO_EXPOSURE=0`, `LARP_FSR_PRE_EXPOSURE=<number>` | FSR has the engine's exposure alone; and this for what the picture was multiplied with (`fsr.rs`) |
 | `LARP_SWAP_BUFFERS=<2 to 4>` | buffers of the window (3) |
 | `LARP_XESS_ALLOW_TEARING=1` | pictures shown by Intel's library do not wait for the screen's refresh either |
-| `LARP_DRIVER_THREADS=0` | the threads the driver compiles with beside the game run wherever Windows puts them; otherwise they stay on the last core, with twelve processors or more (`driver.rs`) |
+| `LARP_DRIVER_THREADS=0`, `1` | By default the driver's `D3D Background` threads stay on all slower cores (E-cores) of an Intel that has two kinds of cores and at least four slower ones; elsewhere Windows schedules them. `0` leaves them to Windows everywhere. Set `1` to restore pinning to the two highest-numbered logical processors available to the process when at least twelve are allowed (`driver.rs`). |
 | `LARP_FRAME_GENERATOR=xess` (the option `frame_generator`) | Intel makes the pictures between the engine's (`xefg.rs`): `libxess_fg.dll` and `libxell.dll` from `LARP_XESS_PATH` or the folder `xess` beside the program. The window's buffers are Intel's then, which shows the pictures at even steps itself; Reflex and Frame Warp rest, Intel's latency library is at work in their place. One picture to a frame, up to three on Intel's cards. Switched while the game runs |
 | `LARP_PRESENT_UNLOCKED=0` | the thread that shows generated pictures keeps the window's lock during a present ("Long frames") |
 | `LARP_CARD_BUSY=driver` | NVIDIA's driver is asked once a second how busy the card is, whether anybody sees it or not; otherwise the figure is our own clock's (`work.rs`) |
@@ -1166,6 +1226,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_DEFER_VIEWS=1` | force six-frame descriptor heap rotation. `0` disables it. By default Native checks for `wine_get_version` in `ntdll.dll` once and enables rotation on Wine and Proton. |
 | `LARP_ULTRAWIDE=1` | the size of the picture, the camera's angle and the size of the interface come from `ultrawide\uw-options.ini` beside the program, made at the first such start (`engine/wide.rs`). A `resolution` the engine does not list comes before it. `0`: at such a size the interface keeps 16:9 in the middle instead of taking the whole width |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
+| `LARP_PC_SPACE_BURST_STOCK=0` | a card of more than 8 GB gives its empty buffer heaps back, and makes none ahead, as soon as its caches have to go; otherwise it keeps that stock until less than 256 MiB are left |
 | `LARP_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver |
 | `LARP_UPLOAD_HEAPS_OPT_IN=0` | a Windows before 11 24H2 is not asked for heaps of the card's that the processor writes |
 | `LARP_VSYNC=1` | every present waits for the screen's refresh, including generated pictures |
@@ -1177,6 +1238,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PANEL_CORNER` | the corner of F9's panels: `top-left`, `top-right`, `bottom-left`, `bottom-right` |
 | `LARP_PANEL_SMALL_DETAIL=0` | the strip without the frame time, the 1% low and the RAM |
 | `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=0` | Slanted surfaces use 16 samples by default, including trilinear samplers. Set `LARP_ANISO_ALL=0` to restrict this to anisotropic samplers or `LARP_ANISO_16=0` to use the engine's settings. |
+| `LARP_PC_STATIC_ANISO=0` | the anisotropic samplers in programs (ground and other surfaces) keep the engine's 2 to 8 samples instead of 16. They keep them too where `LARP_ANISO` is not 16 |
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 60 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_OVERLAP=0` | Ray Reconstruction and what follows it in a frame run on the engine's queue, not beside the next frame; `says`: the log has all that stands in the way |
@@ -1187,6 +1249,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_MESH_TRIM=0` | mesh programs hand on what no pixel program reads ("Outputs that nothing reads"); `all`: also those of which the card holds eight and more leave it out |
 | `LARP_MESH_PACK=0` | mesh programs hand on values of 16 bits in 32 |
 | `LARP_NATIVE_MESHES=0` | the title's mesh programs as translated, none of those written anew (`shaders/native`) |
+| `LARP_PC_MESH_2EE0=1` | opts back into the embedded `2ee026ab4e20bbd5` mesh override (off by default to avoid local light/shadow flickering) |
 | `LARP_PC_RENDER_NAMES=1` | pipelines carry the names of their programs, for a profiler of the card's maker |
 | `LARP_T4_P78_BUILDS=1` | structures for rays are built beside the graphics queue, not in the engine's order on it |
 | `LARP_PC_RENDER_TIMES=1`, `=2` | the card's clock (`LARP_CARD_TIMES=1`: the first) |
@@ -1201,7 +1264,9 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_JOB_LOOK=0` | the engine's workers sleep at once when there is no work; so it is by itself while a mod is loaded |
 | `LARP_PC_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LARP_SHADER_REPLACE=0`, `LARP_SHADER_REPLACE_SKIP=<hash>,..`, `LARP_STEADY_SHADOW_EDGES=0` | the title's own programs run in the place of Tequila's: all, these, or the four of the edge of the sun's shadow (`theirs.rs`; the pack's form 82). What is then missing is compiled before play. A folder as `LARP_SHADER_REPLACE` changes nothing |
-| `LARP_STEADY_INDIRECT_LIGHT=0` | light from other surfaces keeps as few frames as the title does, by the pack's own program (`renewed.rs`), and flashes in soft spots on small things. Steady Indirect Light in the launcher |
+| `LARP_RDNA2_BENT_CONES=0` | Radeon RX 6000 with ray tracing: the pack's own program for the bent cones runs instead of the one that keeps a negative tilt (`renewed.rs`) |
+| `LARP_RDNA2_NIGHT_SHADOWS=0` | Radeon RX 6000 with ray tracing: the pack's own upscaled pixel pass runs instead of the dark-shadow exposure compensation (`pack/night.rs`) |
+| `LARP_STEADY_INDIRECT_LIGHT=1` | opts into the updated indirect light program (`renewed.rs`) to reduce flashing soft spots on small surfaces. Off by default from 0.8.1; Steady Indirect Light in the launcher |
 | `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |
 | `LARP_PC_RENDER_EXACT_WAITS=0` | every wait the engine asks for is one for everything |
 | `LARP_PAIRED_GROUPS=0` | a group of the card does one of the engine's everywhere |
@@ -1271,8 +1336,18 @@ went, and the camera; all of those are the engine's, found by the formats of its
 (`Ray Reconstruction: a picture without it`), and DLSS makes that picture alone. Where DLSS's own feature is not there the last clean picture stands for one or
 a few such pictures (`LARP_RR_HOLD_FRAMES`, 8 at the most; 0: none), and those of a menu are only made large evenly. On a card with 10 GiB or more that feature is made
 beside Ray Reconstruction's when there is room (`LARP_RR_PREWARM_SR=0`: not; `LARP_DLSS_KEEP_SR=1` or `0`: it always stays, or never). It can be switched while the game runs. The engine's own filters of mirrored light stay on with it, as in
-Tequila; `LARP_TITLE_DENOISERS=reflections` leaves them out from the start, `0` their histories too. How far mirrored light went is copied behind one of
-the engine's programs (`rr_hit.rs`); without it (`LARP_RR_HIT_DISTANCE=0`) every surface is told 64 m.
+Tequila; `LARP_TITLE_DENOISERS=reflections` leaves them out from the start, `0` their histories too. Native captures visible water and the signed reflection distances on the GPU
+(`rr_reflections.rs`). Set `LARP_RR_WATER=0` to omit water or `LARP_RR_GPU_DISTANCE=0` to use the older distance copy (`rr_hit.rs`).
+`LARP_RR_HIT_DISTANCE=0` disables both distance captures.
+
+Consecutive RR pictures with matching cameras can supply `GBuffer.SpecularMvec`. Set `LARP_RR_SPECULAR_MOTION=0` to disable this guide.
+`LARP_PC_RR_MOTION_OPT=0` keeps camera reprojection and skips object tracking and its GPU buffers. With tracking enabled, opaque reflection
+hits use the nearest instance of the same BLAS within four metres. The low 24 bits of InstanceID can break an exact distance tie only after
+two consecutive unambiguous matches, and only when one tied candidate has that nonzero ID. The visibility mask never counts.
+A missing hit buffer skips the search and pairing passes while the current instance list still becomes history. Each matched instance
+stores three rows of the relative transform minus identity, with the camera offset included (48 bytes).
+With Max Ray Tracing an endless sample of what is mirrored counts as none everywhere (`LARP_RR_RAW_FINITE=0`: not where no ray was traced, as before;
+packed, it was a white dot that nothing behind it could tell from light).
 
 What DLSS, FSR and XeSS read is a copy without texels that are no numbers (`dlss_inputs.rs`; `LARP_DLSS_SANITIZE`, `LARP_DLSS_SANITIZE_FILL`,
 `LARP_UPSCALER_SANITIZE`), and DLSS gets the engine's masks (`LARP_DLSS_BIAS_MASK`, `LARP_DLSS_MASK_COMBINE`). Features are made on a thread as soon as the
@@ -1298,6 +1373,12 @@ and in `LARP_LATEWARP_PATH`. If it is missing or fails, and always in the first 
 `LARP_FRAME_WARP_...`, for trying: `WITH_FG=0` (not with generated pictures), `FG_FIELD=0` (DLSS is not told), `EDGE_PAD=<0 to 256>`, `ORBIT` and `PITCH` (the
 camera behind a person moves as it turns), `INPUT_DELAY_MS`, `TRACE=1` (every turn in the log). The log says `Frame Warp: turns the pictures now` at the
 first one, and with the figures how many there were and how it stands. Nobody has yet seen the game run with it.
+
+## Full-detail reflections
+
+The engine traces reflections in water, on glass and on solid things on half the grid, except at Ultra. `full_reflections` (or `LARP_FULL_REFLECTIONS=1`;
+off by default) takes the three switches for it from the qualities low, medium and high, before the engine runs (`engine/ultra.rs`), so it counts from the
+next start. Nothing else of Ultra comes with it and no program changes. With Max Ray Tracing the whole grid is there already.
 
 ## Raw rays for Ray Reconstruction
 

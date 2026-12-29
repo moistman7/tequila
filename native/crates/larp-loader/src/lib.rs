@@ -63,7 +63,7 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{Thread, dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
-pub use tls::{taken_for_own_program, title_tls_index};
+pub use tls::{native_tls_slot_getter, taken_for_own_program, title_tls_index};
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{

@@ -171,6 +171,8 @@ pub fn variable_for(key: &str, kept: &str) -> Option<(&'static str, &'static str
 
 /// At the start (`darner run`): each row's kept value as its variable, unless the environment
 /// already sets it.
+// (Darner's start calls it; here `base::begin::rows` and `base::at_once` hand the rows on.)
+#[allow(dead_code)]
 pub fn lighting_choices(settings: &Path) {
     for (key, var) in VARIABLES {
         if std::env::var_os(var).is_some() {

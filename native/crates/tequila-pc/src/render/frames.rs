@@ -21,7 +21,57 @@ static IN_THE_WORLD: AtomicBool = AtomicBool::new(false);
 
 /// At most so many frames a second from here on; none: as many as the engine likes.
 pub fn limit(most: Option<u32>) {
-    MOST.store(most.unwrap_or(0), Relaxed);
+    let before = MOST.swap(most.unwrap_or(0), Relaxed);
+    if before != most.unwrap_or(0) {
+        let mut changed = CHANGED.lock().unwrap_or_else(PoisonError::into_inner);
+        *changed = most.map(|to| Changed::to(to, before, *changed, now()));
+    }
+}
+
+/// `LARP_PC_MAP_FPS_FIX=0`: a frame rate that was raised stays at the old one until the engine asks again, and `LARP_FRAME_CAP` counts generated pictures
+/// where there are none (the map, the menus).
+pub(super) fn map_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::pace::on("LARP_PC_MAP_FPS_FIX"))
+}
+
+/// The limit the engine itself begins with.
+const ENGINES: u32 = 30;
+/// So many frames after a change the engine may still ask for the length of before. (Players' logs have it up to the fourth.)
+const STALE_FOR: u64 = 8;
+
+/// The player's limit was another one a moment ago. The engine reads its settings just before it takes the new ones, asks for frames as long as the old
+/// ones said, and not again until something else makes it: from 30 to 60 the game, its map and its menus stayed at 30. (Tequila's
+/// `crates/larp-gpu/src/frame.rs` leaves such a request out too.)
+#[derive(Clone, Copy)]
+struct Changed {
+    before: u32,
+    now: u32,
+    until: u64,
+}
+
+static CHANGED: Mutex<Option<Changed>> = Mutex::new(None);
+
+impl Changed {
+    /// From `before` (nought: the engine's own) to `to`. Who goes through 40 to 60 is there before the engine has asked for the last time for the 30 of
+    /// before: that one is still the one to look for.
+    fn to(to: u32, before: u32, last: Option<Changed>, frame: u64) -> Changed {
+        let before = if before == 0 { ENGINES } else { before };
+        let before = last.filter(|last| frame <= last.until).map_or(before, |last| last.before.min(before));
+        Changed { before, now: to, until: frame.saturating_add(STALE_FOR) }
+    }
+
+    /// Whether frames of `asked` are what the limit of before asked for. Any other length is the engine's own wish, a film of 30 pictures say.
+    fn is_stale(self, asked: Duration, frame: u64) -> bool {
+        let before = self.before;
+        // (Above 30 the engine asks for a sixtieth, and that is as short as the player likes anyway.)
+        frame <= self.until && before <= ENGINES && self.now > before && asked.abs_diff(Duration::from_secs(1) / before) <= Duration::from_micros(2)
+    }
+}
+
+/// Whether the engine asks for frames as long as the player no longer wants them.
+pub(super) fn stale(asked: Duration) -> bool {
+    map_fix() && CHANGED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|changed| changed.is_stale(asked, now()))
 }
 
 pub(crate) fn most() -> Option<u32> {
@@ -81,6 +131,9 @@ mod caps {
             })
         }))?;
         let refresh = (asked == Shown::Auto).then(|| {
+            if super::super::pace::opt2() {
+                return crate::system::window::handle().and_then(super::super::vblanks::cap_refresh);
+            }
             // (Windows is asked once a second: the window may be on another screen.)
             let mut known = REFRESH.lock().unwrap_or_else(PoisonError::into_inner);
             if known.is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(1)) {
@@ -88,7 +141,13 @@ mod caps {
             }
             known.and_then(|(_, refresh)| refresh)
         });
-        own(asked, refresh.flatten(), super::super::generate::wanted().unwrap_or(0))
+        own(asked, refresh.flatten(), each(super::super::generate::wanted().unwrap_or(0), map_fix(), || with_generated().is_some()))
+    }
+
+    /// How many generated pictures come with each of the engine's: none where nothing is generated although it is on. (On the map and in the menus 60
+    /// pictures were 30 frames, and nothing between them.)
+    pub(super) fn each(wanted: u32, fix: bool, generates: impl FnOnce() -> bool) -> u32 {
+        if wanted > 0 && fix && !generates() { 0 } else { wanted }
     }
 
     /// `LARP_UNFOCUSED_FPS`: so many while another program's window is in front.
@@ -139,12 +198,20 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// A frame is over; `draws`: all since the start.
 pub(super) fn ends(draws: u64) {
+    crate::mods::late_plugins::refresh();
     let of_it = draws.saturating_sub(DRAWN.swap(draws, Relaxed));
     if of_it >= WORLD {
         IN_THE_WORLD.store(true, Relaxed);
         WORLD_SINCE.get_or_init(|| {
             let now = Instant::now();
             loading("first world frame");
+            #[cfg(windows)]
+            if std::env::var("TEQUILA_FMP_V7_WORLD").as_deref() == Ok("loading") {
+                // SAFETY: Windows serializes environment access. Signal only
+                // our process. SixM resumes on its own script thread.
+                unsafe { std::env::set_var("TEQUILA_FMP_V7_WORLD", "drawn") };
+                tracing::info!("FasterMP V7: first world frame signalled to adapter");
+            }
             super::objects::report_loading();
             now
         });
@@ -596,6 +663,30 @@ mod tests {
     }
 
     #[test]
+    fn the_old_limits_length_is_stale_for_some_frames_after_a_higher_one() {
+        let us = Duration::from_micros;
+        let changed = |before, to| Changed::to(to, before, None, 100);
+        // As in players' logs: 30 to 40 and 20 to 30, each asked for once more; and from the engine's own 30.
+        assert!(changed(30, 40).is_stale(us(33_333), 103) && changed(20, 30).is_stale(us(50_000), 103) && changed(0, 120).is_stale(us(33_333), 108));
+        assert!(!changed(30, 40).is_stale(us(33_333), 109), "a film later on");
+        // A film right after 60 became 120, or another length than before.
+        assert!(!changed(60, 120).is_stale(us(33_333), 101) && !changed(30, 60).is_stale(us(50_000), 101));
+        // What the engine asks for as ever, and a lower limit.
+        assert!(!changed(30, 60).is_stale(us(16_667), 101) && !changed(30, 20).is_stale(us(33_333), 101));
+        // 30, 40 and 60 one right after the other; and with time between them.
+        assert!(Changed::to(60, 40, Some(changed(30, 40)), 104).is_stale(us(33_333), 110));
+        assert!(!Changed::to(60, 40, Some(changed(30, 40)), 109).is_stale(us(33_333), 110));
+    }
+
+    #[test]
+    fn a_cap_of_all_pictures_is_the_engines_where_none_is_generated() {
+        use caps::{Shown::Fixed, each, own};
+        let frames = |wanted, fix, generates| own(Fixed(60_000), None, each(wanted, fix, || generates));
+        assert_eq!([frames(1, true, true), frames(1, true, false), frames(1, false, false)], [Some(30), Some(60), Some(30)]);
+        assert_eq!(own(Fixed(60_000), None, each(0, true, || unreachable!())), Some(60));
+    }
+
+    #[test]
     fn the_world_is_a_frame_of_many_draws() {
         for draws in [300, 900, 1899] {
             ends(draws);
@@ -606,6 +697,8 @@ mod tests {
         assert!(world_drawn());
         limit(Some(75));
         assert_eq!(most(), Some(75));
+        // (It was the engine's own 30 until now.)
+        assert_eq!((stale(Duration::from_micros(33_333)), stale(Duration::from_micros(16_667))), (map_fix(), false));
         use caps::{Shown::*, asks, own};
         assert_eq!([asks(""), asks(" off "), asks("AUTO"), asks("117.5"), asks("5"), asks("NaN"), asks("fast")], [Ok(None), Ok(None), Ok(Some(Auto)), Ok(Some(Fixed(117_500))), Err(()), Err(()), Err(())]);
         assert_eq!([own(Fixed(120_000), None, 1), own(Fixed(117_500), None, 1), own(Fixed(60_000), None, 0)], [Some(60), Some(58), Some(60)]);
@@ -613,6 +706,6 @@ mod tests {
         let screen = Some(Duration::from_secs_f64(1.0 / 144.0));
         assert_eq!([own(Auto, screen, 0), own(Auto, screen, 1), own(Auto, None, 1)], [Some(138), Some(69), None]);
         limit(None);
-        assert_eq!(most(), None);
+        assert_eq!((most(), stale(Duration::from_micros(33_333))), (None, false));
     }
 }

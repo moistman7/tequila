@@ -10,6 +10,9 @@
 //! ([`Signals`]): the write is a signal, the wait a wait, and either may come first. The memory follows when the card has come that far,
 //! which a thread sees to ([`Submission::work`]): the engine's processor looks at some, and at the words of the batches.
 //! `LARP_PC_SUBMIT_REUSE_WAIT=0` registers a new queue wait on every CPU wake and polling timeout.
+//! `LARP_PC_SUBMIT_DEFER_FENCES=0` polls the end fence on the submitting thread even for dependencies only the follower needs.
+//! `LARP_PC_QUEUE_COALESCE=0` restores per-list copy lookahead, waits even for dependencies already ordered on
+//! this queue, and sharing a pending compute signal only when there were no intervening orders.
 //! `LARP_PC_SUBMIT_OPT=0`: among others, words whose places in the table of known ones collide are looked up under the lock, and memory
 //! follows the fences under the lock whoever writes a word needs. What lists kept for the card is dropped under the lock whoever begins one needs, what
 //! they touched under their queue's, and who begins a frame is woken under the one of what is to land.
@@ -349,8 +352,12 @@ struct Going {
     batch: Batch,
     /// Graphics copies that run ahead have their own signal, separate from the engine's batch.
     ahead: Batch,
+    /// Independent copies at the tail of an engine list, at most until sent().
+    copies: Vec<(Open, commands::Command)>,
     signalled: u64,
-    /// No orders since the previous compute batch. Also check for a wait
+    /// Last successful GPU wait or word signal on this physical queue. Never a CPU completion.
+    ordered: Option<(u64, u64)>,
+    /// No GPU work since the previous compute batch. Also check for a wait
     /// inserted by alone(), which holds end instead of this queue's going.
     idle_since: Option<u64>,
     /// The signal of the queue beside this one behind builds that no list here has waited for yet (0: there are none).
@@ -466,7 +473,10 @@ pub(crate) struct Submission {
     overlaps: overlap::Counts,
     dispatch_type: D3D12_COMMAND_LIST_TYPE,
     signals: Signals,
+    coalesce: bool,
+    across_lists: bool,
     options: Options,
+    defer_fences: bool,
     pub(crate) counts: Counts,
 }
 
@@ -507,6 +517,7 @@ impl Submission {
         let pairs = Arc::default();
         overlap::has_queue(device, &last.queue, TwinLists(Arc::downgrade(&pairs)));
         let signals = Signals::new(device, last.done.clone())?;
+        let coalesce = super::dlss_inputs::says("LARP_PC_QUEUE_COALESCE");
         Ok(Submission {
             cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?, compute()?, compute()?, last],
             end: Mutex::default(),
@@ -521,7 +532,10 @@ impl Submission {
             ready: Default::default(),
             more: Default::default(),
             signals,
+            coalesce,
+            across_lists: coalesce && super::dlss_inputs::says("LARP_PC_SUBMIT_COALESCE"),
             options: Options::new(),
+            defer_fences: super::dlss_inputs::says("LARP_PC_SUBMIT_DEFER_FENCES"),
             counts: Counts::default(),
         })
     }
@@ -538,13 +552,18 @@ impl Submission {
         let mut touched = TOUCHED.take();
         let mut orders = orders.into_iter();
         let mut g = lock(&card.going);
-        if !orders.as_slice().is_empty() {
-            // Even a wait or write with no lists needs its own completion point.
+        // Only examine an idle compute queue. Notes land on the CPU and a wait
+        // decides below whether it needs a new completion point.
+        if g.idle_since.is_some() && orders.as_slice().iter().any(|o| !self.coalesce || !matches!(o, Order::Wait { .. } | Order::Note { .. })) {
             g.idle_since = None;
         }
         // (The list that was given up last: builds that read what it was to write are given up with it.)
         let mut without = 0;
         let mut prepared = 0;
+        let count = orders.len();
+        if !g.copies.is_empty() {
+            self.extend_copies(&mut g, &mut orders, &mut prepared, &mut touched, true);
+        }
         while let Some(order) = orders.next() {
             match order {
                 Order::Run(mut open) => {
@@ -583,7 +602,10 @@ impl Submission {
                                 }
                             }
                             if which == 0 && g.end && self.goes_ahead(&mut g, &open) {
-                                self.runs_ahead(&mut g, open, list, &mut orders, &mut prepared, &mut touched);
+                                self.flush(0, &mut g);
+                                g.copies.push((open, list));
+                                let first = orders.len() + 1 == count;
+                                self.extend_copies(&mut g, &mut orders, &mut prepared, &mut touched, first);
                                 continue;
                             }
                             self.keeps_apart(which, &mut g, &mut open);
@@ -616,7 +638,10 @@ impl Submission {
                     self.flush_engine(which, &mut g, 0);
                     labels::went("waits", which, address, value);
                     let also = (which == 0 && g.end).then_some(&self.cards[LAST].queue);
-                    self.signals.wait(&card.queue, also, address, value);
+                    let one = (self.coalesce && also.is_none()).then_some(&mut *g);
+                    if self.signals.wait(&card.queue, also, address, value, one) {
+                        g.idle_since = None;
+                    }
                 }
                 Order::Write { address, value } => {
                     if which == 0 {
@@ -645,7 +670,10 @@ impl Submission {
                             let _ = unsafe { last.Wait(&card.done, g.signalled) };
                             self.signals.write(last, address, value, 0);
                         } else {
-                            self.signals.write(&card.queue, address, value, self.ahead(&end));
+                            let sent = self.signals.write(&card.queue, address, value, self.dependency(&end));
+                            if self.coalesce {
+                                g.ordered = sent.then_some((address, value));
+                            }
                         }
                     }
                     drop(end);
@@ -810,25 +838,34 @@ impl Submission {
         alone && !open.traces && open.touch.as_deref().is_some_and(|t| t.may_go_ahead() && lock(&self.end).of.leaves_alone(t))
     }
 
-    /// So it runs on the engine's queue, behind what was in front of the end: the next frame may write that early on. The end's queue tells the processor
-    /// of both.
-    fn runs_ahead(&self, g: &mut Going, open: Open, list: commands::Command, orders: &mut std::vec::IntoIter<Order>, prepared: &mut usize, touched: &mut Touched) {
-        self.flush(0, g);
+    /// The engine can pass several lists to one runs() call. Only carry a group into
+    /// the next list if it spans the whole current list, from first order to last.
+    /// A failed check leaves the next order untouched and submits the prefix first.
+    fn extend_copies(&self, g: &mut Going, orders: &mut std::vec::IntoIter<Order>, prepared: &mut usize, touched: &mut Touched, first: bool) {
+        let mut copies = std::mem::take(&mut g.copies);
+        let limit = if self.signals.optimize { 8 } else { 2 };
+        while copies.len() < limit {
+            let previous = copies.iter().map(|(open, _)| open);
+            let Some(next) = self.adjacent_copy(g, previous, orders, prepared) else { break };
+            copies.push(next);
+        }
+        g.copies = copies;
+        if self.across_lists && first && orders.len() == 0 && g.copies.len() < limit
+            && g.copies.first().is_some_and(|(o, _)| o.marks.is_empty() && o.touch.as_deref().is_some_and(|t| t.is_all(false) && !t.bytes_written.is_empty()))
+        {
+            return;
+        }
+        self.send_copies(g, Some(touched));
+    }
+
+    /// Run on graphics before the end's queue, with one signal and wait for the group.
+    fn send_copies(&self, g: &mut Going, mut touched: Option<&mut Touched>) {
+        debug_assert!(g.end && g.group.is_empty() && !g.copies.is_empty());
         let card = &self.cards[0];
         g.signalled += 1;
         let n = g.signalled;
-        // Bound lookahead to orders already in hand. Check each new copy
-        // against the entire prefix before removing its execution boundary.
-        let mut group = [const { None }; 8];
-        group[0] = Some((open, list));
-        let limit = if self.signals.optimize { group.len() } else { 2 };
-        for i in 1..limit {
-            let previous = group[..i].iter().flatten().map(|(open, _)| open);
-            let Some(next) = self.adjacent_copy(g, previous, orders, prepared) else { break };
-            group[i] = Some(next);
-        }
-        for (mut open, list) in group.into_iter().flatten() {
-            if self.signals.optimize {
+        for (mut open, list) in g.copies.drain(..) {
+            if self.signals.optimize && let Some(touched) = &mut touched {
                 touched.extend(open.touch.take());
             }
             super::listing::ran(open.name, 0);
@@ -881,6 +918,12 @@ impl Submission {
     /// The signal behind the last end, if the card is not there yet.
     fn ahead(&self, end: &End) -> u64 {
         if end.n == 0 || self.cards[LAST].reached(end.n, self.options.fences) { 0 } else { end.n }
+    }
+
+    /// Only the follower needs this answer. It samples LAST after the engine queues on every pass.
+    /// Carry the actual dependency instead of polling the same fence under the end lock for every write.
+    fn dependency(&self, end: &End) -> u64 {
+        if self.defer_fences && self.options.fences { end.n } else { self.ahead(end) }
     }
 
     /// Whether the last end may still run while the queue `which` goes on.
@@ -973,6 +1016,9 @@ impl Submission {
         let mut g = lock(&self.cards[0].going);
         if !g.end {
             return;
+        }
+        if !g.copies.is_empty() {
+            self.send_copies(&mut g, None);
         }
         if g.led.is_some() {
             return self.rejoin(&mut g);
@@ -1083,6 +1129,9 @@ impl Submission {
     }
 
     fn flush(&self, which: usize, g: &mut Going) {
+        if !g.copies.is_empty() {
+            self.send_copies(g, None);
+        }
         if g.group.is_empty() {
             return;
         }
@@ -1124,17 +1173,21 @@ impl Submission {
         } else {
             {
                 let end = lock(&self.end);
-                landing.last = self.ahead(&end);
+                // Graphics also decides whether to wake the next frame early. Keep its live check.
+                landing.last = if which == 0 { self.ahead(&end) } else { self.dependency(&end) };
                 landing.soon = which == 0 && landing.last != 0 && overlap::runs_on() && end.of_last && end.of.is_apart();
                 if self.signals.optimize && (1..QUEUES).contains(&which) {
                     let wait = end.compute_wait[which];
-                    if g.idle_since.replace(wait) == Some(wait) && g.batch.ran.is_empty() && g.batch.notes.is_empty() {
+                    if g.idle_since.replace(wait) == Some(wait) && g.batch.ran.is_empty() && (self.coalesce || g.batch.notes.is_empty()) {
                         // Join only a still-pending landing under the same lock as
                         // land(). If it was already consumed, a fresh signal must
                         // wake the follower. Each CPU word keeps its own landing.
                         let mut queue = lock(&card.landing);
                         if queue.pending.back().is_some_and(|l| l.n == g.signalled) {
                             landing.n = g.signalled;
+                            if !g.batch.notes.is_empty() {
+                                landing.batch.notes = std::mem::take(&mut g.batch.notes);
+                            }
                             queue.pending.push_back(landing);
                             self.counts.shared_signals.fetch_add(1, Relaxed);
                             return;
@@ -1350,8 +1403,10 @@ impl Submission {
     /// Whoever wants a list may have these now.
     fn unused(&self, kind: usize, numbers: impl Iterator<Item = usize>) {
         lock(&self.free[kind]).extend(numbers);
-        *lock(&self.more.0) = true;
-        self.more.1.notify_one();
+        // One reset worker consumes the flag. Until it takes it, another wake has no work to do.
+        if !std::mem::replace(&mut *lock(&self.more.0), true) || !self.signals.optimize {
+            self.more.1.notify_one();
+        }
     }
 
     fn give_back(&self, pair: usize) {
@@ -1672,6 +1727,7 @@ struct Signals {
     opt2: bool,
     waits: AtomicU64,
     completed_waits: AtomicU64,
+    ordered_waits: AtomicU64,
     writes: AtomicU64,
     told: AtomicU64,
     /// Waits for words nobody was seen to write; writes of less than was there; words whose memory was gone.
@@ -1697,6 +1753,7 @@ impl Signals {
             opt2: *SUBMIT_OPT2,
             waits: AtomicU64::new(0),
             completed_waits: AtomicU64::new(0),
+            ordered_waits: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             told: AtomicU64::new(0),
             strange: AtomicU64::new(0),
@@ -1752,33 +1809,54 @@ impl Signals {
         Some((s.timeline.clone(), s.followed))
     }
 
-    fn write(&self, queue: &ID3D12CommandQueue, address: u64, value: u64, last: u64) {
+    fn write(&self, queue: &ID3D12CommandQueue, address: u64, value: u64, last: u64) -> bool {
         self.writes.fetch_add(1, Relaxed);
         let writer = Writer::Queue(queue.as_raw() as usize);
-        let Some((timeline, _)) = self.fence(address, Some((writer, value))) else { return };
+        let Some((timeline, _)) = self.fence(address, Some((writer, value))) else { return false };
         // SAFETY: a fence that lives as long as `self`.
-        let _ = unsafe { queue.Signal(&timeline.fence, value) };
+        let sent = unsafe { queue.Signal(&timeline.fence, value) }.is_ok();
         self.is_late(Late { address, value, timeline, by_card: true, last });
+        sent
     }
 
-    /// Keep the ExecuteCommandLists boundary even if the word is already
-    /// satisfied. A previously queued wait is no proof after a rewind.
-    fn wait(&self, queue: &ID3D12CommandQueue, also: Option<&ID3D12CommandQueue>, address: u64, value: u64) {
+    /// Whether a new completion point is needed. The caller always keeps the execution
+    /// boundary. Only a single physical queue can use its own prior ordering, and
+    /// only for a known, single GPU writer that has never rewound the word.
+    fn wait(&self, queue: &ID3D12CommandQueue, also: Option<&ID3D12CommandQueue>, address: u64, value: u64, mut one: Option<&mut Going>) -> bool {
         self.waits.fetch_add(1 + u64::from(also.is_some()), Relaxed);
         let mut known = None;
+        let mut needed = false;
         for q in [Some(queue), also].into_iter().flatten() {
-            let Some((timeline, followed)) = known.take().or_else(|| self.fence(address, None)) else { continue };
+            let Some((timeline, followed)) = known.take().or_else(|| self.fence(address, None)) else {
+                needed = true;
+                continue;
+            };
             let fence = &timeline.fence;
+            let stable = followed && !timeline.may_rewind.load(Acquire);
+            let gpu = matches!(timeline.first, Some(Writer::Queue(_)));
+            let prior = one.take().filter(|_| stable && gpu);
+            if prior.as_ref().and_then(|g| g.ordered).is_some_and(|(at, n)| at == address && n >= value) {
+                self.ordered_waits.fetch_add(1, Relaxed);
+                continue;
+            }
             // SAFETY: a plain query. Never count device removal as completion.
-            let complete = self.opt2 && followed && !timeline.may_rewind.load(Acquire) && {
+            let complete = self.opt2 && stable && {
                 let done = unsafe { fence.GetCompletedValue() };
                 done != u64::MAX && done >= value
             };
             if complete {
                 self.completed_waits.fetch_add(1, Relaxed);
+                // A new GPU dependency can be complete before look() has copied
+                // its word to memory. Don't attach it to an older landing that
+                // the follower may already be draining. CPU words are in place.
+                needed |= gpu;
             } else {
+                needed = true;
                 // SAFETY: a fence that lives as long as `self`, on the queues' device.
-                let _ = unsafe { q.Wait(fence, value) };
+                let sent = unsafe { q.Wait(fence, value) }.is_ok();
+                if let Some(g) = prior {
+                    g.ordered = sent.then_some((address, value));
+                }
             }
             if (self.optimize || self.opt2) && followed {
                 known = Some((timeline, true));
@@ -1798,6 +1876,7 @@ impl Signals {
                 self.is_late(Late { address, value, timeline, by_card: false, last: 0 });
             }
         }
+        needed
     }
 
     fn told(&self, address: u64, value: u64) {
@@ -1887,7 +1966,7 @@ impl Signals {
         let known = lock(&self.all).len();
         format!(
             "{known} words between the queues: {} waits, {} writes of the card's, {} of the processor's; {} waits for one nobody was seen to write, {} \
-             writes of less than was there, {} words whose memory was gone; {} waits already complete",
+             writes of less than was there, {} words whose memory was gone; {} waits already complete; {} waits already ordered",
             n(&self.waits),
             n(&self.writes),
             n(&self.told),
@@ -1895,6 +1974,7 @@ impl Signals {
             n(&self.fell),
             n(&self.gone),
             n(&self.completed_waits),
+            n(&self.ordered_waits),
         )
     }
 }
@@ -1944,6 +2024,41 @@ mod tests {
     // Resolve the suite's super::super::testgpu through the exclusive fixture above.
     mod queues {
         include!("submit_tests.rs");
+
+        #[test]
+        fn copies_in_separate_lists_share_only_one_engine_call() {
+            let Some(b) = twins::bench() else { return };
+            let s = &b.s;
+            b.put(&[73, 0, 0, 0, 0, 0]);
+            lock(&s.cards[0].going).end = true;
+            let copy = |from: usize, to: usize| {
+                let Order::Run(mut o) = b.copy(false, from as u64, to as u64) else { unreachable!() };
+                let mut t = Box::<overlap::Touch>::default();
+                // SAFETY: separate buffers kept by the bench until the batch lands.
+                unsafe {
+                    t.bytes(b.places[from].GetGPUVirtualAddress(), 4, false);
+                    t.bytes(b.places[to].GetGPUVirtualAddress(), 4, true);
+                }
+                o.touch = Some(t);
+                s.go(0, vec![Order::Run(o)]);
+            };
+            copy(0, 1);
+            copy(0, 2);
+            copy(1, 3); // Depends on the first copy, even though the second is independent.
+            s.sent(0);
+            copy(0, 4);
+            s.sent(0);
+            copy(0, 5);
+            let done = Arc::<Word>::default();
+            s.signal(0, &done, 1);
+            b.until("the end and its copies", || done.now() == 1);
+            let combined = u64::from(s.across_lists);
+            assert_eq!(s.counts.coalesced.load(Relaxed), combined);
+            assert_eq!(s.counts.calls[0].load(Relaxed), 5 - combined);
+            assert_eq!(lock(&s.cards[0].going).signalled, 5 - combined);
+            assert_eq!(b.has(6), [73; 6]);
+            b.quiet();
+        }
 
         mod twins {
             use super::*;
@@ -2015,6 +2130,65 @@ mod tests {
                     let _ = unsafe { self.0.Signal(3) };
                     overlap::is_ready(false);
                 }
+            }
+
+            #[test]
+            fn ordered_waits_and_notes_share_a_pending_compute_signal() {
+                let Some(b) = bench() else { return };
+                let s = &b.s;
+                let gate = Gate::new(&b, &[(0, 1)]);
+                let source = AtomicU64::new(0);
+                let address = source.as_ptr() as u64;
+                let note = AtomicU64::new(0);
+                let done: [Arc<Word>; 3] = Default::default();
+                s.go(0, vec![Order::Write { address, value: 7 }, Order::Wait { address, value: 7 }]);
+                s.go(1, vec![Order::Wait { address, value: 7 }]);
+                s.signal(1, &done[0], 1);
+                s.go(1, vec![Order::Wait { address, value: 6 }, Order::Note { address: note.as_ptr() as u64, value: 23 }]);
+                s.signal(1, &done[1], 2);
+                s.go(1, vec![Order::Wait { address, value: 8 }]);
+                s.signal(1, &done[2], 3);
+                s.land();
+                let held = (done.each_ref().map(|w| w.now()), note.load(Acquire));
+                gate.pass(1);
+                b.until("the first two batches", || done[1].now() == 2);
+                let first = (done.each_ref().map(|w| w.now()), note.load(Acquire));
+                s.go(0, vec![Order::Write { address, value: 8 }]);
+                b.until("the stronger wait", || done[2].now() == 3);
+                assert_eq!(held, ([0; 3], 0));
+                assert_eq!(first, ([1, 2, 0], 23));
+                assert_eq!(source.load(Acquire), 8);
+                assert_eq!(s.signals.ordered_waits.load(Relaxed), 2 * u64::from(s.coalesce));
+                let shared = u64::from(s.coalesce && s.signals.optimize);
+                assert_eq!(s.counts.shared_signals.load(Relaxed), shared);
+                assert_eq!(s.counts.signals.load(Relaxed), 3 - shared);
+                b.quiet();
+            }
+
+            #[test]
+            fn a_completed_cpu_wait_can_share_but_an_external_queue_wait_cannot() {
+                let Some(b) = bench() else { return };
+                let s = &b.s;
+                let cpu = AtomicU64::new(1);
+                let address = cpu.as_ptr() as u64;
+                s.told(address, 1);
+                let done: [Arc<Word>; 3] = Default::default();
+                let first = Gate::new(&b, &[(1, 1)]);
+                s.signal(1, &done[0], 1);
+                s.go(1, vec![Order::Wait { address, value: 1 }]);
+                s.signal(1, &done[1], 2);
+                // As in alone(), a wait can be added without taking this queue's going.
+                let next = Gate::new(&b, &[(1, 1)]);
+                lock(&s.end).compute_wait[1] += 1;
+                s.signal(1, &done[2], 3);
+                first.pass(1);
+                b.until("the idle batch", || done[1].now() == 2);
+                let before = done[2].now();
+                next.pass(1);
+                b.until("the external wait", || done[2].now() == 3);
+                assert_eq!(before, 0);
+                assert_eq!(s.counts.shared_signals.load(Relaxed), u64::from(s.coalesce && s.signals.optimize && s.signals.opt2));
+                b.quiet();
             }
 
             fn read(b: &Bench, compute: bool, from: &ID3D12Resource, to: &Tex) -> Open {
@@ -2476,15 +2650,20 @@ fn a_pending_rewind_keeps_waits_even_while_the_completed_value_is_high() {
     signals.write(&gpu.queue, address, 5, 0);
     gpu.run(|_| {});
     signals.look(None);
-    signals.wait(&gpu.queue, None, address, 5);
+    signals.wait(&gpu.queue, None, address, 5, None);
     assert_eq!(signals.completed_waits.load(Relaxed), 1);
     // SAFETY: both fences live until the queue has drained.
     unsafe { gpu.queue.Wait(&gate, 1) }.unwrap();
     signals.write(&gpu.queue, address, 1, 0);
-    signals.wait(&gpu.queue, None, address, 1);
+    // The queue had previously ordered 5. A pending rewind invalidates that
+    // proof just as it invalidates the completed value.
+    let mut g = Going { ordered: Some((address, 5)), ..Default::default() };
+    let needed = signals.wait(&gpu.queue, None, address, 1, Some(&mut g));
     unsafe { gate.Signal(1) }.unwrap();
     gpu.run(|_| {});
     signals.look(None);
+    assert!(needed);
+    assert_eq!(signals.ordered_waits.load(Relaxed), 0);
     assert_eq!(word.load(Acquire), 1);
     assert_eq!(signals.completed_waits.load(Relaxed), 1);
     assert_eq!(signals.fell.load(Relaxed), 1);
@@ -2507,7 +2686,7 @@ fn both_queues_wait_for_the_same_known_writer() {
         let address = word.as_ptr() as u64;
         signals.told(address, 1);
         let done = [fence(), fence()];
-        signals.wait(&gpu.queue, Some(&other), address, 2);
+        signals.wait(&gpu.queue, Some(&other), address, 2, None);
         for (queue, end) in [&gpu.queue, &other].into_iter().zip(&done) {
             // SAFETY: both fences stay live until the queues pass their waits.
             unsafe { queue.Signal(end, 1) }.unwrap();
@@ -2576,7 +2755,7 @@ fn memory_follows_in_order_and_what_is_not_through_stays() {
         signals.write(&gpu.queue, 8, 1, 0);
         // SAFETY: a queue of the same device, which this holds up until its word is told of.
         let other: ID3D12CommandQueue = unsafe { gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap();
-        signals.wait(&other, None, at[2], 2);
+        signals.wait(&other, None, at[2], 2, None);
         gpu.run(|_| {});
         signals.look(None);
         assert_eq!(has(), [7, 0, 0, 0]);

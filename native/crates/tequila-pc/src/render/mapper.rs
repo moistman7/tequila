@@ -44,6 +44,14 @@ pub(super) struct Bytes {
     pub(super) len: u64,
 }
 
+/// Both ranges use the same offset in the same staging and destination buffers.
+/// Never bridge a gap, even one byte of it may belong to the GPU.
+fn joined(a: u64, len: u64, b: u64, bytes: u64) -> Option<(u64, u64)> {
+    let end = a.checked_add(len)?;
+    let other = b.checked_add(bytes)?;
+    (a <= other && b <= end).then(|| (a.min(b), end.max(other) - a.min(b)))
+}
+
 struct CopyList {
     value: u64,
     memory: ID3D12CommandAllocator,
@@ -169,6 +177,7 @@ pub(crate) struct Mapper {
     some: Condvar,
     /// (One batch after the other, and the fence's values go up.)
     telling: Mutex<Scratch>,
+    space_opt: bool,
     ranges: bool,
     reuse: bool,
     shared_refs: bool,
@@ -301,6 +310,7 @@ impl Mapper {
             pending: Mutex::new(Pending { batch: Batch::default(), value: 1, asleep: false, wanted: false }),
             some: Condvar::new(),
             telling: Mutex::default(),
+            space_opt: enabled("LARP_PC_SPACE_OPT"),
             works: AtomicBool::new(false),
             ranges: enabled("LARP_PC_MAP_RANGES"),
             reuse: enabled("LARP_PC_MAP_SCRATCH"),
@@ -360,7 +370,42 @@ impl Mapper {
         }
     }
 
-    /// Only merge adjacent writes to the same pair. Even a one-byte gap may contain a GPU result.
+    /// Resolve and retain the entire request before taking pending. No queue can
+    /// observe a prefix if a later window or heap fails to resolve.
+    pub(super) fn map_groups<'a, R: Iterator<Item = Row>>(
+        &self,
+        count: usize,
+        groups: impl Iterator<Item = Result<(&'a ID3D12Resource, &'a ID3D12Heap, R), String>>,
+    ) -> Result<(), String> {
+        let mut sources = Vec::with_capacity(count);
+        let mut rows = Vec::with_capacity(count);
+        for group in groups {
+            let (buffer, heap, group) = group?;
+            let first = sources.len();
+            for row in group {
+                if !self.shared_refs || sources.len() == first {
+                    sources.push((buffer.clone(), Some(heap.clone())));
+                }
+                rows.push((sources.len() - 1, row));
+            }
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut p = self.pending();
+        let base = p.batch.sources.len();
+        p.batch.sources.append(&mut sources);
+        p.batch.rows.extend(rows.iter().map(|&(index, row)| (base + index, row)));
+        let asleep = std::mem::take(&mut p.asleep);
+        drop(p);
+        self.asked.fetch_add(rows.len() as u64, Relaxed);
+        if asleep {
+            self.some.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Coalesce only consecutive requests for the same pair in this pending batch.
     pub(super) fn copy(&self, copies: impl IntoIterator<Item = Bytes>) {
         let mut copies = copies.into_iter().filter(|c| c.len != 0).peekable();
         if copies.peek().is_none() {
@@ -368,10 +413,19 @@ impl Mapper {
         }
         let mut p = self.pending();
         for c in copies {
-            match p.batch.copies.last_mut() {
-                Some(last) if last.to == c.to && last.from == c.from && last.at + last.len == c.at => last.len += c.len,
-                _ => p.batch.copies.push(c),
+            if let Some(last) = p.batch.copies.last_mut()
+                && last.to == c.to && last.from == c.from
+            {
+                if last.at + last.len == c.at {
+                    last.len += c.len;
+                    continue;
+                }
+                if self.space_opt && let Some(range) = joined(last.at, last.len, c.at, c.len) {
+                    (last.at, last.len) = range;
+                    continue;
+                }
             }
+            p.batch.copies.push(c);
         }
         let asleep = std::mem::take(&mut p.asleep);
         drop(p);
@@ -649,9 +703,9 @@ impl Mapper {
             line.push_str(&format!("; {} copies to the card with {} MiB", n(&self.copied), n(&self.copied_bytes) >> 20));
         }
         format!(
-            "{line}; ranges={} scratch={} release_after_unlock={} range_batches={} avoided_entries={} range_fallbacks={} lock_max_us={} submit_max_us={} repeated_waits_avoided={}",
+            "{line}; ranges={} scratch={} release_after_unlock={} range_batches={} avoided_entries={} range_fallbacks={} lock_max_us={} submit_max_us={} repeated_waits_avoided={} space_opt={}",
             self.ranges, self.reuse, self.release_after_unlock, n(&self.row_batches), n(&self.tiles_saved), n(&self.retries),
-            self.lock_us.swap(0, Relaxed), self.submit_us.swap(0, Relaxed), n(&self.repeated)
+            self.lock_us.swap(0, Relaxed), self.submit_us.swap(0, Relaxed), n(&self.repeated), self.space_opt
         )
     }
 }
@@ -792,6 +846,27 @@ pub(super) mod tests {
         let told = [(1, vec![row(12, 0, 1), row(14, 0, 1), row(17, 0, 2)]), (0, vec![row(10, 0, 2), row(15, 5, 2)]), (2, vec![row(13, 5, 1)])];
         assert_eq!(calls(&asked), told);
         assert!(calls(&[]).is_empty());
+    }
+
+    #[test]
+    fn staged_copies_join_only_exact_unions_in_the_same_batch() {
+        assert_eq!(joined(20, 8, 12, 8), Some((12, 16)));
+        assert_eq!(joined(20, 8, 21, 1), Some((20, 8)));
+        assert_eq!(joined(20, 8, 25, 7), Some((20, 12)));
+        assert_eq!(joined(20, 8, 11, 8), None);
+        assert_eq!(joined(20, 8, 29, 8), None);
+        let Some(gpu) = Gpu::get() else { return };
+        let m = Mapper::new(&gpu.device).unwrap();
+        let buffer = || super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 64, D3D12_RESOURCE_FLAG_NONE);
+        let (from, to, other) = (buffer(), buffer(), buffer());
+        gpu.write_buffer(&from, 0, &[9; 64]);
+        gpu.write_buffer(&to, 0, &[1; 64]);
+        let copy = |at, len| Bytes { from: from.clone(), to: to.clone(), at, len };
+        m.copy([copy(8, 4), copy(4, 6), copy(5, 1), copy(13, 2), Bytes { to: other.clone(), ..copy(13, 2) }]);
+        assert_eq!(m.pending().batch.copies.len(), if m.space_opt { 3 } else { 5 });
+        assert_eq!(gpu.read_buffer(&to, 3, 13), [1, 9, 9, 9, 9, 9, 9, 9, 9, 1, 9, 9, 1]);
+        assert_eq!(gpu.read_buffer(&other, 13, 2), [9; 2]);
+        assert_eq!(m.copied_bytes.load(Relaxed), if m.space_opt { 12 } else { 15 });
     }
 
     #[test]
@@ -960,6 +1035,18 @@ pub(super) mod tests {
         m.settle();
         assert_eq!([16, 17, 18, 24, 25].map(seen), [0, 5, 0, 0, 0]);
         assert_eq!(m.retries.load(Relaxed), u64::from(m.ranges));
+        // A nonempty pending batch shifts the groups' source indices. Later
+        // groups still win over earlier rows and the preceding null mapping.
+        m.map(&buffer, None, &[row(24, 0, 2)]);
+        let groups = [[row(24, 0, 1), row(25, 1, 1)], [row(24, 9, 1), row(26, 8, 1)]];
+        m.map_groups(4, groups.into_iter().map(|rows| Ok((&buffer, &heap, rows.into_iter())))).unwrap();
+        {
+            let p = m.pending();
+            let indices: Vec<_> = p.batch.rows.iter().map(|r| r.0).collect();
+            assert_eq!(indices, if m.shared_refs { [0, 1, 1, 2, 2] } else { [0, 1, 2, 3, 4] });
+        }
+        m.settle();
+        assert_eq!([24, 25, 26].map(seen), [5, 2, 4]);
         // A thread that does nothing else takes it there soon.
         let worker = m.clone();
         let worker = std::thread::spawn(move || worker.work());

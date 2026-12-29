@@ -281,7 +281,27 @@ struct KnownLight {
     index: u32,
     at: [f32; 3],
     radius: f32,
-    power: f32,
+    power: [f32; 3],
+    cone: [f32; 4],
+    inv_width: f32,
+}
+
+impl KnownLight {
+    fn unchanged(&self, next: &Self, moved: f32) -> bool {
+        // Steering can sweep a beam across an entire wall without moving
+        // its emitter. Measure the change at the end of the beam in metres.
+        let delta: [f32; 3] = std::array::from_fn(|i| self.cone[i] - next.cone[i]);
+        let sweep = dot(delta, delta) * self.radius.max(next.radius).powi(2);
+        moved <= STILL_LIGHT_MOVE
+            && sweep <= STILL_LIGHT_MOVE * STILL_LIGHT_MOVE
+            && self.cone[3] == next.cone[3]
+            && self.inv_width == next.inv_width
+            && self
+                .power
+                .iter()
+                .zip(next.power)
+                .all(|(&a, b)| (a - b).abs() <= STILL_LIGHT_POWER * a.max(b))
+    }
 }
 
 #[derive(Default)]
@@ -303,7 +323,9 @@ impl LightBook {
                 index: index as u32,
                 at: std::array::from_fn(|axis| (f64::from(light.pos_radius[axis]) + from_anchor[axis]) as f32),
                 radius: light.pos_radius[3],
-                power: (r + g + b) * intensity,
+                power: [r, g, b].map(|v| v * intensity),
+                cone: light.dir_cos_outer,
+                inv_width: light.basis_inv_width[3],
             }
         }));
         self.next.sort_unstable_by_key(|light| (light.id, light.index));
@@ -337,8 +359,7 @@ impl LightBook {
                     self.remap[was.index as usize] = is.index;
                     self.is_new[is.index as usize] = false;
                 }
-                let dimmed = (is.power - was.power).abs() > STILL_LIGHT_POWER * was.power.max(is.power);
-                if moved <= STILL_LIGHT_MOVE && !dimmed {
+                if was.unchanged(&is, moved) {
                     continue;
                 }
             }
@@ -545,7 +566,13 @@ impl History {
                 meta.flags |= ALL_DISTURBED;
             }
         } else {
-            self.book = LightBook::default();
+            // No upload means there is no sphere list for the GPU to read.
+            // Drop GI history on the transition to no lights, once only.
+            if !self.book.known.is_empty() {
+                meta.prev_serial = 0;
+                meta.prev_cells_serial = 0;
+                self.book = LightBook::default();
+            }
         }
         if split {
             meta.flags |= 2;
@@ -587,6 +614,38 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headlight_motion_and_colour_invalidate_gi_without_losing_the_light_id() {
+        let mut book = LightBook::default();
+        let mut lamp = PcLightRecord {
+            pos_radius: [1., 2., 3., 40.],
+            dir_cos_outer: [0., 0., -1., 0.9],
+            rgb_intensity: [1., 0.5, 0.25, 10.],
+            meta: [2, 0, 17, 255],
+            ..Default::default()
+        };
+        let other = PcLightRecord {
+            meta: [2, 0, 31, 255],
+            ..lamp
+        };
+        book.follow(&[lamp, other], [0.; 3], false);
+        book.follow(&[other, lamp], [0.; 3], true);
+        assert_eq!(book.remap, [1, 0]);
+        assert!(book.disturbed.is_empty());
+        lamp.dir_cos_outer = [0.6, 0., -0.8, 0.9];
+        book.follow(&[other, lamp], [0.; 3], true);
+        assert_eq!(book.remap, [0, 1]);
+        assert!(!book.is_new[1]);
+        assert!(!book.disturbed.is_empty());
+        lamp.rgb_intensity.swap(0, 1);
+        book.follow(&[other, lamp], [0.; 3], true);
+        assert!(!book.disturbed.is_empty());
+        lamp.pos_radius[0] -= 1.;
+        book.follow(&[lamp], [1., 0., 0.], true);
+        assert_eq!(book.remap, [GONE, 0]);
+        assert_eq!(book.disturbed, [other.pos_radius]);
+    }
 
     #[test]
     fn reuse_uses_half_size_until_the_final_write_and_allocates_nothing_off() {

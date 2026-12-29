@@ -41,7 +41,7 @@ const WORTH: [u32; 54] = [
 const SECRET: std::ops::RangeInclusive<usize> = 46..=49;
 
 /// Darner's own texts, by language.
-static TEXTS: [(&str, &str); 9] = [
+static TEXTS: [(&str, &str); 10] = [
     ("en", include_str!("../../../locales/en.json")),
     ("cs", include_str!("../../../locales/cs.json")),
     ("de", include_str!("../../../locales/de.json")),
@@ -51,6 +51,7 @@ static TEXTS: [(&str, &str); 9] = [
     ("pl", include_str!("../../../locales/pl.json")),
     ("pt", include_str!("../../../locales/pt-BR.json")),
     ("ru", include_str!("../../../locales/ru.json")),
+    ("vi", include_str!("../../../locales/vi.json")),
 ];
 
 /// Other programs that say it when one is got. (Tequila's list.)
@@ -154,6 +155,8 @@ pub(crate) fn tell_of_steps() {
 }
 
 /// One as a player reads of it.
+// (For a menu to show: the page has its own view of them so far.)
+#[allow(dead_code)]
 pub(crate) struct Shown {
     pub(crate) name: String,
     pub(crate) about: String,
@@ -173,6 +176,8 @@ fn progress() -> Progress {
 }
 
 /// All of them as they are; none if they are not kept.
+// (As [`Shown`].)
+#[allow(dead_code)]
 pub(crate) fn shown() -> Vec<Shown> {
     let now = NOW.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(progress) = &*now else { return Vec::new() };

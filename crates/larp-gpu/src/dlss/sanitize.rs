@@ -600,7 +600,7 @@ pub(super) fn record(list: &crate::host::HostList, state: &mut crate::draw::Stat
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -668,7 +668,7 @@ mod tests {
     }
 
     /// The software device: the pass asks nothing of a card.
-    fn warp_device() -> Option<ID3D12Device> {
+    pub(in crate::dlss) fn warp_device() -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
         let mut device: Option<ID3D12Device> = None;
@@ -680,14 +680,24 @@ mod tests {
         device
     }
 
-    const SIDE: usize = 8;
-    type Picture = [[[f32; 4]; SIDE]; SIDE];
+    pub(in crate::dlss) const SIDE: usize = 8;
+    pub(in crate::dlss) type Picture = [[[f32; 4]; SIDE]; SIDE];
 
     /// `picture` through the pass, as RGBA32F.
-    fn cleaned(device: &ID3D12Device, picture: &Picture, flags: u32) -> windows::core::Result<Picture> {
+    pub(in crate::dlss) fn cleaned(device: &ID3D12Device, picture: &Picture, flags: u32) -> windows::core::Result<Picture> {
+        let pass = make_for_device(device).expect("sanitize pass");
+        through(device, &pass, picture, &[SIDE as u32, SIDE as u32, flags])
+    }
+
+    /// `picture` through one group of `pass` with these root constants, as RGBA32F.
+    pub(in crate::dlss) fn through(
+        device: &ID3D12Device,
+        pass: &Pass,
+        picture: &Picture,
+        words: &[u32],
+    ) -> windows::core::Result<Picture> {
         use std::mem::ManuallyDrop;
         const ROW: usize = 256;
-        let pass = make_for_device(device).expect("sanitize pass");
         // SAFETY: every object lives through the blocking fence wait; the
         // buffers hold SIDE rows of ROW bytes, which the copies name.
         unsafe {
@@ -776,7 +786,6 @@ mod tests {
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&pass.root);
             list.SetPipelineState(&pass.pso);
-            let words = [SIDE as u32, SIDE as u32, flags];
             list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
             list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
             list.Dispatch(1, 1, 1);

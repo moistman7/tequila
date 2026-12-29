@@ -159,10 +159,9 @@ void main(uint3 group : SV_GroupID)
                 precise float v119 = (0.5f + v88);
                 precise float v120 = (0.5f + v87);
                 uint v126 = ((dispatchWords.w & 3u) << 2u);
-                float2 v128 = params0.Load<float2>((76u + v126));
                 uint4 modeWords = constants0[8u];
-                precise float v133 = mad((-(v119 + v119)), v128.y, 1.0f);
-                precise float v134 = mad((v120 + v120), v128.x, -1.0f);
+                precise float v133 = mad((-(v119 + v119)), viewport.w, 1.0f);
+                precise float v134 = mad((v120 + v120), viewport.z, -1.0f);
                 float4 v136 = params0.Load<float4>((8u + v126));
                 float4 v142 = params0.Load<float4>((24u + v126));
                 float3 v148 = params0.Load<float3>((40u + v126));
@@ -4329,7 +4328,6 @@ void main(uint3 group : SV_GroupID)
                                                     float4 v8087 = layers7.Load(int4((63u & uint(int(v120))), (63u & uint(int(v119))), 0u, 0u));
                                                     uint v8092 = records1.Load(min(((v8067 + 96u) + v8070), 0x7fffffc0u));
                                                     uint v8095 = ((dispatchWords.w & 3u) << 2u);
-                                                    float2 v8097 = params0.Load<float2>((76u + v8095));
                                                     precise float v8105 = frac(mad(0.618034005f, float((v8085 & 63u)), v8087.x));
                                                     precise float v8107 = select((v8105 >= 1.0f), 0.99999994f, v8105);
                                                     precise float v8164, v8165, v8166, v8167, v8168, v8169;
@@ -4420,8 +4418,9 @@ void main(uint3 group : SV_GroupID)
                                                         v8735 = 1.0f;
                                                         v8736 = v8063;
                                                     } else {
-                                                        precise float v8285 = (v8097.y * v119);
-                                                        precise float v8286 = (v8097.x * v120);
+                                                        float4 lightViewport = params0.Load<float4>(68u + v8095);
+                                                        precise float v8285 = (lightViewport.w * v119);
+                                                        precise float v8286 = (lightViewport.z * v120);
                                                         precise float v8287 = rsqrt(v8237);
                                                         precise float v8288 = min(v8281, v8282);
                                                         precise float v8291 = float(((v8085 + 1u) & 63u));
@@ -4441,7 +4440,6 @@ void main(uint3 group : SV_GroupID)
                                                         precise float v8344 = guardedProduct(v8315.w, v8311);
                                                         precise float v8348 = guardedProduct(v8315.y, v8311);
                                                         precise float v8352 = guardedProduct(v8315.x, v8311);
-                                                        float2 v8354 = params0.Load<float2>((68u + v8095));
                                                         precise float v8360 = guardedProduct(v8315.w, v8236);
                                                         precise float v8367 = guardedProduct(v8315.z, v8311);
                                                         precise float v8375 = guardedProduct(v8315.z, v8236);
@@ -4460,8 +4458,8 @@ void main(uint3 group : SV_GroupID)
                                                         precise float v8402 = (0.03125f * v8394);
                                                         precise float v8403 = (0.03125f * v8396);
                                                         precise float v8408 = guardedProduct(v8397, v8382);
-                                                        precise float v8414 = guardedProduct(v8354.y, v8402);
-                                                        precise float v8419 = guardedProduct(v8354.x, v8403);
+                                                        precise float v8414 = guardedProduct(lightViewport.y, v8402);
+                                                        precise float v8419 = guardedProduct(lightViewport.x, v8403);
                                                         precise float v8420 = frac((52.9829178f * v8400));
                                                         precise float v8422 = select((v8420 >= 1.0f), 0.99999994f, v8420);
                                                         precise float v8424 = mad((-v8392), v8401, v8408);

@@ -38,13 +38,20 @@ pub(crate) const SETTINGS: &[&str] = &["ini", "json", "toml", "cfg", "txt"];
 pub(crate) const PROGRAMS: &[&str] = &[
     "exe", "bat", "cmd", "com", "scr", "msi", "ps1", "vbs", "js", "reg", "lnk",
 ];
-const DOCUMENTS: &[&str] = &["md", "pdf", "url", "html", "htm", "rtf"];
+const DOCUMENTS: &[&str] = &[
+    "md", "markdown", "mdx", "rst", "pdf", "url", "html", "htm", "rtf",
+];
 const DOCUMENT_NAMES: &[&str] = &[
     "readme",
     "read me",
+    "read_me",
+    "read-me",
     "license",
     "licence",
     "changelog",
+    "change log",
+    "change-log",
+    "change_log",
     "credits",
 ];
 
@@ -469,6 +476,11 @@ pub(crate) fn unzip(source: &Path, name: &str, budget: &mut Limits) -> Result<Te
         let is_dir = entry.is_dir() || raw.ends_with(['/', '\\']);
         let rel = safe_path(raw.strip_suffix(['/', '\\']).unwrap_or(&raw)).with_context(bad)?;
         spend(budget, if is_dir { 0 } else { entry.size() }, name)?;
+        // Validate and count every entry, but never unpack documentation or
+        // OS metadata. Their Windows aliases must not block a real payload.
+        if !is_dir && (is_document(file_part(&rel)) || is_clutter(&rel)) {
+            continue;
+        }
         ensure!(
             seen.insert(rel.to_lowercase()),
             "{}: {rel} is in it twice",

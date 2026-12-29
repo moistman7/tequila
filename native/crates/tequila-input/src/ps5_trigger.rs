@@ -53,8 +53,12 @@ impl Intensity {
 /// - `Medium` and `Weak` scale each active zone's 1..=8 strength while keeping
 ///   every active zone >= 1 so active effects never accidentally latch at 0.
 pub(super) fn scale_encoded(mut effect: [u8; 11], intensity: Intensity) -> [u8; 11] {
-    if intensity == Intensity::Strong || effect[0] == 0 {
+    if effect[0] == 0 {
         return effect;
+    }
+    if intensity == Intensity::Strong {
+        let step = boost_step();
+        return if step == 0 { effect } else { boost(effect, step) };
     }
     if intensity == Intensity::Off {
         return [0u8; 11];
@@ -80,6 +84,108 @@ pub(super) fn scale_encoded(mut effect: [u8; 11], intensity: Intensity) -> [u8; 
         _ => {}
     }
     effect
+}
+
+/// Stronger than the PS5 (GIN TONIC AMERICA / VODKA 0.9.2's Trigger Strength
+/// 11 to 20, `gameinput/ps5_trigger.rs`, GPL-3.0-or-later), on top of
+/// `Strong`: `LARP_DS_TRIGGER_BOOST` is `0`-`10` steps past the title's
+/// effect (`10`, `max` or `full`: the controller's full strength), or VODKA's
+/// own level `11`-`20`. Unset or anything else: as the title has them.
+pub(super) fn parse_boost(raw: Option<&str>) -> u8 {
+    let Some(val) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return 0;
+    };
+    if val.eq_ignore_ascii_case("max") || val.eq_ignore_ascii_case("full") {
+        return 10;
+    }
+    match val.parse::<u8>() {
+        Ok(n @ 0..=10) => n,
+        Ok(n @ 11..=20) => n - 10,
+        _ => 0,
+    }
+}
+
+/// The steps now; `u8::MAX` until first read from `LARP_DS_TRIGGER_BOOST`.
+static STEP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+fn boost_step() -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    match STEP.load(Relaxed) {
+        u8::MAX => {
+            let step = parse_boost(std::env::var("LARP_DS_TRIGGER_BOOST").ok().as_deref());
+            if step > 0 {
+                tracing::info!(step, "adaptive triggers: {step} steps stronger than the PS5 (LARP_DS_TRIGGER_BOOST)");
+            }
+            STEP.store(step, Relaxed);
+            step
+        }
+        step => step,
+    }
+}
+
+/// Triggers above PS5 from now on, in [`parse_boost`]'s words (the menu's row).
+pub fn set_trigger_boost(word: &str) {
+    STEP.store(parse_boost(Some(word)), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Trigger Strength above 10, `step` 1 to 10 of the way past the title's
+/// effect: each active zone goes up from its own strength; zones the title
+/// leaves free stay free. Resistance (`0x21`) and weapon (`0x25`) effects go
+/// up to the controller's full 8 of 8 at 20; vibration (`0x26`) only half the
+/// way there (gentler, so it doesn't get harsh or loud), its frequency kept.
+/// The steps are even where the effect has at least ten steps of room in all;
+/// with less room each level adds one until it is full. So every level above
+/// 10 holds more than the one before, or the effect is already full.
+fn boost(mut effect: [u8; 11], step: u8) -> [u8; 11] {
+    let step = step.min(10);
+    match effect[0] {
+        0x21 | 0x26 => {
+            let active = u16::from_le_bytes([effect[1], effect[2]]);
+            let mut packed = u32::from_le_bytes([effect[3], effect[4], effect[5], effect[6]]);
+            let zones: Vec<(u32, u8)> =
+                (0..10).filter(|z| active & (1 << z) != 0).map(|z| (z, (((packed >> (3 * z)) & 7) as u8) + 1)).collect();
+            let room: Vec<u8> = zones
+                .iter()
+                .map(|&(_, s)| if effect[0] == 0x21 { 8 - s } else { (8 - s).div_ceil(2) })
+                .collect();
+            for (&(z, s), add) in zones.iter().zip(spread(&room, step)) {
+                packed &= !(7 << (3 * z));
+                packed |= u32::from((s + add - 1) & 7) << (3 * z);
+            }
+            effect[3..7].copy_from_slice(&packed.to_le_bytes());
+        }
+        0x25 => {
+            let s = (effect[3] & 7) + 1;
+            let add = spread(&[8 - s], step)[0];
+            effect[3] = (effect[3] & !7) | ((s + add - 1) & 7);
+        }
+        _ => {}
+    }
+    effect
+}
+
+/// How much of each zone's `room` to add at `step` (1-10), all of it at 10.
+/// The whole effect gets `step` tenths of its room (rounded), or one more
+/// per step where it has less than ten; one at a time to the zone furthest
+/// behind its share, the lower zone first, so no zone ever goes down from
+/// one level to the next.
+fn spread(room: &[u8], step: u8) -> Vec<u8> {
+    let total: u32 = room.iter().map(|&r| u32::from(r)).sum();
+    let step = u32::from(step.min(10));
+    let add = if total >= 10 { (total * step + 5) / 10 } else { step.min(total) };
+    let mut given = vec![0u8; room.len()];
+    for _ in 0..add {
+        let next = (0..room.len()).filter(|&i| given[i] < room[i]).min_by(|&a, &b| {
+            // (given + 1) / room, compared without dividing.
+            let behind = |x: usize, y: usize| (u32::from(given[x]) + 1) * u32::from(room[y]);
+            behind(a, b).cmp(&behind(b, a)).then(a.cmp(&b))
+        });
+        match next {
+            Some(i) => given[i] += 1,
+            None => break,
+        }
+    }
+    given
 }
 
 /// A trigger effect, as the title describes it (the PS5 build's modes).

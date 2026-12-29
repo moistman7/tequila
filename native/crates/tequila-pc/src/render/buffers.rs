@@ -4,6 +4,7 @@
 //! made, or between a lock and its unlock. The card gets a copy then, at the same address of its own space ([`Space`]). Memory in which both
 //! are to see each other's writes at any time is shown to the card where it is, and nothing is ever copied. But only what was opened for that when it
 //! was new ([`pieces`]). The dents of a car are such buffers in streamed memory: they get a copy when the engine has filled them ([`Buffers::filled`]).
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -70,8 +71,79 @@ struct Record {
     shown: bool,
 }
 
+/// LARP_PC_BUF_SIMD_OPT=0 restores the locked registry walks and the original diff dispatch.
+fn buffer_simd_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_BUF_SIMD_OPT"))
+}
+
+/// Both hints are maintained under the owning shard lock. Neither holds a pointer to a buffer.
+struct Hints {
+    id: u64,
+    starts: Box<[AtomicU64]>,
+    retired: Box<[AtomicU64]>,
+}
+
+// Engine objects are aligned and often a fixed stride apart. Take high product bits.
+fn object_hash(object: usize) -> usize {
+    object.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+impl Hints {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Relaxed),
+            starts: (0..16384).map(|_| AtomicU64::new(0)).collect(),
+            retired: (0..1024).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    // Streaming removes objects by start, including shown objects. Fold the title's address
+    // space into 1 MiB buckets. Collisions only send us through the ordinary locked search.
+    fn bucket(&self, region: u64) -> &AtomicU64 {
+        &self.starts[region as usize % self.starts.len()]
+    }
+
+    fn empty(&self, address: u64, len: u64) -> bool {
+        let first = address >> 20;
+        let last = address.saturating_add(len.saturating_sub(1)) >> 20;
+        last - first < 64 && (first..=last).all(|i| self.bucket(i).load(Acquire) == 0)
+    }
+
+    fn generation(&self, object: usize) -> &AtomicU64 {
+        &self.retired[object_hash(object) >> 54]
+    }
+
+    fn remove(&self, object: usize, address: u64) {
+        self.generation(object).fetch_add(1, Release);
+        self.bucket(address >> 20).fetch_sub(1, Release);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    registry: u64,
+    object: usize,
+    generation: u64,
+    range: (u64, u64),
+}
+
+// A small ring per set keeps successive frames' objects without shared cursor traffic.
+// Removal (including streaming) revokes every thread's hit before unlocking the book.
+#[derive(Default)]
+struct Recent {
+    slots: [Cell<Option<Held>>; 4],
+    next: Cell<usize>,
+}
+
+thread_local! {
+    static RECENT: [Recent; 16] = Default::default();
+}
+
 #[derive(Default)]
 struct Books {
+    hints: Option<Arc<Hints>>,
     by_object: HashMap<usize, Record>,
     by_address: BTreeSet<(u64, usize)>,
     held: usize,
@@ -79,6 +151,9 @@ struct Books {
 
 impl Books {
     fn insert(&mut self, object: usize, record: Record) {
+        if let Some(hints) = &self.hints {
+            hints.bucket(record.address >> 20).fetch_add(1, Release);
+        }
         let old = self.by_object.insert(object, record);
         debug_assert!(old.is_none(), "the old buffer must be released first");
         self.by_address.insert((record.address, object));
@@ -87,6 +162,9 @@ impl Books {
 
     fn remove(&mut self, object: usize) -> Option<Record> {
         let record = self.by_object.remove(&object)?;
+        if let Some(hints) = &self.hints {
+            hints.remove(object, record.address);
+        }
         self.by_address.remove(&(record.address, object));
         self.held -= usize::from(!record.shown);
         Some(record)
@@ -100,6 +178,9 @@ impl Books {
             match self.by_object.entry(object) {
                 hash_map::Entry::Occupied(e) if e.get().address == at => {
                     let record = e.remove();
+                    if let Some(hints) = &self.hints {
+                        hints.remove(object, record.address);
+                    }
                     self.held -= usize::from(!record.shown);
                     gone.push((object, record));
                 }
@@ -113,30 +194,65 @@ impl Books {
 /// Split by object, since a remake can move to an entirely different address. The pager visits one shard at a time.
 struct Registry {
     shards: Box<[Mutex<Books>]>,
+    hints: Option<Arc<Hints>>,
 }
 
 impl Registry {
     fn new(sharded: bool) -> Self {
-        Self { shards: (0..if sharded { 32 } else { 1 }).map(|_| Mutex::default()).collect() }
+        Self::with_hints(sharded, buffer_simd_opt())
+    }
+
+    fn with_hints(sharded: bool, enabled: bool) -> Self {
+        let hints = enabled.then(|| Arc::new(Hints::new()));
+        let shards = (0..if sharded { 32 } else { 1 }).map(|_| Mutex::new(Books { hints: hints.clone(), ..Books::default() })).collect();
+        Self { shards, hints }
+    }
+
+    fn held(&self, object: usize, wait: Option<&AtomicU64>) -> Option<(u64, u64)> {
+        let lock = || timed(wait, || self.book(object).lock().unwrap_or_else(|e| e.into_inner()));
+        let lookup = |b: &Books| {
+            let r = b.by_object.get(&object)?;
+            (!r.shown).then_some((r.address, r.len))
+        };
+        let Some(hints) = &self.hints else { return lookup(&lock()) };
+        RECENT.with(|sets| {
+            let set = &sets[object_hash(object) >> 60];
+            let generation = hints.generation(object);
+            for slot in &set.slots {
+                if let Some(hit) = slot.get() && hit.object == object && hit.registry == hints.id && hit.generation == generation.load(Acquire) {
+                    return Some(hit.range);
+                }
+            }
+            // Sample the generation while the record cannot be removed or remade.
+            let book = lock();
+            let range = lookup(&book)?;
+            let next = set.next.get();
+            set.slots[next].set(Some(Held { registry: hints.id, object, generation: generation.load(Relaxed), range }));
+            set.next.set((next + 1) % set.slots.len());
+            Some(range)
+        })
     }
 
     fn book(&self, object: usize) -> &Mutex<Books> {
-        // Use high product bits: engine objects are aligned and often a fixed stride apart.
-        let hash = object.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59;
+        let hash = object_hash(object) >> 59;
         &self.shards[hash & (self.shards.len() - 1)]
     }
 
-    fn drain_into(&self, address: u64, len: u64, gone: &mut Vec<(usize, Record)>) {
-        for shard in &self.shards {
-            shard.lock().unwrap_or_else(|e| e.into_inner()).drain(address, len, gone);
+    fn drain_with(&self, address: u64, len: u64, scratch: impl FnOnce() -> Vec<(usize, Record)>) -> Vec<(usize, Record)> {
+        // Test before borrowing scratch so an empty range takes no registry or scratch locks.
+        if self.hints.as_ref().is_some_and(|h| h.empty(address, len)) {
+            return Vec::new();
         }
+        let mut gone = scratch();
+        for shard in &self.shards {
+            shard.lock().unwrap_or_else(|e| e.into_inner()).drain(address, len, &mut gone);
+        }
+        gone
     }
 
     #[cfg(test)]
     fn drain(&self, address: u64, len: u64) -> Vec<(usize, Record)> {
-        let mut gone = Vec::new();
-        self.drain_into(address, len, &mut gone);
-        gone
+        self.drain_with(address, len, Vec::new)
     }
 }
 
@@ -148,6 +264,7 @@ const SHADOW_MIN: u64 = 4 << 10;
 const SHADOW_MAX: u64 = 16 << 20;
 const PAGE: usize = 4096;
 const CHUNK: usize = 256;
+const LINE: usize = 64;
 const FLUSH_SPAN: usize = 64 << 10;
 const MAX_SHADOWS: usize = 1024;
 const MAX_SHADOW_BYTES: u64 = 256 << 20;
@@ -452,9 +569,19 @@ unsafe fn update_avx2_legacy(source: &[u8], shadow: &mut [u8], ahead: Option<(&[
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn update_avx2(source: &[u8], shadow: &mut [u8], ahead: Option<(&[u8], &[u8])>) -> u32 {
+    // SAFETY: forwarded from the caller.
+    unsafe { scan_avx2::<false>(source, shadow, ahead) }.0
+}
+
+// Return the 256-byte block mask and, when requested, the 64-byte line mask.
+// Reduce the XORs once per block. Only a dirty block needs individual line tests.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_avx2<const LINES: bool>(source: &[u8], shadow: &mut [u8], ahead: Option<(&[u8], &[u8])>) -> (u32, u64) {
     use std::arch::x86_64::{_MM_HINT_T1, __m256i, _mm_prefetch, _mm256_or_si256 as or, _mm256_testz_si256, _mm256_xor_si256 as xor};
-    type Half = [__m256i; 4];
-    const { assert!(CHUNK == 2 * size_of::<Half>()) };
+    type Line = [__m256i; 2];
+    const { assert!(CHUNK == 4 * size_of::<Line>()) };
     let (blocks, tail) = source.as_chunks::<CHUNK>();
     let (old, rest) = shadow.as_chunks_mut::<CHUNK>();
     // Hardware stream prefetch can stop at a page boundary. Prime just the first KiB
@@ -465,23 +592,85 @@ unsafe fn update_avx2(source: &[u8], shadow: &mut [u8], ahead: Option<(&[u8], &[
             _mm_prefetch::<_MM_HINT_T1>(previous.as_ptr().wrapping_add(at).cast());
         }
     }
-    let mut mask = 0;
+    let (mut blocks_changed, mut lines) = (0, 0);
     for (i, (src, dst)) in blocks.iter().zip(old).enumerate() {
-        // Only the low half's reduction lives into the high half.
-        let diff = |half| {
-            // SAFETY: half is 0 or 1 within both complete blocks. Neither needs alignment.
-            let a = unsafe { src.as_ptr().cast::<Half>().add(half).read_unaligned() };
-            let b = unsafe { dst.as_ptr().cast::<Half>().add(half).read_unaligned() };
-            or(or(xor(a[0], b[0]), xor(a[1], b[1])), or(xor(a[2], b[2]), xor(a[3], b[3])))
+        let diff = |line| {
+            // SAFETY: lines 0..4 lie entirely within each unaligned block.
+            let a = unsafe { src.as_ptr().cast::<Line>().add(line).read_unaligned() };
+            let b = unsafe { dst.as_ptr().cast::<Line>().add(line).read_unaligned() };
+            or(xor(a[0], b[0]), xor(a[1], b[1]))
         };
-        let any = or(diff(0), diff(1));
+        let (a, b, c, d) = (diff(0), diff(1), diff(2), diff(3));
+        let any = or(or(a, b), or(c, d));
         if _mm256_testz_si256(any, any) == 0 {
-            // The caller owns the source through unlock. Re-read it only for a dirty block.
-            dst.copy_from_slice(src);
-            mask |= 1 << i;
+            if LINES {
+                let dirty = |v| u64::from(_mm256_testz_si256(v, v) == 0);
+                let mask = dirty(a) | dirty(b) << 1 | dirty(c) << 2 | dirty(d) << 3;
+                copy_changed(src, dst, mask);
+                lines |= mask << (4 * i);
+            } else {
+                dst.copy_from_slice(src);
+            }
+            blocks_changed |= 1 << i;
         }
     }
-    mask | (update_scalar(tail, rest) << blocks.len())
+    if LINES {
+        finish_page(blocks_changed, lines, blocks.len(), tail, rest)
+    } else {
+        (blocks_changed | (update_scalar(tail, rest) << blocks.len()), 0)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "sse2")]
+unsafe fn scan_sse2(source: &[u8], shadow: &mut [u8]) -> (u32, u64) {
+    use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_movemask_epi8, _mm_or_si128 as or, _mm_setzero_si128, _mm_xor_si128 as xor};
+    type Line = [__m128i; 4];
+    const { assert!(CHUNK == 4 * size_of::<Line>()) };
+    let (blocks, tail) = source.as_chunks::<CHUNK>();
+    let (old, rest) = shadow.as_chunks_mut::<CHUNK>();
+    let (mut blocks_changed, mut lines) = (0, 0);
+    for (i, (src, dst)) in blocks.iter().zip(old).enumerate() {
+        let diff = |line| {
+            // SAFETY: lines 0..4 are wholly inside each complete block, with arbitrary alignment.
+            let a = unsafe { src.as_ptr().cast::<Line>().add(line).read_unaligned() };
+            let b = unsafe { dst.as_ptr().cast::<Line>().add(line).read_unaligned() };
+            or(or(xor(a[0], b[0]), xor(a[1], b[1])), or(xor(a[2], b[2]), xor(a[3], b[3])))
+        };
+        let (a, b, c, d) = (diff(0), diff(1), diff(2), diff(3));
+        let dirty = |v| u64::from(_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) != 0xffff);
+        if dirty(or(or(a, b), or(c, d))) != 0 {
+            let mask = dirty(a) | dirty(b) << 1 | dirty(c) << 2 | dirty(d) << 3;
+            copy_changed(src, dst, mask);
+            lines |= mask << (4 * i);
+            blocks_changed |= 1 << i;
+        }
+    }
+    finish_page(blocks_changed, lines, blocks.len(), tail, rest)
+}
+
+#[inline(always)]
+fn copy_changed(src: &[u8; CHUNK], dst: &mut [u8; CHUNK], mask: u64) {
+    // The common sparse case copies only one line. Multiple changes use one fixed-size copy.
+    if mask.is_power_of_two() {
+        let i = mask.trailing_zeros() as usize;
+        dst.as_chunks_mut::<LINE>().0[i] = src.as_chunks::<LINE>().0[i];
+    } else {
+        dst.copy_from_slice(src);
+    }
+}
+
+#[inline]
+fn finish_page(mut blocks: u32, mut lines: u64, full: usize, tail: &[u8], rest: &mut [u8]) -> (u32, u64) {
+    for (i, (a, b)) in tail.chunks(LINE).zip(rest.chunks_mut(LINE)).enumerate() {
+        if a != b {
+            b.copy_from_slice(a);
+            blocks |= 1 << full;
+            lines |= 1 << (4 * full + i);
+        }
+    }
+    (blocks, lines)
 }
 
 /// Send contiguous dirty runs from the just-updated CPU shadow, even across page
@@ -493,13 +682,28 @@ fn upload_dirty(source: &[u8], shadow: &mut [u8], send: impl FnMut(usize, &[u8])
         static OPT2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // Dispatch before entering AVX2 so the new loop doesn't save the legacy loop's
         // nonvolatile XMM registers. SAFETY: AVX2 checked once per unlock.
-        return if *OPT2.get_or_init(|| says("LARP_PC_BUFFER_DIFF_OPT2")) {
-            unsafe { upload_avx2::<true>(source, shadow, send) }
-        } else {
-            unsafe { upload_avx2::<false>(source, shadow, send) }
-        };
+        if !*OPT2.get_or_init(|| says("LARP_PC_BUFFER_DIFF_OPT2")) {
+            return unsafe { upload_avx2::<false>(source, shadow, send) };
+        }
+        if !buffer_simd_opt() {
+            return unsafe { upload_avx2::<true>(source, shadow, send) };
+        }
+        // SAFETY: AVX2 checked above.
+        return unsafe { upload_runs_avx2(source, shadow, send) };
     }
-    upload_pages(source, shadow, |src, dst, _| update_scalar(src, dst), send)
+    #[cfg(target_arch = "x86_64")]
+    if buffer_simd_opt() && std::is_x86_feature_detected!("sse2") {
+        // SAFETY: SSE2 checked once per unlock.
+        return upload_pages::<true>(source, shadow, |src, dst, _| unsafe { scan_sse2(src, dst) }, send);
+    }
+    upload_pages::<false>(source, shadow, |src, dst, _| (update_scalar(src, dst), 0), send)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn upload_runs_avx2(source: &[u8], shadow: &mut [u8], send: impl FnMut(usize, &[u8]) -> Result<(), String>) -> Result<(), String> {
+    // SAFETY: the caller checked AVX2 support.
+    upload_pages::<true>(source, shadow, |src, dst, ahead| unsafe { scan_avx2::<true>(src, dst, ahead) }, send)
 }
 
 // Keep the entire page loop in an AVX2 function so Windows' nonvolatile vectors are saved only once.
@@ -508,47 +712,62 @@ fn upload_dirty(source: &[u8], shadow: &mut [u8], send: impl FnMut(usize, &[u8])
 unsafe fn upload_avx2<const OPT2: bool>(source: &[u8], shadow: &mut [u8], send: impl FnMut(usize, &[u8]) -> Result<(), String>) -> Result<(), String> {
     // SAFETY: the caller checked AVX2 support.
     if OPT2 {
-        upload_pages(source, shadow, |src, dst, ahead| unsafe { update_avx2(src, dst, ahead) }, send)
+        upload_pages::<false>(source, shadow, |src, dst, ahead| (unsafe { update_avx2(src, dst, ahead) }, 0), send)
     } else {
-        upload_pages(source, shadow, |src, dst, ahead| unsafe { update_avx2_legacy(src, dst, ahead) }, send)
+        upload_pages::<false>(source, shadow, |src, dst, ahead| (unsafe { update_avx2_legacy(src, dst, ahead) }, 0), send)
     }
 }
 
 #[inline(always)]
-fn upload_pages(
+fn upload_pages<const TRIM: bool>(
     source: &[u8],
     shadow: &mut [u8],
-    update: impl Fn(&[u8], &mut [u8], Option<(&[u8], &[u8])>) -> u32,
+    update: impl Fn(&[u8], &mut [u8], Option<(&[u8], &[u8])>) -> (u32, u64),
     mut send: impl FnMut(usize, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     const { assert!(PAGE % CHUNK == 0 && PAGE / CHUNK < u32::BITS as usize && PAGE <= FLUSH_SPAN) };
+    // Bound runs by the first and last difference (after VK v0.9.2). Keep
+    // 256-byte grouping across pages and the same 64 KiB split points.
+    const { assert!(CHUNK == 4 * LINE && PAGE == u64::BITS as usize * LINE) };
+    let (mut head, mut end_dirty) = (0, 0);
     let (mut first, mut past) = (0, 0);
     for (page, src) in source.chunks(PAGE).enumerate() {
         let base = page * PAGE;
         let end = base + src.len();
         let (current, rest) = shadow[base..].split_at_mut(src.len());
         let ahead = source.get(end..end + PAGE).zip(rest.get(..PAGE));
-        let mut dirty = update(src, current, ahead);
+        let (mut dirty, lines) = update(src, current, ahead);
         while dirty != 0 {
             let start = dirty.trailing_zeros();
             let stop = start + (dirty >> start).trailing_ones();
             dirty &= u32::MAX << stop;
             let at = base + start as usize * CHUNK;
-            if past != at {
+            if past != at || TRIM && first == past {
                 if first < past {
-                    send(first, &shadow[first..past])?;
+                    send(first + head, &shadow[first + head..end_dirty])?;
                 }
                 first = at;
+                if TRIM {
+                    head = (lines >> (4 * start)).trailing_zeros() as usize * LINE;
+                }
             }
             past = (base + stop as usize * CHUNK).min(end);
+            if TRIM {
+                let clean = (lines << (u64::BITS - 4 * stop)).leading_zeros() as usize * LINE;
+                end_dirty = (base + stop as usize * CHUNK - clean).min(end);
+            } else {
+                end_dirty = past;
+            }
             if past - first >= FLUSH_SPAN {
-                send(first, &shadow[first..first + FLUSH_SPAN])?;
+                let end = if TRIM { (first + FLUSH_SPAN).min(end_dirty) } else { first + FLUSH_SPAN };
+                send(first + head, &shadow[first + head..end])?;
                 first += FLUSH_SPAN;
+                head = 0;
             }
         }
     }
     if first < past {
-        send(first, &shadow[first..past])?;
+        send(first + head, &shadow[first + head..end_dirty])?;
     }
     Ok(())
 }
@@ -765,9 +984,7 @@ impl Buffers {
     }
 
     fn held(&self, object: usize) -> Option<(u64, u64)> {
-        let b = self.book(object);
-        let record = b.by_object.get(&object)?;
-        (!record.shown).then_some((record.address, record.len))
+        self.books.held(object, self.profile.as_ref().map(|p| &p.books_ns))
     }
 
     fn why(&self, whole: &str) {
@@ -1231,8 +1448,7 @@ impl Buffers {
         self.counts.stream_ranges.fetch_add(1, Relaxed);
         let mut held = 0;
         let lent = || self.streamed.lock().unwrap_or_else(|e| e.into_inner());
-        let mut gone = if self.opt2 { std::mem::take(&mut *lent()) } else { Vec::new() };
-        self.books.drain_into(address, len, &mut gone);
+        let mut gone = self.books.drain_with(address, len, || if self.opt2 { std::mem::take(&mut *lent()) } else { Vec::new() });
         // (Without a lock: see retire.)
         for (object, record) in gone.drain(..) {
             held += u64::from(self.retire(object, Some(record)));
@@ -1314,6 +1530,10 @@ mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
     use windows::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    fn sparse_unit() -> usize {
+        if buffer_simd_opt() && (!std::is_x86_feature_detected!("avx2") || says("LARP_PC_BUFFER_DIFF_OPT2")) { 64 } else { CHUNK }
+    }
 
     /// Memory at an address of the title's, for good.
     fn memory(at: usize, bytes: usize) -> usize {
@@ -1406,6 +1626,40 @@ mod tests {
         let independent = (1..=256).filter(|n| books.book(n * 0x1000).try_lock().is_ok()).count();
         assert!(independent > 220);
         drop(first);
+    }
+
+    #[test]
+    fn registry_hints_survive_remakes_streaming_collisions_and_other_threads() {
+        let books = Registry::with_hints(true, true);
+        let other = Registry::with_hints(true, true);
+        let object = 0x10100;
+        let a = (1 << 20) - 1;
+        let b = a + (16384 << 20);
+        let insert = |id, address, shown| books.book(id).lock().unwrap().insert(id, Record { address, len: PAGE as u64, shown });
+        insert(object, a, false);
+        insert(object + 1, b, true);
+        assert_eq!(books.held(object, None), Some((a, PAGE as u64)));
+        assert_eq!(other.held(object, None), None);
+        // A cached hit leaves the time waiting for a book untouched.
+        let wait = AtomicU64::new(0);
+        assert_eq!(books.held(object, Some(&wait)), Some((a, PAGE as u64)));
+        assert_eq!(wait.load(Relaxed), 0);
+        assert!(books.drain_with(a + 1, 0, || panic!("empty range borrowed scratch")).is_empty());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert_eq!(books.drain(a, 2)[0].0, object);
+                insert(object, a + 1, true);
+            });
+        });
+        assert_eq!(books.held(object, None), None);
+        assert_eq!(books.drain(b, 0)[0].0, object + 1);
+        assert!(books.hints.as_ref().unwrap().empty(a, 1));
+        assert_eq!(books.drain(a, 2)[0].0, object);
+        insert(object, b, false);
+        assert_eq!(books.held(object, None), Some((b, PAGE as u64)));
+        books.book(object).lock().unwrap().remove(object);
+        assert_eq!(books.held(object, None), None);
+        assert!(books.hints.as_ref().unwrap().empty(b, 1));
     }
 
     #[test]
@@ -1570,6 +1824,169 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CPU throughput benchmark, run optimized with --ignored --nocapture"]
+    #[cfg(target_arch = "x86_64")]
+    fn buffer_simd_throughput() {
+        use std::hint::black_box;
+        const ROUNDS: usize = 11;
+        const BYTES: usize = 4 << 20;
+        const CALLS: usize = 16_384;
+        fn measure(mut work: impl FnMut(bool) -> f64) -> [f64; 2] {
+            let mut times = [[0.0; ROUNDS]; 2];
+            for i in 0..ROUNDS {
+                for j in [i % 2, 1 - i % 2] {
+                    times[j][i] = work(j == 1);
+                }
+            }
+            times.map(|mut t| {
+                t.sort_unstable_by(f64::total_cmp);
+                t[ROUNDS / 2]
+            })
+        }
+        let books = [false, true].map(|enabled| Registry::with_hints(true, enabled));
+        for b in &books {
+            for i in 1..=4096 {
+                let id = i * 256;
+                b.book(id).lock().unwrap().insert(id, Record { address: id as u64, len: 256, shown: false });
+            }
+        }
+        for stream in [false, true] {
+            let ns = measure(|enabled| {
+                let registry = &books[usize::from(enabled)];
+                let start = Instant::now();
+                for i in 0..CALLS {
+                    if stream {
+                        assert!(registry.drain(black_box(0x1000_0000 + (i as u64 * GRANULE)), GRANULE).is_empty());
+                    } else {
+                        black_box(registry.held(black_box((i % 12 + 1) * 256), None));
+                    }
+                }
+                let time = start.elapsed();
+                time.as_secs_f64() * 1e9 / CALLS as f64
+            });
+            println!("{} ns/call, baseline {:.2}, hints {:.2}", if stream { "empty stream" } else { "held ring" }, ns[0], ns[1]);
+        }
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut src = vec![0; BYTES];
+        let mut shadow = src.clone();
+        let mut staging = src.clone();
+        for pattern in ["clean", "sparse", "dense"] {
+            if pattern == "sparse" {
+                for (i, block) in src.chunks_mut(PAGE).enumerate() {
+                    block[(i * 37) % PAGE] = 1;
+                }
+            } else if pattern == "dense" {
+                src.fill(1);
+            }
+            let mut copied = [0; 2];
+            let rates = measure(|enabled| {
+                shadow.fill(0);
+                staging.fill(0);
+                let mut bytes = 0;
+                let send = |at: usize, data: &[u8]| {
+                    staging[at..at + data.len()].copy_from_slice(data);
+                    bytes += data.len();
+                    Ok(())
+                };
+                let start = Instant::now();
+                // SAFETY: AVX2 checked above. Both paths write to ordinary CPU memory.
+                unsafe {
+                    if enabled {
+                        upload_runs_avx2(black_box(&src), &mut shadow, send).unwrap();
+                    } else {
+                        upload_avx2::<true>(black_box(&src), &mut shadow, send).unwrap();
+                    }
+                }
+                let time = start.elapsed();
+                assert_eq!(src, shadow);
+                assert_eq!(src, staging);
+                copied[usize::from(enabled)] = bytes;
+                BYTES as f64 / (1u64 << 30) as f64 / time.as_secs_f64()
+            });
+            println!("{pattern} AVX2 scan + CPU staging, median of {ROUNDS}, baseline {:.2}, runs {:.2} GiB/s, bytes {copied:?}", rates[0], rates[1]);
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn simd_snapshots_replay_exact_bytes_with_unaligned_tails_and_gaps() {
+        for avx in [false, true] {
+            if avx && !std::is_x86_feature_detected!("avx2") {
+                continue;
+            }
+            for tail in 0..CHUNK {
+                let n = PAGE * 2 + tail;
+                let from = tail % 64;
+                let to = 1 + (tail * 17) % 64;
+                let mut storage = vec![0xa5; n + from];
+                let src = &mut storage[from..];
+                let mut dst = vec![0xa5; n + to + 1];
+                let mut replay = dst.clone();
+                // Every byte position in a block, a page seam, a clean gap and a short tail.
+                for at in [tail, PAGE - 1, PAGE + 65, PAGE + 3 * CHUNK + tail, n - 1] {
+                    src[at] ^= 0x80;
+                }
+                let mut runs = Vec::new();
+                let mut send = |at: usize, bytes: &[u8]| {
+                    assert_eq!(bytes, &src[at..at + bytes.len()]);
+                    replay[to + at..to + at + bytes.len()].copy_from_slice(bytes);
+                    runs.push((at, bytes.len()));
+                    Ok(())
+                };
+                let shadow = &mut dst[to..to + n];
+                // SAFETY: AVX2 checked above, SSE2 is baseline on x86-64.
+                unsafe {
+                    if avx {
+                        upload_runs_avx2(src, shadow, &mut send).unwrap();
+                    } else {
+                        upload_pages::<true>(src, shadow, |a, b, _| scan_sse2(a, b), &mut send).unwrap();
+                    }
+                }
+                assert_eq!(runs[0], (tail / 64 * 64, 64));
+                assert_eq!(runs[1], (PAGE - 64, 192));
+                assert_eq!(shadow, src);
+                assert_eq!(dst, replay);
+                assert!(dst[..to].iter().all(|&b| b == 0xa5) && dst[to + n] == 0xa5);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_uploads_match_a_byte_reference_through_flush_boundaries() {
+        let mut seed = 0x53de_70a1u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for n in [FLUSH_SPAN - 1, FLUSH_SPAN, FLUSH_SPAN + 1, 2 * FLUSH_SPAN + PAGE + 193] {
+            let mut src = vec![0; n];
+            let mut shadow = src.clone();
+            let mut replay = src.clone();
+            for density in [100, 90, 25, 1, 0] {
+                for chunk in src.chunks_mut(CHUNK) {
+                    if next() % 100 < density {
+                        for _ in 0..=next() % 4 {
+                            chunk[next() as usize % chunk.len()] ^= 1 << (next() % 8);
+                        }
+                    }
+                }
+                let mut past = 0;
+                upload_dirty(&src, &mut shadow, |at, bytes| {
+                    assert!(at >= past && (1..=FLUSH_SPAN).contains(&bytes.len()));
+                    past = at + bytes.len();
+                    assert_ne!(bytes, &replay[at..past]);
+                    replay[at..past].copy_from_slice(bytes);
+                    Ok(())
+                }).unwrap();
+                assert_eq!(src, shadow);
+                assert_eq!(src, replay);
+            }
+        }
+    }
+
+    #[test]
     fn dirty_runs_cross_pages_stop_at_clean_blocks_and_split_at_the_flush_limit() {
         let mut src = vec![0; 2 * FLUSH_SPAN + PAGE + 19];
         let mut shadow = src.clone();
@@ -1583,7 +2000,7 @@ mod tests {
             runs.push((off, data.len()));
             Ok(())
         }).unwrap();
-        assert_eq!(runs, [(start, FLUSH_SPAN), (start + FLUSH_SPAN, 2 * CHUNK), (2 * FLUSH_SPAN, CHUNK), (src.len() - 19, 19)]);
+        assert_eq!(runs, [(start, FLUSH_SPAN), (start + FLUSH_SPAN, 2 * CHUNK), (2 * FLUSH_SPAN, sparse_unit().max(128)), (src.len() - 19, 19)]);
         assert_eq!(src, shadow);
         upload_dirty(&src, &mut shadow, |_, _| panic!("unchanged")).unwrap();
         src.fill(4);
@@ -1621,7 +2038,7 @@ mod tests {
         }
         let mut ways: Vec<Upload> = vec![
             |src, dst, runs| upload_dirty(src, dst, sent(runs)).unwrap(),
-            |src, dst, runs| upload_pages(src, dst, |a, b, _| update_scalar(a, b), sent(runs)).unwrap(),
+            |src, dst, runs| upload_pages::<false>(src, dst, |a, b, _| (update_scalar(a, b), 0), sent(runs)).unwrap(),
         ];
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
@@ -1636,7 +2053,11 @@ mod tests {
                 written.iter().for_each(|&(at, len)| source[at..at + len].fill(1));
                 let mut runs = Vec::new();
                 upload(&source, &mut shadow, &mut runs);
-                assert_eq!(runs, want, "{name}, way {way}");
+                if way == 0 && name == "one byte" {
+                    assert_eq!(runs, [(B, sparse_unit())]);
+                } else {
+                    assert_eq!(runs, want, "{name}, way {way}");
+                }
                 assert_eq!(source, shadow);
                 upload(&source, &mut shadow, &mut runs);
                 assert_eq!(runs.len(), want.len(), "{name}, way {way}: nothing is sent twice");
@@ -2016,8 +2437,8 @@ mod tests {
         assert_eq!(p.stale_stamp.load(Relaxed), 0);
         assert_eq!(p.scanned.load(Relaxed), 16 * len);
         assert_eq!(p.tile_only.load(Relaxed), 8 * len);
-        assert_eq!(p.uav_skipped.load(Relaxed), 16 * len - 8 * CHUNK as u64);
-        assert_eq!(p.diffed.load(Relaxed), 8 * CHUNK as u64);
+        assert_eq!(p.uav_skipped.load(Relaxed), 16 * len - 8 * sparse_unit() as u64);
+        assert_eq!(p.diffed.load(Relaxed), 8 * sparse_unit() as u64);
         let (window, place) = space.place(a as u64).unwrap();
         // A CPU alias which is not a Buffers unlock writes the last byte of a.
         // The next unchanged unlock must repair it, but leave b's seed valid.
@@ -2027,7 +2448,7 @@ mod tests {
         unlock(1);
         assert_eq!(p.stale_stamp.load(Relaxed), len);
         assert_eq!(p.seeded.load(Relaxed), 5 * len);
-        assert_eq!(p.unlock.load(Relaxed), 5 * len + 8 * CHUNK as u64);
+        assert_eq!(p.unlock.load(Relaxed), 5 * len + 8 * sparse_unit() as u64);
         assert_eq!(gpu.read_buffer(window, place, len), data);
         // A lengthless root binding can write inside a and all the way into b.
         // Reusing the same root address after re-seeding must notify again.
@@ -2239,13 +2660,14 @@ mod tests {
                 expected[64..128].fill(0x65);
                 put(from + 64, [0x65u8; 64]);
                 unlock();
-                assert_eq!(p.unlock.load(Relaxed) - initial, 256);
+                let unit = sparse_unit() as u64;
+                assert_eq!(p.unlock.load(Relaxed) - initial, unit);
                 assert_eq!(read(), expected);
                 expected[len - 1] = 0xab;
                 put(from + len - 1, 0xabu8);
                 unlock();
                 unlock();
-                let changed = if len == PAGE { 512 } else { 256 + 13 };
+                let changed = if len == PAGE { 2 * unit } else { unit + 13 };
                 assert_eq!(p.diffed.load(Relaxed), changed);
                 assert_eq!(p.size[bucket].load(Relaxed), initial + changed);
                 assert_eq!(read(), expected);
@@ -2307,7 +2729,7 @@ mod tests {
             put(from + i, expected[i]);
         }
         all();
-        assert_eq!(bytes() - before.0, (FLUSH_SPAN + 2 * CHUNK + 16) as u64);
+        assert_eq!(bytes() - before.0, (FLUSH_SPAN - CHUNK + 3 * sparse_unit() + 16) as u64);
         if buffers.batch {
             assert_eq!(writes() - before.1, 1);
             assert_eq!(stamp() - before.2, 3, "one publication per dirty tile");

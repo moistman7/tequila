@@ -144,6 +144,16 @@ pub(super) fn raise(lift: Lift) -> Option<Raised> {
     Some(Raised(std::marker::PhantomData))
 }
 
+/// Adjacent urgent pieces can share one ABOVE_NORMAL interval. A disk retry
+/// ends it even if the guard is still alive; never mistake that for a live step.
+pub(super) fn adjust(raised: &mut Option<Raised>, lift: Lift) {
+    if lift == Lift::Step && raised.is_some() && matches!(ACTIVE.get(), Some((None, _))) {
+        return;
+    }
+    drop(raised.take());
+    *raised = raise(lift);
+}
+
 /// This thread has its own rank again, if it was raised: also before it sleeps for longer.
 pub(super) fn end() {
     let Some((since, disk)) = ACTIVE.take() else { return };
@@ -199,6 +209,28 @@ mod tests {
             assert!(gone.is_err() && mine() == THREAD_PRIORITY_NORMAL);
         };
         std::thread::spawn(one).join().unwrap();
+    }
+
+    #[test]
+    fn adjacent_steps_survive_handoffs_but_not_retries_or_demotions() {
+        std::thread::spawn(|| {
+            let mut raised = None;
+            adjust(&mut raised, Lift::Step);
+            assert_eq!(mine(), THREAD_PRIORITY_ABOVE_NORMAL);
+            // A fresh raise resets the disk tally. Mark this interval locally
+            // so the test doesn't depend on other readers' global counters.
+            let mark = Some((None, Duration::from_micros(1)));
+            ACTIVE.set(mark);
+            adjust(&mut raised, Lift::Step);
+            assert_eq!(ACTIVE.get(), mark);
+            assert_eq!(mine(), THREAD_PRIORITY_ABOVE_NORMAL);
+            end();
+            assert_eq!(mine(), THREAD_PRIORITY_NORMAL);
+            adjust(&mut raised, Lift::Step);
+            assert_eq!(mine(), THREAD_PRIORITY_ABOVE_NORMAL);
+            adjust(&mut raised, Lift::No);
+            assert!(raised.is_none() && mine() == THREAD_PRIORITY_NORMAL);
+        }).join().unwrap();
     }
 
     #[test]

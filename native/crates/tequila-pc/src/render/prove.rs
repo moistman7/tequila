@@ -417,7 +417,7 @@ impl Recorder {
                         bytes.push((address, if written { len } else { len.min(VIEW) }, name, format, written));
                     }
                 } else if let Some(t) = object.and_then(|o| r.textures.get(o)) {
-                    if written || whole && t.title.samples <= 1 && t.bytes <= VIEW {
+                    if written || whole && t.title.samples <= 1 && t.bytes() <= VIEW {
                         let t = textures.entry(t.id).or_insert_with(|| (String::new(), t.clone(), format, false));
                         (t.0, t.3) = (format!("{}{}{name}", t.0, if t.0.is_empty() { "" } else { "+" }), t.3 | written);
                     }

@@ -69,6 +69,9 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// Reflections traced on the full grid at every quality level (three switches in the title's
+    /// own table): 0 as the title has it, 1 on.
+    FullReflections,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -136,6 +139,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::FullReflections => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -171,6 +175,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -569,6 +574,8 @@ pub const PRESENTATION_SETTINGS: &[Setting<PresentationTarget>] = &[
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// Ray Reconstruction that is never paused for low memory (`LARP_RR_FORCE=1`).
 pub const RR_FORCE: &str = "force on";
+/// Neural Rendering (DLSS 5) that skips VRAM, guardrail and backoff pauses (`LARP_NR_FORCE=1`).
+pub const NR_FORCE: &str = "force on";
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -968,11 +975,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "neural_rendering",
         page: Page::Picture,
         label: "Neural Rendering (DLSS 5)",
-        about: "Off by default. Native Windows + upscaler. Get Runtimes in System. RTX 50 uses NVIDIA-signed NGX. RTX 20/30/40 uses hash-pinned openNR.",
+        about: "Off by default. Native Windows + upscaler. Force on: skips VRAM/guardrail/backoff pauses (can overfill VRAM). Get Runtimes in System.",
         target: Target::NeuralRendering,
-        choices: TitleChoices::Fixed(&[c("off", 0.0), c("on", 1.0)]),
+        choices: TitleChoices::Fixed(&[c("off", 0.0), c("on", 1.0), c(NR_FORCE, 2.0)]),
         when: When::Now,
-        env: None,
+        env: Some("LARP_NEURAL_RENDERING"),
     },
     Setting {
         key: "neural_rendering_scale",
@@ -1083,6 +1090,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: TitleChoices::Fixed(&[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)]),
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "full_reflections",
+        page: Page::Picture,
+        label: "Full-detail reflections",
+        about: "Traces ray-traced reflections at full detail at every quality level, as the title's Ultra does. Costs GPU time.",
+        target: Target::FullReflections,
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Start("the title's quality table is changed at the start"),
+        env: Some("LARP_FULL_REFLECTIONS"),
     },
     Setting {
         key: "depth_of_field",
@@ -1577,6 +1594,9 @@ mod tests {
     #[test]
     fn neural_rendering_is_opt_in_and_defaults_to_full_resolution() {
         assert_eq!(Target::NeuralRendering.layer_default(), Some("off"));
+        let nr = SETTINGS.iter().find(|s| s.key == "neural_rendering").unwrap();
+        assert_eq!(nr.choices.all(), &[c("off", 0.0), c("on", 1.0), c(NR_FORCE, 2.0)]);
+        assert_eq!(nr.env, Some("LARP_NEURAL_RENDERING"));
         let def = SETTINGS.iter().find(|s| s.key == "neural_rendering_scale").unwrap();
         assert_eq!(def.target, Target::NeuralRenderingScale);
         assert_eq!(def.target.layer_default(), Some("100%"));
@@ -1803,6 +1823,20 @@ mod tests {
         assert!(def.choices.iter().any(|c| c.text == "100%" && c.value == 1.0));
         assert!(def.choices.iter().any(|c| c.text == "125%" && c.value == 1.25));
         assert!(def.choices.iter().any(|c| c.text == "150%" && c.value == 1.50));
+    }
+
+    #[test]
+    fn full_reflections_is_an_off_by_default_option_beside_texture_detail() {
+        let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
+        assert_eq!(at("full_reflections"), at("texture_detail") + 1);
+        let s = &SETTINGS[at("full_reflections")];
+        assert_eq!((s.page, s.target), (Page::Picture, Target::FullReflections));
+        assert_eq!(s.target.layer_default(), Some("off"));
+        assert_eq!(s.choices.all(), SWITCH);
+        assert!(matches!(s.when, When::Start(_)));
+        assert_eq!(s.env, Some("LARP_FULL_REFLECTIONS"));
+        assert!(!s.target.in_block() && !s.at_launch() && !s.ini_only());
+        assert!(s.label.len() < 32 && lines(s.about, 74) <= 2, "{}", s.about);
     }
 
     #[test]

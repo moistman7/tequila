@@ -6,14 +6,16 @@ macro_rules! unused {
     ($($dll:literal $name:ident $answer:expr;)+) => {
         /// Library, name and address of each.
         pub fn imports() -> Vec<(&'static str, &'static str, usize)> {
-            vec![$({
+            let mut rows = vec![$({
                 #[allow(non_snake_case)]
                 extern "system" fn $name() -> usize {
                     once!(error, "sound: the game asked {} for {}, which nothing in it should do any more", $dll, stringify!($name));
                     $answer
                 }
                 ($dll, stringify!($name), $name as *const () as usize)
-            },)+]
+            },)+];
+            rows.push(("xapu.dll", "XApuEnqueueCommand", enqueue_address()));
+            rows
         }
     };
 }
@@ -40,8 +42,17 @@ unused! {
     "xapu.dll" XApuConnect FAILED;
     "xapu.dll" XApuDequeueResult FAILED;
     "xapu.dll" XApuDisconnect FAILED;
-    "xapu.dll" XApuEnqueueCommand FAILED;
     "xapu.dll" XApuGetResultCount NOTHING;
+}
+
+// Tequila decodes Opus locally. A subtitle listener may chain notifications
+// to this import with the console signature. No second decode or error log.
+extern "system" fn enqueue(_connection: usize, _packet: *const u8, _count: *mut u32) -> i32 {
+    FAILED as i32
+}
+
+pub fn enqueue_address() -> usize {
+    enqueue as *const () as usize
 }
 
 #[cfg(test)]
@@ -54,6 +65,11 @@ mod tests {
         assert_eq!(all.len(), 19);
         for (dll, name, address) in &all {
             assert_eq!(all.iter().filter(|other| other.1 == *name || other.2 == *address).count(), 1, "{dll} {name}");
+            if *name == "XApuEnqueueCommand" {
+                assert_eq!(*address, enqueue_address());
+                assert_eq!(enqueue(0, std::ptr::null(), std::ptr::null_mut()) as u32, FAILED as u32);
+                continue;
+            }
             // SAFETY: a function of ours without parameters.
             let function: extern "system" fn() -> usize = unsafe { std::mem::transmute(*address) };
             assert!([FAILED, NOTHING].contains(&function()));

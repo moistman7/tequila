@@ -33,11 +33,12 @@ RWTexture2D<float4> g_dst : register(u0);
 float4 at(int2 p) {
     int2 q = clamp(p, int2(0, 0), int2((int)g_src_width - 1, (int)g_src_height - 1));
     float4 c = g_src.Load(int3(q, 0));
-    // A NaN or infinity stays out of the picture.
+    // A NaN or infinity stays out of the picture. (An infinity held to 65000
+    // would be a number like any other, and the title's bloom spreads it.)
     return float4(
-        (c.r > 0.0) ? min(c.r, 65000.0) : 0.0,
-        (c.g > 0.0) ? min(c.g, 65000.0) : 0.0,
-        (c.b > 0.0) ? min(c.b, 65000.0) : 0.0,
+        (c.r > 0.0 && isfinite(c.r)) ? min(c.r, 65000.0) : 0.0,
+        (c.g > 0.0 && isfinite(c.g)) ? min(c.g, 65000.0) : 0.0,
+        (c.b > 0.0 && isfinite(c.b)) ? min(c.b, 65000.0) : 0.0,
         saturate(c.a));
 }
 
@@ -203,5 +204,37 @@ mod tests {
     fn rr_menu_bilinear_shader_compiles() {
         let code = crate::host::compile(UPSCALE_SOURCE, s!("main"), s!("cs_5_1")).unwrap();
         assert!(code.len() > 64);
+    }
+
+    #[test]
+    fn a_broken_texel_is_no_light_in_the_plain_picture() {
+        use super::sanitize::tests::{Picture, SIDE, cleaned, through, warp_device};
+        let Some(device) = warp_device() else { return };
+        let code = crate::host::compile(UPSCALE_SOURCE, s!("main"), s!("cs_5_1")).unwrap();
+        let pass = sanitize::make_pass(&device, &code).expect("the plain pass");
+        let road = [40.0, 30.0, 20.0, 1.0];
+        let mut picture: Picture = [[road; SIDE]; SIDE];
+        picture[1][1] = [f32::INFINITY, f32::INFINITY, 20.0, 1.0];
+        picture[1][3] = [f32::NAN, 30.0, 20.0, 1.0];
+        picture[3][0] = [60000.0, 30.0, -1.0, 1.0];
+        let words = |render| [SIDE as u32, SIDE as u32, render, render];
+
+        // Texel for texel: what is a number stays, however bright.
+        let same = through(&device, &pass, &picture, &words(SIDE as u32)).expect("the pass runs");
+        assert_eq!(same[1][1], [0.0, 0.0, 20.0, 1.0], "an infinity is not the brightest light there is");
+        assert_eq!(same[1][3], [0.0, 30.0, 20.0, 1.0]);
+        assert_eq!(same[3][0], [60000.0, 30.0, 0.0, 1.0]);
+        assert_eq!(same[5][5], road);
+
+        // Its 4x4 corner, twice as large: nothing beside the broken texels is brighter than the road.
+        picture[3][0] = road;
+        let brightest = |seen: &Picture| seen.iter().flatten().flat_map(|c| &c[..3]).copied().fold(0.0, f32::max);
+        let large = through(&device, &pass, &picture, &words(4)).expect("the pass runs");
+        assert!(brightest(&large) <= 40.0, "{large:?}");
+
+        // As a dispatch records it, from the clean copy: no dark dot either.
+        let clean = cleaned(&device, &picture, 3).expect("the pass runs");
+        let large = through(&device, &pass, &clean, &words(4)).expect("the pass runs");
+        assert_eq!(large, [[road; SIDE]; SIDE]);
     }
 }

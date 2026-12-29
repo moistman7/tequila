@@ -426,7 +426,7 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_DLSS_SANITIZE` | CHANGELOG.md:180 | G/dlss/sanitize.rs:161 | P/render/dlss_inputs.rs:178 | same — input cleanup enabled by default |
 | `LARP_DRAWN_LEDGER` | docs/notes/whiskey-switches.tsv:111 | docs/notes/whiskey-switches.tsv:111 | — | does not apply natively — no active classic reader found |
 | `LARP_DRAW_SCALE` | C/larp-game/src/settings.rs:989 | C/larp-game/src/settings.rs:989, H/settings.rs:297 | N/larp-game/src/settings.rs:1014, P/settings/mod.rs:120 | same — 0.2–1.5 or percent |
-| `LARP_DRIVER_THREADS` | docs/notes/native-larpsandwich.md:10 | docs/notes/native-larpsandwich.md:10 | P/render/driver.rs:266 | differs — native-only driver thread policy, 0 disables |
+| `LARP_DRIVER_THREADS` | docs/notes/native-larpsandwich.md:10 | docs/notes/native-larpsandwich.md:10 | P/render/driver.rs:394 | differs — Native holds them on the E-cores of an Intel hybrid and leaves scheduling to Windows elsewhere; 0 never pins, 1 opts into the last two processors |
 | `LARP_DSTORAGE_CACHE_GB` | L/process.rs:637 | H/modules/dstorage/store.rs:438 | P/start.rs:135 | same — 256 GiB unset, zero disables, least recently used first |
 | `LARP_DSTORAGE_LOW_IO_PRIO` | CHANGELOG.md:107 | H/modules/dstorage.rs:350 | P/system/quiet.rs:15 | same — off unset, not for what is waited for or textures, not under Wine |
 | `LARP_DSTORAGE_POOL` | docs/notes/whiskey-switches.tsv:112 | docs/notes/whiskey-switches.tsv:112 | — | does not apply natively — no active classic reader found |

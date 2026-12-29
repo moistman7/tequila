@@ -48,6 +48,8 @@ export interface MarketplaceMod {
   pageUrl: string | null
   /** How many there are; `market-img:` has them. */
   pictures: number
+  /** The list gave none; the small one may come from the mod's own page. */
+  pictureOnPage: boolean
   adult: boolean
 }
 

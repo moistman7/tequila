@@ -10,7 +10,7 @@ use serde::Serialize;
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
 mod title;
-pub use title::{Page, RR_FORCE, SETTINGS};
+pub use title::{NR_FORCE, Page, RR_FORCE, SETTINGS};
 
 // Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
 // Native-only INI choices share the parser, writer, presets and import validation.
@@ -56,6 +56,13 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
         key: s.key, page: s.page, label: s.label, about: s.about, choices: s.choices,
         default_detail: s.target.layer_default(), at_launch: s.at_launch(), free: None,
     }).chain([
+        // The native version's own row, by its key and choices (`ray_tracing` in its F10 menu).
+        FileSetting {
+            key: "ray_tracing", page: Page::Picture, label: "Ray Tracing",
+            about: "Off: faster and lighter on video memory, with darker rooms and simpler reflections. Requires Native. Applies at the next launch.",
+            choices: TitleChoices::Fixed(&[Choice { text: "hardware", value: 1.0 }, Choice { text: "software", value: 2.0 }, Choice { text: "off", value: 0.0 }]),
+            default_detail: Some("hardware"), at_launch: false, free: None,
+        },
         FileSetting {
             key: "path_tracing", page: Page::Picture, label: "Path Tracing",
             about: "Lite traces contact shadows and fills reflection guides. Full adds sun shadows and diffuse bounce. Requires Native, DLSS Ray Reconstruction and DXR 1.1.",
@@ -74,7 +81,39 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
             default_detail: Some("off"), at_launch: false, free: None,
         },
-    ]).chain(sound())
+    ]).chain(overlay()).chain(sound())
+}
+
+/// The performance overlay's mode and key and the camera's key, which only the native version keeps. (After VK v0.9.1's `perf_overlay`, `panel_key`
+/// and `first_person_key`, GPL-3.0-or-later. The choices are those of `native/crates/larp-game/src/settings.rs`.)
+fn overlay() -> [FileSetting; 3] {
+    use title::Choice;
+    const fn c(text: &'static str, value: f64) -> Choice {
+        Choice { text, value }
+    }
+    const MODES: &[Choice] = &[c("off", 0.0), c("mini", 1.0), c("simple", 2.0), c("full", 3.0)];
+    const F7: &[Choice] = &[c("f7", 118.0), c("off", 0.0)];
+    const KEYS: &[Choice] = &[
+        c("f1", 112.0), c("f2", 113.0), c("f3", 114.0), c("f4", 115.0), c("f5", 116.0), c("f6", 117.0), c("f7", 118.0), c("f8", 119.0), c("f9", 120.0),
+        c("insert", 45.0), c("home", 36.0), c("end", 35.0), c("pageup", 33.0), c("pagedown", 34.0), c("pause", 19.0), c("scrolllock", 145.0), c("off", 0.0),
+    ];
+    [
+        native(
+            "overlay_mode",
+            "Performance overlay mode",
+            "Size of the performance overlay. Its key changes this too, and the next start remembers it. Auto follows the Performance Overlay switch.",
+            MODES,
+            "launcher",
+        ),
+        native(
+            "overlay_key",
+            "Performance overlay key",
+            "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.",
+            KEYS,
+            "f9",
+        ),
+        native("first_person_key", "First-person key", "Choose Off to free F7 for another action.", F7, "f7"),
+    ]
 }
 
 /// The Sound page, which only the native version has. (The rows, their choices and texts are those of its own menu, after COROQ 1.5.1,
@@ -531,6 +570,7 @@ const PICTURE_QUALITY: &[&str] = &[
     "neural_rendering_scale",
     "texture_detail",
     "sharper_textures",
+    "full_reflections",
     "scaling_mode",
     "taa",
 ];
@@ -688,7 +728,63 @@ fn comment_only(line: &str) -> Option<String> {
     Some(format!("{leading}{}", &value[i..]))
 }
 
+/// Keys of VODKA and launchers like it that the native version takes for one of ours while the
+/// file has no line of our own (`settings/file.rs` and `settings/foreign.rs` there): theirs, ours.
+/// "Default" is no line at all here, so theirs has to go with ours, or it would count again.
+const LEGACY_ALIASES: &[(&str, &str)] = &[
+    ("color_filter", "yellow_filter"),
+    ("overlay_opacity", "panel_opacity"),
+    ("dlss_rr", "ray_reconstruction"),
+    ("fullscreen", "display_mode"),
+    ("no_vignette", "vignette"),
+];
+
+/// Keys of theirs that neither version answers to, and that players' files were seen to have.
+/// A key that is not listed may be one of a newer version, and is never touched.
+const LEGACY_DEAD: &[&str] = &[
+    "anisotropic_all",
+    "fast_simulation",
+    "fg_dilated",
+    "fg_jittered",
+    "graphics",
+    "key_icons",
+    "ds_triggers",
+    "menu_background",
+    "menu_color",
+    "menu_scale",
+    "mfg_unlocker",
+    "neural_rendering_auto_mask",
+    "neural_rendering_passes",
+    "neural_rendering_preset",
+    "neural_rendering_style",
+    "panel_key",
+    "panel_position",
+    "perf_overlay",
+    "raw_reflections",
+    "rr_mode",
+    "texture_sharpness",
+];
+
+/// `controller_speaker`, `controller_vibration_strength` and the rest of VODKA's pad options.
+/// (Our own pad lines are `bind_*` and `macro_*`.)
+fn is_legacy_dead(key: &str) -> bool {
+    LEGACY_DEAD.contains(&key) || key.starts_with("controller_")
+}
+
+/// `text` without the lines whose key `gone` says yes to; their comments stay.
+fn without_keys(text: &str, gone: impl Fn(&str) -> bool) -> String {
+    let (bom, source) = text.strip_prefix('\u{feff}').map_or(("", text), |source| ("\u{feff}", source));
+    let kept = source.split_inclusive('\n').filter_map(|line| {
+        if entry(line).is_some_and(|(key, _)| gone(key)) { comment_only(line) } else { Some(line.to_owned()) }
+    });
+    std::iter::once(bom.to_owned()).chain(kept).collect()
+}
+
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
+    let text = without_keys(text, |key| {
+        LEGACY_ALIASES.iter().any(|(theirs, ours)| *theirs == key && changes.contains_key(*ours))
+    });
+    let text = text.as_str();
     let defs: HashMap<_, _> = file_settings().map(|def| (def.key, def)).collect();
     for (key, value) in changes {
         let def = defs
@@ -825,10 +921,16 @@ pub fn take_over_rr_force(data_dir: &Path, launch: &mut crate::config::LaunchOpt
     Ok(true)
 }
 
+/// Writes `changes` into the player's file. Setting something back to its default takes the dead
+/// lines of older programs out too ([`LEGACY_DEAD`]).
 pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
     let path = path(data_dir);
     let before = read_optional(&path)?;
-    let after = rewrite(&before, changes)?;
+    let mut after = rewrite(&before, changes)?;
+    // A reset also clears what an older program left there and nothing reads.
+    if changes.values().any(|value| value == DEFAULT) {
+        after = without_keys(&after, is_legacy_dead);
+    }
     if before != after || !path.exists() {
         atomic_write(&path, after.as_bytes())?;
     }
@@ -1066,6 +1168,7 @@ mod tests {
             assert_eq!(values.get("hdr").is_some(), before.contains("hdr"));
         }
         assert!(valid_choice("ray_reconstruction", RR_FORCE));
+        assert!(valid_choice("neural_rendering", NR_FORCE));
     }
 
     #[test]
@@ -1243,6 +1346,29 @@ mod tests {
     }
 
     #[test]
+    fn every_upscaler_mode_is_saved_and_stays_through_other_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let def = SETTINGS.iter().find(|def| def.key == "upscaler_mode").unwrap();
+        assert!(def.choices.iter().any(|choice| choice.text == "native"));
+        for mode in def.choices.iter().map(|choice| choice.text) {
+            atomic_write(&path(dir), b"[picture]\r\nupscaler = dlss\r\nupscaler_mode = quality ; mine\r\n").unwrap();
+            save(dir, &Values::from([("upscaler_mode".into(), mode.into())])).unwrap();
+            assert_eq!(load(dir).unwrap()["upscaler_mode"], mode);
+            // As the game's menu writes it, and the launcher then changes something else.
+            atomic_write(&path(dir), format!("[picture]\nupscaler_mode = {mode}\n").as_bytes()).unwrap();
+            save(dir, &Values::from([("reflex".into(), "on".into())])).unwrap();
+            save(dir, &Values::new()).unwrap();
+            assert_eq!(load(dir).unwrap()["upscaler_mode"], mode);
+            // A console's preset has its own mode, and the backup brings the player's again.
+            for (console, own) in [("series-s", "balanced"), ("series-x", "quality")] {
+                assert_eq!(apply_console_preset(dir, console).unwrap()["upscaler_mode"], own);
+                assert_eq!(restore_settings_backup(dir).unwrap()["upscaler_mode"], mode);
+            }
+        }
+    }
+
+    #[test]
     fn round_trip_preserves_comments_sections_and_f10_edits() {
         let temp = tempfile::tempdir().unwrap();
         let original = concat!(
@@ -1320,6 +1446,42 @@ mod tests {
     }
 
     #[test]
+    fn the_overlays_mode_and_keys_round_trip_and_presets_leave_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        // As the game writes it when the overlay's key is pressed.
+        let text = "[picture]\noverlay_mode = simple\noverlay_key = f8\nfirst_person_key = off\n";
+        fs::create_dir_all(path(dir).parent().unwrap()).unwrap();
+        fs::write(path(dir), text).unwrap();
+        let own = load(dir).unwrap();
+        assert_eq!([&own["overlay_mode"], &own["overlay_key"], &own["first_person_key"]], ["simple", "f8", "off"]);
+        apply_console_preset(dir, "series-x").unwrap();
+        apply_ps5_pro_preset_for(dir, None).unwrap();
+        let after = load(dir).unwrap();
+        assert!(own.iter().all(|(key, value)| after.get(key) == Some(value)), "{after:?}");
+        // What Performance Overlay writes when it is switched: the mode follows it again.
+        let after = save(dir, &Values::from([("overlay_mode".into(), DEFAULT.into())])).unwrap();
+        assert!(!after.contains_key("overlay_mode") && after["overlay_key"] == "f8");
+        for key in ["overlay_mode", "overlay_key", "first_person_key"] {
+            assert!(shareable_keys().any(|of| of == key) && definitions().iter().any(|def| def.key == key && !def.advanced), "{key}");
+        }
+        assert!(!valid_choice("overlay_key", "f10") && !valid_choice("overlay_mode", "huge"));
+    }
+
+    #[test]
+    fn the_overlays_choices_are_the_native_versions() {
+        let source = include_str!("../../../native/crates/larp-game/src/settings.rs");
+        let texts = |rows: &str| rows.split("c(\"").skip(1).map(|c| c.split_once('"').unwrap().0.to_owned()).collect::<Vec<_>>();
+        for def in overlay() {
+            let row = source.split_once(&format!("key: \"{}\",", def.key)).unwrap().1.split_once("when:").unwrap().0;
+            assert!(row.contains(&format!("label: \"{}\",", def.label)), "{}", def.key);
+            let list = ["OVERLAY_MODES", "OVERLAY_KEYS"].into_iter().find(|name| row.contains(name));
+            let theirs = list.map_or(row, |name| source.split_once(&format!("const {name}: &[Choice] = &[")).unwrap().1.split_once("];").unwrap().0);
+            assert_eq!(def.choices.iter().map(|c| c.text).collect::<Vec<_>>(), texts(theirs), "{}", def.key);
+        }
+    }
+
+    #[test]
     fn an_output_is_a_name_of_windows_and_nothing_that_breaks_the_file() {
         for bad in ["Speakers", "{a} ; b", "{a}\r\nupscaler = off", "{a b}", ""] {
             assert!(!valid_choice("audio_device", bad), "{bad}");
@@ -1345,6 +1507,69 @@ mod tests {
                 _ => texts(row),
             };
             assert_eq!(def.choices.iter().map(|c| c.text).collect::<Vec<_>>(), theirs, "{}", def.key);
+        }
+    }
+
+    /// The keys are those of a player's log; the values are examples.
+    const FROM_VODKA: &str = concat!(
+        "\u{feff}; mine\r\n[picture]\r\nfullscreen = off\r\nmfg_unlocker = on\r\ngraphics = high\r\n",
+        "panel_position = top-left\r\noverlay_opacity = 40%\r\nraw_reflections = on ; sharper\r\nkey_icons = xbox\r\n",
+        "ds_triggers = on\r\nno_vignette = on\r\nfg_dilated = on\r\nfg_jittered = off\r\nmenu_background = 1\r\n",
+        "menu_color = pink\r\ncontroller_speaker = both\r\ncontroller_vibration_strength = 7\r\ndlss_rr = on\r\n",
+        "color_filter = 25%\r\nnewer_key = 1\r\nbind_a = pad:b\r\nhdr = on\r\n",
+    );
+
+    fn keys(text: &str) -> Vec<&str> {
+        text.trim_start_matches('\u{feff}').lines().filter_map(entry).map(|(key, _)| key).collect()
+    }
+
+    #[test]
+    fn a_reset_takes_out_what_older_programs_left() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        atomic_write(&path(dir), FROM_VODKA.as_bytes()).unwrap();
+        // Any other change leaves their lines alone.
+        save(dir, &Values::from([("motion_blur".into(), "off".into())])).unwrap();
+        let text = read_optional(&path(dir)).unwrap();
+        assert!(keys(FROM_VODKA).iter().all(|key| keys(&text).contains(key)), "{text}");
+        // One row back to its default: the dead lines go, what still counts elsewhere stays.
+        save(dir, &Values::from([("motion_blur".into(), DEFAULT.into())])).unwrap();
+        let text = read_optional(&path(dir)).unwrap();
+        let left = ["fullscreen", "overlay_opacity", "no_vignette", "dlss_rr", "color_filter", "newer_key", "bind_a", "hdr"];
+        assert_eq!(keys(&text), left);
+        assert!(text.starts_with("\u{feff}; mine\r\n[picture]\r\n") && text.contains("; sharper\r\n"), "{text}");
+    }
+
+    #[test]
+    fn a_setting_that_is_reset_does_not_come_back_by_its_old_name() {
+        for (theirs, ours) in LEGACY_ALIASES {
+            // (The file may have both, or theirs alone.)
+            for own in ["", "\n[untested]\nX = off\n"] {
+                let text = format!("[picture]\n{theirs} = on ; why\nhdr = on\n{}", own.replace('X', ours));
+                let after = rewrite(&text, &Values::from([((*ours).into(), DEFAULT.into())])).unwrap();
+                assert_eq!(keys(&after), ["hdr"], "{theirs}: {after}");
+                assert!(after.contains("; why"), "{after}");
+            }
+        }
+        // A new choice takes its place as well, and a preset's does.
+        let rr = Values::from([("ray_reconstruction".into(), "off".into())]);
+        assert_eq!(keys(&rewrite("dlss_rr = on\n", &rr).unwrap()), ["ray_reconstruction"]);
+        let after = rewrite(FROM_VODKA, &console_values("series-x")).unwrap();
+        assert!(!keys(&after).contains(&"dlss_rr") && keys(&after).contains(&"controller_speaker"), "{after}");
+    }
+
+    #[test]
+    fn no_setting_of_ours_is_an_old_key() {
+        for def in file_settings() {
+            assert!(!is_legacy_dead(def.key) && !LEGACY_ALIASES.iter().any(|(theirs, _)| *theirs == def.key), "{}", def.key);
+        }
+        for (theirs, ours) in LEGACY_ALIASES {
+            assert!(!is_legacy_dead(theirs) && file_settings().any(|def| def.key == *ours), "{theirs}");
+        }
+        // Nor one that only the native version has.
+        let native = include_str!("../../../native/crates/larp-game/src/settings.rs");
+        for key in LEGACY_DEAD.iter().chain(LEGACY_ALIASES.iter().map(|(theirs, _)| theirs)) {
+            assert!(!native.contains(&format!("key: \"{key}\"")) && !native.contains(&format!("\n        \"{key}\",")), "{key}");
         }
     }
 

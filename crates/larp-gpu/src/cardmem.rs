@@ -3181,7 +3181,7 @@ mod tests {
         assert_eq!(p.bounces, 1);
     }
 
-    /// Ememas07's report (RTX 4060 8 GB, budget about 6.4 GB): closing photo
+    /// Marc Mas' report (RTX 4060 8 GB, budget about 6.4 GB): closing photo
     /// mode's field of view brought far objects into the nearest band, which
     /// level 2 leaves whole, and the card went from 6.3 to 6.6 GB.
     #[test]

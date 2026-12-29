@@ -10,6 +10,7 @@
 #endif
 // v numbers trace rounding and branch joins to the unmasked form-0 program.
 #include "gbuffer_words.hlsli"
+#include "road_normals.hlsli"
 
 cbuffer CB0 : register(b0, space0) { uint4 root[5]; }
 cbuffer CB128 : register(b128, space1) { float4 cb128[4096]; }
@@ -39,18 +40,12 @@ uint multiplyHigh(uint a, uint b)
     return uint((uint64_t(a) * uint64_t(b)) >> 32);
 }
 
-// Compute explicit gradients and sample branchlessly with SampleGrad so
-// divergent per-layer blocks never invoke implicit-derivative Sample, and
-// invalid/non-finite footprints collapse cleanly to zero gradients.
-float4 roadNormal(Texture2D<float4> tex, SamplerState state, float2 uv)
+// The layer can be absent in a neighbouring pixel. Use the gradients
+// from the UV join and retain Native's fallback for invalid footprints.
+float4 roadNormal(Texture2D<float4> tex, SamplerState state, float2 uv, float4 grad)
 {
-    float2 gx = ddx(uv);
-    float2 gy = ddy(uv);
-    bool ok = all(isfinite(uv)) && all(isfinite(gx)) && all(isfinite(gy));
-    float2 safeUV = ok ? uv : float2(0.0f, 0.0f);
-    float2 safeGX = ok ? gx : float2(0.0f, 0.0f);
-    float2 safeGY = ok ? gy : float2(0.0f, 0.0f);
-    return tex.SampleGrad(state, safeUV, safeGX, safeGY);
+    bool ok = all(isfinite(uv)) && all(isfinite(grad));
+    return tex.SampleGrad(state, ok ? uv : 0.0f, ok ? grad.xy : 0.0f, ok ? grad.zw : 0.0f);
 }
 
 struct Input {
@@ -2098,6 +2093,15 @@ Output main(Input input)
     float v4284, v4285, v4286, v4287, v4288, v4289, v4290, v4291;
     float v4292, v4293, v4294;
 
+    // Reuse the texture and dimensions needed by GatherRed below. Only
+    // the four normal maps lose the sharpening bias, never colour or detail.
+    uint v5760 = descriptors.Load(((v10.x >> 5u) << 2u) + 588u);
+    Texture2D<float4> v5765 = ResourceDescriptorHeap[(min((v5760 & 0xfffffffu), 0xf423fu))];
+    uint4 v5766 = dimensions(v5765);
+    float normalScale = roadNormalScale(v5765, normalSampler, v5766.xy, uint2(input.pos.xy));
+    float4 grad0 = roadGradients(float2(uv0x, uv0y), normalScale);
+    float4 grad1 = roadGradients(float2(uv1x, uv1y), normalScale);
+
     // Blend the four detail normals. Each sample uses the selected, transformed UV.
     if (!(v3889 && v3875)) {
         v4284 = 0.0f;
@@ -2242,7 +2246,7 @@ Output main(Input input)
         float4 v4168 = cb128[26u + zero];
         float v4176 = sqrt(max(0.0001f, (mad(-v4164, v4164, mad(-v4163, v4163, 1.0f)))));
         Texture2D<float4> v4180 = ResourceDescriptorHeap[textureSlot(material3.w)];
-        float4 detailA = roadNormal(v4180, normalSampler, float2(v3908, v3907));
+        float4 detailA = roadNormal(v4180, normalSampler, float2(v3908, v3907), useUV0A ? grad0 : grad1);
         float v4188 = v4166.x * mad(detailA.y, 2.0f, -1.0f);
         float v4189 = v4166.x * mad(detailA.x, 2.0f, -1.0f);
         float v4192 = mad(v4163, v4076, v4188);
@@ -2428,7 +2432,7 @@ Output main(Input input)
         float4 v4562 = cb128[26u + zero];
         float v4570 = sqrt(max(0.0001f, (mad(-v4558, v4558, mad(-v4557, v4557, 1.0f)))));
         Texture2D<float4> v4574 = ResourceDescriptorHeap[textureSlot(material2.z)];
-        float4 detailB = roadNormal(v4574, normalSampler, float2(v4300, v4299));
+        float4 detailB = roadNormal(v4574, normalSampler, float2(v4300, v4299), useUV0B ? grad0 : grad1);
         float v4581 = v4560.y * mad(detailB.y, 2.0f, -1.0f);
         float v4582 = v4560.y * mad(detailB.x, 2.0f, -1.0f);
         float v4585 = mad(v4557, v4468, v4581);
@@ -2624,7 +2628,7 @@ Output main(Input input)
         float4 v4953 = cb128[26u + zero];
         float v4961 = sqrt(max(0.0001f, (mad(-v4949, v4949, mad(-v4948, v4948, 1.0f)))));
         Texture2D<float4> v4965 = ResourceDescriptorHeap[textureSlot(material2.w)];
-        float4 detailC = roadNormal(v4965, normalSampler, float2(v4693, v4692));
+        float4 detailC = roadNormal(v4965, normalSampler, float2(v4693, v4692), useUV0C ? grad0 : grad1);
         float v4972 = v4951.z * mad(detailC.y, 2.0f, -1.0f);
         float v4973 = v4951.z * mad(detailC.x, 2.0f, -1.0f);
         float v4976 = mad(v4948, v4861, v4972);
@@ -2820,7 +2824,7 @@ Output main(Input input)
         float4 v5344 = cb128[26u + zero];
         float v5352 = sqrt(max(0.0001f, (mad(-v5339, v5339, mad(-v5340, v5340, 1.0f)))));
         Texture2D<float4> v5356 = ResourceDescriptorHeap[textureSlot(material1.w)];
-        float4 detailD = roadNormal(v5356, normalSampler, float2(v5084, v5083));
+        float4 detailD = roadNormal(v5356, normalSampler, float2(v5084, v5083), useUV0D ? grad0 : grad1);
         float v5364 = v5342.w * mad(detailD.y, 2.0f, -1.0f);
         float v5365 = v5342.w * mad(detailD.x, 2.0f, -1.0f);
         float v5368 = mad(v5340, v5252, v5364);
@@ -3028,9 +3032,6 @@ Output main(Input input)
     } else {
         v5753 = 0u;
     }
-    uint v5760 = descriptors.Load(((v10.x >> 5u) << 2u) + 588u);
-    Texture2D<float4> v5765 = ResourceDescriptorHeap[(min((v5760 & 0xfffffffu), 0xf423fu))];
-    uint4 v5766 = dimensions(v5765);
     uint v5769 = v5766.x - 1u;
     uint v5773 = ((v5769 >> 2u) & 16383u) | ((v5766.y - 1u) << 14u);
     float v5774 = v5730 * input.t3.x;

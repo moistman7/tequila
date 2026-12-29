@@ -62,8 +62,9 @@ pub const CLASSIC_CHOSEN: &str = "native: classic chosen by the player";
 /// What `tequila.exe` says before the reason it starts the classic version instead.
 pub const NOT_USED: &str = "native: not used:";
 /// So long the game may take to end by itself once its `tequila.exe` is gone: one second for the engine, eight for the
-/// saves (`native/`'s `system::ending`), and some to spare. It is ended only after that.
-pub const ENDS_WITHIN: Duration = Duration::from_secs(12);
+/// saves (`native/`'s `system::ending`), and some to spare. Preparation takes longer: its compiler has 12 seconds to stop
+/// and five more to be gone (`PATIENCE` and `LEAVES` in `native/`'s `render::prepare`). It is ended only after that.
+pub const ENDS_WITHIN: Duration = Duration::from_secs(20);
 
 pub const RUNNING: &str = "The native game is still running. Close it first.";
 
@@ -159,6 +160,14 @@ pub fn environment(config: &Config, logs: &Path, inherited_log: Option<PathBuf>)
     // ("all", which leaves out the menu's moving pictures too, is only to be chosen in the game's own menu.)
     if launch.skip_intro && kept(config, "skip_intro").is_none_or(|v| !v.eq_ignore_ascii_case("all")) {
         set.push(("LARP_SKIP_INTRO", "on".into()));
+    }
+    if !launch.rdna2_shadow_fix {
+        set.push(("LARP_RDNA2_BENT_CONES", "0".into()));
+        set.push(("LARP_RDNA2_NIGHT_SHADOWS", "0".into()));
+    }
+    // Native defaults to on. Leave an inherited troubleshooting override intact.
+    if !launch.fast_startup {
+        set.push(("LARP_FAST_STARTUP", "0".into()));
     }
     if inherited_log.is_none() {
         set.push(("LARP_LOG_FILE", logs.join(START_LOG).to_string_lossy().into_owned()));
@@ -281,6 +290,12 @@ fn made(folder: &Path) -> Vec<PathBuf> {
     all
 }
 
+/// The shaders and pipelines among what a start made in `folder`, whether there or not. (The program is none of them.)
+pub fn made_shaders(folder: &Path) -> Vec<PathBuf> {
+    let is_program = |path: &Path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(PROGRAM));
+    made(folder).into_iter().filter(|path| !is_program(path)).collect()
+}
+
 pub fn state(config: &Config) -> Result<State> {
     let Some(folder) = folder(&config.paths.larp_exe) else { bail!("Select the TEQUILA executable (tequila.exe)") };
     let cache = &config.paths.cache_dir;
@@ -359,7 +374,7 @@ fn in_use(path: &Path) -> bool {
     fs::File::open(path).is_err_and(|e: io::Error| cfg!(windows) && e.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
-pub use sys::{Game, free, game, helpers_of, is_helper_process, is_native_process, running};
+pub use sys::{Game, at_work, free, game, helpers_of, is_helper_process, is_native_process, running};
 
 #[cfg(windows)]
 mod sys {
@@ -549,6 +564,14 @@ mod sys {
         processes().into_iter().any(|(pid, parent)| is_native_process(pid) && !is_helper_process(parent))
     }
 
+    /// Whether any `tequila.exe` of this install runs, the game's program in `folder` or the one that starts it, whatever
+    /// it does: also those that only prepare something.
+    pub fn at_work(folder: &Path) -> bool {
+        processes().into_iter().filter_map(|(pid, _)| program(pid)).any(|path| {
+            same(path.parent(), folder) || folder.parent().is_some_and(|root| same(path.parent(), root))
+        })
+    }
+
     /// What `tequila.exe` (`pid`) has started and still runs: the makers of the pack and of the pipelines. Not the game,
     /// which ends by itself when `tequila.exe` does.
     pub fn helpers_of(pid: u32) -> Vec<Game> {
@@ -655,6 +678,10 @@ mod sys {
     }
 
     pub fn running() -> bool {
+        false
+    }
+
+    pub fn at_work(_folder: &Path) -> bool {
         false
     }
 
@@ -801,6 +828,22 @@ mod tests {
     }
 
     #[test]
+    fn fast_startup_is_independent_of_intro_movies() {
+        let logs = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.data_dir = logs.path().into();
+        config.launch = serde_json::from_str(r#"{"skipIntro":false}"#).unwrap();
+        assert!(config.launch.fast_startup);
+        let vars = environment(&config, logs.path(), None);
+        assert!(!vars.iter().any(|(key, _)| matches!(*key, "LARP_SKIP_INTRO" | "LARP_FAST_STARTUP")));
+        config.launch = serde_json::from_str(r#"{"skipIntro":true,"fastStartup":false}"#).unwrap();
+        let vars = environment(&config, logs.path(), None);
+        assert!(vars.contains(&("LARP_SKIP_INTRO", "on".into())));
+        assert!(vars.contains(&("LARP_FAST_STARTUP", "0".into())));
+        assert_eq!(serde_json::to_value(&config.launch).unwrap()["fastStartup"], false);
+    }
+
+    #[test]
     fn a_native_start_is_given_what_the_classic_one_gets_as_arguments() {
         let mut config = Config::default();
         config.launch.console = "series-x".into();
@@ -821,6 +864,12 @@ mod tests {
         assert!(set.contains(&("LARP_CARD_BUDGET_MB", "6000".into())));
         assert!(!set.iter().any(|(name, _)| *name == "LARP_STREAM_BUDGET_MB"));
         assert!(set.iter().any(|(name, to)| *name == "LARP_LOG_FILE" && Path::new(to).is_absolute()));
+        assert!(!set.iter().any(|(name, _)| matches!(*name, "LARP_RDNA2_BENT_CONES" | "LARP_RDNA2_NIGHT_SHADOWS")));
+        config.launch.rdna2_shadow_fix = false;
+        let set_off = environment(&config, logs.path(), None);
+        assert!(set_off.contains(&("LARP_RDNA2_BENT_CONES", "0".into())));
+        assert!(set_off.contains(&("LARP_RDNA2_NIGHT_SHADOWS", "0".into())));
+        config.launch.rdna2_shadow_fix = true;
         // A log the player asked for stays.
         let set = environment(&config, logs.path(), Some("D:/x.log".into()));
         assert!(!set.iter().any(|(name, _)| *name == "LARP_LOG_FILE"));
@@ -901,6 +950,7 @@ mod tests {
         let family = helpers_of(helper.id());
         assert_eq!(family.len(), 1);
         assert!(is_native_process(family[0].pid) && is_helper_process(helper.id()));
+        assert!(at_work(&native) && !at_work(&temp.path().join("other/native")));
         assert!(game(Some(&native)).is_none() && (real || !running()));
         assert!(crate::game_state::sample(None, None).is_none_or(|s| s.pid != helper.id() && s.pid != family[0].pid));
         for process in &family {

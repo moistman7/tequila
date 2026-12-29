@@ -257,7 +257,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
             ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_scale"]),
             ("look.section.world", &["crowd_density", "traffic_density"]),
-            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+path_tracing", "+standalone_rtao", "+rr_preset", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
+            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+path_tracing", "+standalone_rtao", "+rr_preset", "reflection_quality", "full_reflections", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
         ],
     ),
     (
@@ -385,6 +385,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+ds_lightbar",
                     "+ds_haptics",
                     "+haptics_gain",
+                    "+haptics_boost",
+                    "+ds_trigger_boost",
+                    "+ds_touchpad",
+                    "+ds_touch_speed",
+                    "+pad_background",
                     "+generic_pads",
                     "*pad_map",
                     "+hid_pads",
@@ -1193,7 +1198,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                     Item::Opt(o)=>matches!(s.opts[o].def.key,
                         "resolution"|"frame_rate"|"frame_generation"|"reflex"|"upscaler"|"upscaler_mode"|
                         "upscaler_sharpening"|"texture_detail"|"sharper_textures"|"motion_blur"|"exposure"|"color_temperature"|
-                        "nr_passes"|"nr_color_tone"|"gamma"|"reflection_quality"|"scaling_mode")
+                        "nr_passes"|"nr_color_tone"|"gamma"|"reflection_quality"|"full_reflections"|"scaling_mode")
                         && !unused(s,&s.opts[o]),
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
                         "picture_preset"|"graphics_preset"|"aspect_ratio"|"ray_tracing"|"ray_reconstruction"|"path_tracing"|"standalone_rtao"|"sharpener"|"shadow_lift"
@@ -3124,7 +3129,7 @@ fn view(s: &State) -> View {
                     let r = neural::row(k);
                     Line::Row {
                         label: neural::label(k), value: r.values[r.at].clone(), values: r.values,
-                        control: if matches!(k, "enabled" | "mask" | "ui") { Control::Switch(r.at == 1) } else { Control::Choice }, dim: false, pending: false,
+                        control: if matches!(k, "mask" | "ui") { Control::Switch(r.at == 1) } else { Control::Choice }, dim: false, pending: false,
                     }
                 }
                 Item::Heap => {
@@ -3626,7 +3631,7 @@ fn view(s: &State) -> View {
         if let Item::Opt(o)=item {
             let impact=match s.opts[o].def.key {
                 "resolution"|"upscaler_mode"|"scaling_mode"|"reflection_quality"=>Some("High"),
-                "texture_detail"|"sharper_textures"|"motion_blur"|"frame_generation"=>Some("Medium"),
+                "texture_detail"|"sharper_textures"|"motion_blur"|"frame_generation"|"full_reflections"=>Some("Medium"),
                 "exposure"|"color_temperature"|"gamma"|"upscaler_sharpening"=>Some("Low"),
                 _=>None,
             };
@@ -3906,7 +3911,8 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
         "upscaler_mode" => {
             let r = match &opt.env {
                 Some((_, v)) => *v,
-                None => pick.map_or(0.5, |i| opt.def.choices[i].value),
+                // (Two thirds if nothing is chosen: `render::upscaler`.)
+                None => pick.map_or(2.0 / 3.0, |i| opt.def.choices[i].value),
             };
             let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
             Some((side(w), side(h)))
@@ -3924,6 +3930,8 @@ const PROBE: (u32, u32) = (1280, 720);
 
 /// Opens the menu where it was (the pause menu's Darner menu entry,
 /// `crate::panels::f1::base::achievements::pause`).
+// (The pause menu has no such entry here yet.)
+#[allow(dead_code)]
 pub(super) fn open_from_pause(s: &mut State) {
     menu::open_now(s);
     settle_top(s);

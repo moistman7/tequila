@@ -62,9 +62,15 @@ static CURSOR_X: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_Y: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static HOVER_SEQ: AtomicU64 = AtomicU64::new(0);
 static HOVER_TAKEN: AtomicU64 = AtomicU64::new(0);
+static MAP_MOVE_SEQ: AtomicU64 = AtomicU64::new(0);
+static MAP_MOVE_TAKEN: AtomicU64 = AtomicU64::new(0);
 static MAP_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ZOOM_WHEEL: AtomicI32 = AtomicI32::new(0);
 static DRAG: Mutex<Option<DragStep>> = Mutex::new(None);
+/// A PlayStation pad's touchpad on the map, since the map last took it: the
+/// pan (normalized to the screen) and the zoom (wheel units). From GIN TONIC
+/// AMERICA / VODKA 0.9.2's `gameinput/menumouse.rs` (GPL-3.0-or-later).
+static TOUCH: Mutex<([f32; 2], i32)> = Mutex::new(([0.0; 2], 0));
 
 fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -79,6 +85,16 @@ pub fn cursor_norm() -> [f32; 2] {
 pub fn take_hover_if_moved() -> Option<[f32; 2]> {
     let seq = HOVER_SEQ.load(Ordering::Acquire);
     (HOVER_TAKEN.swap(seq, Ordering::AcqRel) != seq).then(cursor_norm)
+}
+
+/// The cursor on the map, if the mouse moved since the map last took it.
+pub fn take_map_cursor_if_moved() -> Option<[f32; 2]> {
+    let seq = MAP_MOVE_SEQ.load(Ordering::Acquire);
+    if !map_cursor_active() {
+        MAP_MOVE_TAKEN.store(seq, Ordering::Release);
+        return None;
+    }
+    (MAP_MOVE_TAKEN.swap(seq, Ordering::AcqRel) != seq).then(cursor_norm)
 }
 
 /// The map's cursor follows the mouse (it moved, clicked or scrolled on the map).
@@ -100,16 +116,49 @@ pub fn take_drag() -> Option<DragStep> {
     lock(&DRAG).take()
 }
 
+/// The touchpad moved the map by `pan` (normalized, the way the finger went)
+/// and zoomed it by `zoom` (wheel units). `LARP_DS_TOUCH_INVERT=1`: the finger
+/// pulls the map along instead of moving across it.
+pub(super) fn touch_map(pan: [f32; 2], zoom: i32) {
+    if (pan == [0.0; 2] && zoom == 0) || !pan.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    on_pad_activity();
+    static PULLS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_DS_TOUCH_INVERT").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    });
+    let way = if *PULLS { 1.0 } else { -1.0 };
+    let mut touch = lock(&TOUCH);
+    touch.0[0] += pan[0] * way;
+    touch.0[1] += pan[1] * way;
+    touch.1 = touch.1.saturating_add(zoom);
+}
+
+/// The touchpad's drag and zoom since they were last taken.
+pub fn take_touch() -> (Option<DragStep>, i32) {
+    let (pan, zoom) = std::mem::replace(&mut *lock(&TOUCH), ([0.0; 2], 0));
+    let step = (pan != [0.0; 2]).then(|| DragStep {
+        prev_norm: [0.5; 2],
+        cur_norm: [0.5 + pan[0], 0.5 + pan[1]],
+        dx_px: (pan[0] * 1920.0).round() as i32,
+        dy_px: (pan[1] * 1080.0).round() as i32,
+    });
+    (step, zoom)
+}
+
 fn clear_map_inputs() {
     ZOOM_WHEEL.store(0, Ordering::Relaxed);
     *lock(&DRAG) = None;
+    MAP_MOVE_TAKEN.store(MAP_MOVE_SEQ.load(Ordering::Acquire), Ordering::Release);
+    *lock(&TOUCH) = ([0.0; 2], 0);
 }
 
 /// Discard any gesture interrupted by focus loss or a panel of ours.
 pub(super) fn cancel() {
     lock(&UI).sync(UiMode::None);
-    // A hover waiting for the title's next frame belongs to the old menu.
+    // A hover or map move waiting for the title's next frame belongs to the old screen.
     HOVER_TAKEN.store(HOVER_SEQ.load(Ordering::Acquire), Ordering::Release);
+    MAP_MOVE_TAKEN.store(MAP_MOVE_SEQ.load(Ordering::Acquire), Ordering::Release);
 }
 
 /// Real host gamepad input arrived: yield the map cursor back to the controller
@@ -117,6 +166,7 @@ pub(super) fn cancel() {
 pub(super) fn on_pad_activity() {
     let was_cursor = MAP_CURSOR_ACTIVE.swap(false, Ordering::Relaxed);
     let had_wheel = ZOOM_WHEEL.swap(0, Ordering::Relaxed) != 0;
+    MAP_MOVE_TAKEN.store(MAP_MOVE_SEQ.load(Ordering::Acquire), Ordering::Release);
     if !was_cursor && !had_wheel {
         return;
     }
@@ -332,6 +382,10 @@ fn ignored_while_held_out(message: u32) -> bool {
 /// the cursor's position, clicks, drags and the wheel. Returns whether it
 /// was taken (the bindings do not see it).
 pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    window_message_with_size(mode, client(hwnd), message, wparam, lparam)
+}
+
+fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32, wparam: usize, lparam: isize) -> bool {
     let mut ui = lock(&UI);
     ui.sync(mode);
     if mode == UiMode::None {
@@ -341,15 +395,15 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
         return true;
     }
     let at = ((lparam & 0xffff) as u16 as i16 as i32, ((lparam >> 16) & 0xffff) as u16 as i16 as i32);
-    let size = client(hwnd);
     let norm = size.map_or_else(cursor_norm, |s| norm_at(at.0, at.1, s));
-    let place = |norm: [f32; 2]| {
+    let place = |norm: [f32; 2]| -> bool {
         let moved = cursor_norm() != norm;
         CURSOR_X.store(norm[0].to_bits(), Ordering::Relaxed);
         CURSOR_Y.store(norm[1].to_bits(), Ordering::Relaxed);
         if moved {
             HOVER_SEQ.fetch_add(1, Ordering::AcqRel);
         }
+        moved
     };
     let map = mode == UiMode::Map;
     match message {
@@ -361,11 +415,11 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                 if !already_active && !moved_enough && !ui.lmb.down && !ui.mmb.down {
                     return false;
                 }
-                if size.is_some() {
-                    place(norm);
-                }
                 set_map_cursor_active(true);
                 let step = ui.lmb.moved(at, norm).or_else(|| ui.mmb.moved(at, norm));
+                if size.is_some() && ((!ui.lmb.down && !ui.mmb.down) || step.is_some()) && place(norm) {
+                    MAP_MOVE_SEQ.fetch_add(1, Ordering::AcqRel);
+                }
                 if let Some(((dx, dy), prev)) = step {
                     let mut drag = lock(&DRAG);
                     match drag.as_mut() {
@@ -382,12 +436,19 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
             }
         }
         wm::WM_LBUTTONDOWN => {
-            place(norm);
-            ui.lmb.press(at, norm);
             if map {
+                if !map_cursor_active() {
+                    if size.is_some() {
+                        place(norm);
+                    }
+                    MAP_MOVE_SEQ.fetch_add(1, Ordering::AcqRel);
+                }
+                ui.lmb.press(at, norm);
                 ui.last_xy = Some(at);
                 set_map_cursor_active(true);
             } else {
+                place(norm);
+                ui.lmb.press(at, norm);
                 ui.pulse(A);
             }
         }
@@ -397,7 +458,12 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
             }
         }
         wm::WM_MBUTTONDOWN if map => {
-            place(norm);
+            if !map_cursor_active() {
+                if size.is_some() {
+                    place(norm);
+                }
+                MAP_MOVE_SEQ.fetch_add(1, Ordering::AcqRel);
+            }
             ui.last_xy = Some(at);
             set_map_cursor_active(true);
             ui.mmb.press(at, norm);
@@ -620,5 +686,71 @@ mod tests {
         on_pad_activity();
         assert!(!map_cursor_active());
         assert_eq!(ZOOM_WHEEL.load(Ordering::Relaxed), 0);
+    }
+
+    fn lp(x: i32, y: i32) -> isize {
+        ((y as u16 as usize) << 16 | (x as u16 as usize)) as isize
+    }
+
+    #[test]
+    fn map_cursor_move_is_consumed_once_and_stationary_click_preserves_snap() {
+        let _guard = lock(&CURSOR_TEST);
+        cancel();
+        let sz = Some((1000, 1000));
+        // Activate cursor on the map via mouse move.
+        window_message_with_size(UiMode::Map, sz, wm::WM_MOUSEMOVE, 0, lp(200, 200));
+        assert_eq!(take_map_cursor_if_moved(), None);
+        window_message_with_size(UiMode::Map, sz, wm::WM_MOUSEMOVE, 0, lp(250, 300));
+        assert!(map_cursor_active());
+        assert_eq!(take_map_cursor_if_moved(), Some([0.25, 0.30]));
+        // Consumed once: resting on a magnetically snapped POI produces no further move writes.
+        assert_eq!(take_map_cursor_if_moved(), None);
+
+        // Stationary LMB click + 2 px tremor (< DRAG_THRESHOLD_SQ = 16) must not bump map move.
+        window_message_with_size(UiMode::Map, sz, wm::WM_LBUTTONDOWN, MK_LBUTTON, lp(250, 300));
+        assert_eq!(take_map_cursor_if_moved(), None);
+        window_message_with_size(UiMode::Map, sz, wm::WM_MOUSEMOVE, MK_LBUTTON, lp(252, 301));
+        assert_eq!(take_map_cursor_if_moved(), None);
+        assert_eq!(take_drag(), None);
+        window_message_with_size(UiMode::Map, sz, wm::WM_LBUTTONUP, 0, lp(252, 301));
+        assert_eq!(take_map_cursor_if_moved(), None);
+
+        // Stationary MMB click while active also preserves snap.
+        window_message_with_size(UiMode::Map, sz, wm::WM_MBUTTONDOWN, MK_MBUTTON, lp(250, 300));
+        assert_eq!(take_map_cursor_if_moved(), None);
+        window_message_with_size(UiMode::Map, sz, wm::WM_MBUTTONUP, 0, lp(250, 300));
+
+        // Drag past threshold fires both drag step and cursor move.
+        window_message_with_size(UiMode::Map, sz, wm::WM_LBUTTONDOWN, MK_LBUTTON, lp(250, 300));
+        window_message_with_size(UiMode::Map, sz, wm::WM_MOUSEMOVE, MK_LBUTTON, lp(270, 310));
+        assert!(take_drag().is_some());
+        assert_eq!(take_map_cursor_if_moved(), Some([0.27, 0.31]));
+        assert_eq!(take_map_cursor_if_moved(), None);
+        window_message_with_size(UiMode::Map, sz, wm::WM_LBUTTONUP, 0, lp(270, 310));
+
+        // After pad yields the cursor, a fresh click activates AND positions the cursor.
+        on_pad_activity();
+        assert!(!map_cursor_active());
+        assert_eq!(take_map_cursor_if_moved(), None);
+        window_message_with_size(UiMode::Map, sz, wm::WM_LBUTTONDOWN, MK_LBUTTON, lp(400, 500));
+        assert!(map_cursor_active());
+        assert_eq!(take_map_cursor_if_moved(), Some([0.40, 0.50]));
+        assert_eq!(take_map_cursor_if_moved(), None);
+        window_message_with_size(UiMode::Map, sz, wm::WM_LBUTTONUP, 0, lp(400, 500));
+
+        // Wheel delta still fires independently without requiring a cursor move.
+        ZOOM_WHEEL.store(120, Ordering::Relaxed);
+        assert_eq!(take_map_cursor_if_moved(), None);
+        assert_eq!(take_zoom_wheel(), 120);
+
+        // Pending map move is cleared by cancel() and on_pad_activity().
+        window_message_with_size(UiMode::Map, sz, wm::WM_MOUSEMOVE, 0, lp(450, 550));
+        cancel();
+        assert_eq!(take_map_cursor_if_moved(), None);
+        window_message_with_size(UiMode::Map, sz, wm::WM_MOUSEMOVE, 0, lp(500, 600));
+        window_message_with_size(UiMode::Map, sz, wm::WM_MOUSEMOVE, 0, lp(520, 620));
+        on_pad_activity();
+        assert_eq!(take_map_cursor_if_moved(), None);
+        cancel();
     }
 }

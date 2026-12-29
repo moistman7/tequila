@@ -14,10 +14,16 @@
 //!
 //! The engine hands the memory for commands out in the jobs' order: the first one that is not done can always go on, one far behind it waits until those
 //! before it are done. Were every thread in a job it took ahead of its turn, the first one could wait in the ring for them, and they for it. At least
-//! two of the title's five to eight workers therefore always take the oldest job ([`ahead_limit`]).
+//! two of the title's five to eight workers therefore always take the oldest job ([`ahead_limit`]). And a job only goes ahead of its turn if it can have
+//! enough of that memory first: else it stands still in the middle of a draw, and may hold what the first one needs ([`super::command_pages`]).
+//! `LARP_PC_ORDER_PAGES=0` leaves that out, as up to 0.8.2-rc2.
 //!
 //! Whoever records a long job goes before the engine's other threads as long as it does ([`raise`]): the engine's workers stand above its recording
 //! threads, and pushed the lighting's off its processor twelve times a frame.
+//!
+//! The title's own five, each with a second context of its own, keep the previous choice and 3 ms ([`usual`]): in the reports of v0.8.0 and v0.8.1 every
+//! game that stood still for good had that pool, on PCs where v0.7.2 played for hours. (No report has the threads' stacks: why is not proven.) Three jobs ahead leave two of five threads for the
+//! order, where every larger pool has three or more. `LARP_PC_ORDER_TUNE=1` has the new choice there too.
 //!
 //! LARP_PC_JOB_ORDER=0 disables promotion. When lending, a worker can still take the oldest drawing job if all compute contexts are busy.
 //!
@@ -28,6 +34,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use super::beside::{self, Beside};
+use super::command_pages::Pages;
 use larp_game::hooks::{Hooks, PhaseRing};
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL,
@@ -40,8 +47,18 @@ const MOST: usize = 128;
 /// The least a job has to take to go ahead of its turn (microseconds): a shorter one cannot hold the frame up by much, wherever it stands.
 const LONG: u32 = 1_500;
 
-fn long_us(value: Option<&str>) -> u32 {
-    value.and_then(|v| v.trim().parse().ok()).filter(|&us| us > 0).unwrap_or(LONG)
+/// The same as v0.7.2 had it.
+const LONG_BEFORE: u32 = 3_000;
+
+fn long_us(value: Option<&str>, otherwise: u32) -> u32 {
+    value.and_then(|v| v.trim().parse().ok()).filter(|&us| us > 0).unwrap_or(otherwise)
+}
+
+/// Whether the choice is the new one, and the least a job has to take, as the player asked or as is usual for the pool. `five`: the title's own five
+/// threads with second contexts of their own.
+fn usual(five: bool, tune: Option<&str>, long: Option<&str>) -> (bool, u32) {
+    let tune = if five { tune.is_some_and(|v| !v.trim().is_empty()) && tune_enabled(tune) } else { tune_enabled(tune) };
+    (tune, long_us(long, if five && !tune { LONG_BEFORE } else { LONG }))
 }
 
 /// What is known of a kind of job, in microseconds; moments are counted from when the frame's first job was queued.
@@ -66,6 +83,8 @@ struct Took {
     passed: bool,
     /// A worker without a second context must still retire this number after recording.
     speaks_for: Option<u32>,
+    /// Where the job is, if it went ahead with pages it was lent ([`Pages::lend`]).
+    lent: Option<usize>,
 }
 
 enum Comes {
@@ -193,6 +212,8 @@ struct State {
     split_pick: Option<usize>,
     threads: usize,
     beside: Option<&'static Beside>,
+    /// What a job that goes ahead gets its pages from (`None`: it goes without).
+    pages: Option<Pages>,
     needs: [AtomicBool; beside::COUNT],
     passed: AtomicU32,
     /// Whether anything is changed.
@@ -408,6 +429,7 @@ impl State {
             split_pick: None,
             threads,
             beside,
+            pages: None,
             needs: [const { AtomicBool::new(false) }; beside::COUNT],
             passed: AtomicU32::new(0),
             on,
@@ -442,6 +464,18 @@ impl State {
             return;
         }
         self.tally.count(jobs, done, (now - before).saturating_sub(u64::from(done)), last as usize % 256);
+    }
+
+    /// Whether the job at `task` may go ahead of its turn, for which it is lent its pages.
+    ///
+    /// # Safety
+    /// As [`Self::take`], for one of the ring's jobs.
+    unsafe fn goes_ahead(&self, task: usize, took: &mut Took) -> bool {
+        let Some(pages) = &self.pages else { return true };
+        // SAFETY: the caller's.
+        let lent = unsafe { pages.lend(task) };
+        took.lent = lent.then_some(task);
+        lent
     }
 
     /// The worker holds the queue lock and has returned its previous loan.
@@ -495,7 +529,15 @@ impl State {
                 // free() takes the context pool mutex inside the queue lock.
                 let passes = has_compute && promote && self.passed.load(Relaxed) + 1 < b.contexts();
                 let free = has_compute && b.free() != 0;
-                let Some(i) = lent_choice(waits, threads, b.contexts(), free, passes, promote, split, self.tune, self.long) else {
+                let choice = |promote| lent_choice(waits, threads, b.contexts(), free, passes, promote, split, self.tune, self.long);
+                let mut chosen = choice(promote);
+                if promote && let Some(i) = chosen {
+                    let in_turn = choice(false);
+                    if in_turn != chosen && !self.goes_ahead(job(i), &mut took) {
+                        chosen = in_turn;
+                    }
+                }
+                let Some(i) = chosen else {
                     if n == count {
                         return Comes::Later;
                     }
@@ -531,6 +573,7 @@ impl State {
                 }
                 choice(&waits[..n], threads, self.long)
             };
+            let chosen = if chosen > 0 && self.beside.is_none() && !self.goes_ahead(job(chosen), &mut took) { 0 } else { chosen };
             if chosen > 0 {
                 put_first(slots, r.len, read, chosen);
                 if self.beside.is_none() {
@@ -561,6 +604,10 @@ impl State {
         kind.begins.store(average(kind.begins.load(Relaxed), began.max(1)), Relaxed);
         let own = if self.on && kind.takes.load(Relaxed) >= self.long { raise(self.tune) } else { None };
         let answer = f();
+        if let (Some(pages), Some(job)) = (&self.pages, took.lent) {
+            // SAFETY: the job this thread took and has just recorded; it retires behind this.
+            unsafe { pages.give_back(job) };
+        }
         if let (Some(b), Some(number)) = (self.beside, took.speaks_for) {
             // SAFETY: even a draw-only job can leave marks, so retire it strictly after recording.
             unsafe { b.nothing(number) };
@@ -632,6 +679,7 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
     unsafe { std::mem::transmute::<usize, extern "system" fn(usize, usize, u32, u32, u32)>(MADE.load(Acquire))(job, record, number, index, count) };
     if let Some(s) = STATE.get() {
         if index == 0 {
+            super::object_room::look();
             s.begins();
         }
         s.jobs.fetch_add(1, Relaxed);
@@ -698,12 +746,20 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let phases = super::known(hooks.render_phases.as_ref(), WHAT)?;
     let ring = &phases.ring;
     let on = std::env::var("LARP_PC_JOB_ORDER").map_or(true, |v| v.trim() != "0");
-    let tune = on && tune_enabled(std::env::var("LARP_PC_ORDER_TUNE").ok().as_deref());
-    let long = long_us(std::env::var("LARP_PC_ORDER_LONG_US").ok().as_deref());
+    let lends = on && tune_enabled(std::env::var("LARP_PC_ORDER_PAGES").ok().as_deref());
+    // SAFETY: by contract.
+    let pages = if lends { unsafe { Pages::find(base) } } else { None };
+    // (Without its pages no job goes ahead, unless that was asked for.)
+    let on = on && (pages.is_some() || !lends);
     let mut take = ring.take;
     let beside = beside::get();
+    let five = beside.is_none() && !super::threads::expanded();
+    let asked = ["LARP_PC_ORDER_TUNE", "LARP_PC_ORDER_LONG_US"].map(|name| std::env::var(name).ok());
+    let (tune, long) = usual(five, asked[0].as_deref(), asked[1].as_deref());
+    let tune = on && tune;
     let lock = beside::goes_to(base, &take);
     let mut state = State::new(ring, phases.names, [lock, base + ring.threads], on, tune, long, beside);
+    state.pages = pages;
     if let Some(b) = beside {
         state.unlock = beside::goes_to(base, &b.table.unlock);
     }
@@ -731,13 +787,14 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         larp_loader::call_site(base + take.rva, &take.bytes, lock_to_take as *const () as usize)
             .map_err(|e| format!("the engine: {WHAT} at +{:#x}: {e}", ring.take.rva))?;
     }
-    tracing::info!(tune, long_us = long, "the engine: {}", if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" });
+    tracing::info!(tune, long_us = long, five, pages_lent = lends && on, "the engine: {}", if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" });
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::command_pages;
 
     fn ready(takes: &[u32]) -> Vec<Waits> {
         takes.iter().map(|&takes| Waits { takes, ready: true, ..Waits::default() }).collect()
@@ -1031,7 +1088,7 @@ mod tests {
                         (true, true) => (14, 1),
                         (true, false) => (25, 2),
                     };
-                    let took = Took { kind, ahead: promote, passed: false, speaks_for: Some(number) };
+                    let took = Took { kind, ahead: promote, passed: false, speaks_for: Some(number), lent: None };
                     assert_eq!(ring.take(), (Some(kind as u32), Some(took)));
                 }
             }
@@ -1062,12 +1119,12 @@ mod tests {
     #[test]
     fn tail_jobs_use_the_same_threshold_with_and_without_lending() {
         for invalid in [None, Some("0"), Some("-1"), Some("invalid"), Some("4294967296")] {
-            assert_eq!(long_us(invalid), 1_500);
+            assert_eq!(long_us(invalid, LONG), 1_500);
         }
-        assert_eq!(long_us(Some(" 1750 ")), 1_750);
+        assert_eq!(long_us(Some(" 1750 "), LONG), 1_750);
         for tune in [false, true] {
             for (setting, first) in [(None, 14), (Some("3000"), 1)] {
-                let long = long_us(setting);
+                let long = long_us(setting, LONG);
                 for us in [1_500, 2_000, 2_999] {
                     let mut ring = Ring::with_workers(127, true, tune, 5);
                     ring.state.long = long;
@@ -1081,6 +1138,28 @@ mod tests {
         }
         for workers in 5..=8 {
             assert!(workers - ahead_limit(workers, true) >= 2);
+        }
+    }
+
+    #[test]
+    fn the_titles_own_five_keep_three_threads_in_order_unless_asked() {
+        assert_eq!(usual(false, None, None), (true, 1_500));
+        assert_eq!(usual(false, Some("0"), None), (false, 1_500));
+        for unset in [None, Some(""), Some("0"), Some("off")] {
+            assert_eq!(usual(true, unset, None), (false, 3_000));
+        }
+        assert_eq!(usual(true, Some("1"), None), (true, 1_500));
+        assert_eq!(usual(true, None, Some("2000")), (false, 2_000));
+        // However many long jobs wait, three of the five take the oldest.
+        let (tune, long) = usual(true, None, None);
+        let mut ring = Ring::with_workers(124, true, tune, 5);
+        ring.state.long = long;
+        ring.queue(&[Some(62), Some(65), Some(66), Some(25), Some(11), Some(78), Some(1), None]);
+        ring.takes(&[(1, 11_800), (78, 11_700), (11, 11_600), (25, 11_500), (65, 100), (66, 100), (62, 100)]);
+        let first: Vec<_> = (0..5).map(|_| ring.take().1.unwrap()).collect();
+        assert_eq!(first.iter().map(|t| (t.kind, t.ahead)).collect::<Vec<_>>(), [(1, true), (78, true), (62, false), (65, false), (66, false)]);
+        for workers in 6..=8 {
+            assert!(workers - ahead_limit(workers, true) >= 3, "as many with the larger pools");
         }
     }
 
@@ -1191,6 +1270,55 @@ mod tests {
         ring.state.record(took[2], || ());
         assert_eq!(ring.take().1, Some(Took { kind: 5, ahead: true, ..Took::default() }));
         assert_eq!(ring.take().1, Some(Took { kind: 90, ahead: false, ..Took::default() }));
+    }
+
+    /// Five threads and a frame of some eighty jobs, as in the reports of games that stood still for 30 seconds: a job far ahead of its turn has no
+    /// pages kept for it, and would wait for the pool wherever it is when that runs empty.
+    #[test]
+    fn a_job_goes_ahead_only_with_the_pages_it_needs_until_it_can_wait() {
+        const PAGES: usize = 0x28;
+        let has = |ring: &Ring, job: usize| {
+            // SAFETY: a job of ours.
+            let word = unsafe { AtomicU32::from_ptr((std::ptr::from_ref(&*ring.jobs[job]) as usize + PAGES) as *mut u32) };
+            word.load(Relaxed) & 0xFF
+        };
+        for tune in [false, true] {
+            let mut ring = Ring::with_workers(124, true, tune, 5);
+            ring.state.pages = Some(command_pages::tests::pages(44, 46));
+            let left = |ring: &Ring| command_pages::tests::pool(ring.state.pages.as_ref().unwrap());
+            ring.queue(&[Some(62), Some(65), Some(25), Some(11), Some(1), None]);
+            ring.takes(&[(1, 11_800), (11, 9_800), (25, 5_200)]);
+            let first = ring.take().1.unwrap();
+            assert_eq!((first.kind, first.ahead, has(&ring, 4), left(&ring)), (1, true, 24, 20));
+            // The pool has not as much for another one: that keeps its turn, and nothing of the pool.
+            let second = ring.take().1.unwrap();
+            assert_eq!((second, has(&ring, 3), left(&ring)), (Took { kind: 62, ..Took::default() }, 0, 20));
+            assert_eq!(ring.state.ahead.load(Relaxed), 1);
+            // The first is done, and took none of them: all but one are back.
+            ring.state.record(first, || ());
+            assert_eq!((has(&ring, 4), left(&ring), ring.state.ahead.load(Relaxed)), (1, 43, 0));
+            let third = ring.take().1.unwrap();
+            assert_eq!((third.kind, third.ahead, has(&ring, 3), left(&ring)), (11, true, 24, 19));
+            assert_eq!([ring.take().0, ring.take().0, ring.take().0], [Some(65), Some(25), None]);
+        }
+    }
+
+    #[test]
+    fn with_lent_contexts_too_no_job_goes_ahead_without_pages() {
+        let b = beside::tests::fake(0, vec![]);
+        for split in [false, true] {
+            for (pool, kind) in [(44, 25), (23, 10)] {
+                let mut ring = Ring::with_workers(126, true, true, 7);
+                ring.state.beside = Some(b);
+                ring.state.split_pick = split.then_some(0);
+                ring.state.pages = Some(command_pages::tests::pages(pool, 46));
+                ring.queue(&[Some(10), Some(14), Some(25), None]);
+                ring.takes(&[(10, 100), (14, 5_200), (25, 7_900)]);
+                let took = ring.take().1.unwrap();
+                assert_eq!((took.kind, took.ahead, took.lent.is_some()), (kind, pool == 44, pool == 44));
+                assert_eq!(command_pages::tests::pool(ring.state.pages.as_ref().unwrap()), if pool == 44 { 20 } else { 23 });
+            }
+        }
     }
 
     #[test]

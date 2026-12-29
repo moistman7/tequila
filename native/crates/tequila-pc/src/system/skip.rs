@@ -9,6 +9,9 @@
 //! pictures are made of: green. (Darner's `system/skip.rs`, GPL-3.0-or-later.) So that no film ever looks like that, whatever keeps it from being
 //! unpacked, its pictures are made black as the library is told of them. (larp-more-better's `bink.rs`, v0.8.0, GPL-3.0-or-later.)
 //! From Darner's `bink.rs` by C-GDev (GPL-3.0-or-later).
+//!
+//! Every call for any open film looks here first, from whichever of the engine's threads it comes. So nothing is written to the log under the lock:
+//! a film that is opened must not hold up the pictures of those that play. (`LARP_PC_AUDIO_OPT=0`: it is, as before.)
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock};
@@ -115,6 +118,7 @@ fn is_left_out(film: *mut Film) -> bool {
         return false;
     }
     let mut open = lock(&OPEN);
+    let mut found = None;
     let (out, _) = *open.get_or_insert_default().entry(film as usize).or_insert_with(|| {
         // SAFETY: the film the library opened for the engine.
         let Film { width, height, pictures, flags, .. } = unsafe { film.read_unaligned() };
@@ -123,17 +127,21 @@ fn is_left_out(film: *mut Film) -> bool {
         let in_the_world = !cfg!(test) && crate::render::frames::world_drawn();
         let first = !SEEN.swap(true, Relaxed);
         let out = left_out(WHICH.load(Relaxed), again, pictures, in_the_world, first || !only_the_first());
-        let what = if out { "left out" } else { "played" };
-        tracing::info!("films: one of {width}x{height} with {pictures} pictures{} is {what}", if again { ", over and over," } else { "" });
-        let began = (first && !again && !in_the_world).then(|| {
-            crate::render::frames::loading("intro opened");
-            Instant::now()
-        });
-        (out, began)
+        let intro = first && !again && !in_the_world;
+        found = Some((width, height, pictures, again, intro));
+        (out, intro.then(Instant::now))
     });
     if out {
         // SAFETY: as above; the engine reads these, and the library does nothing with this film any more but close it.
         unsafe { ((*film).now, (*film).last) = ((*film).pictures, (*film).pictures) };
+    }
+    let _held = (!tequila_sound::optimized()).then_some(open);
+    if let Some((width, height, pictures, again, intro)) = found {
+        let what = if out { "left out" } else { "played" };
+        tracing::info!("films: one of {width}x{height} with {pictures} pictures{} is {what}", if again { ", over and over," } else { "" });
+        if intro {
+            crate::render::frames::loading("intro opened");
+        }
     }
     out
 }

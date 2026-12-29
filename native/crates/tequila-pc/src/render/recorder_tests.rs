@@ -523,6 +523,135 @@ fn persistent(d: &Desk) {
     assert!(d.r.views.buffer(21, &bytes(HIGH + 0x500, 12)));
 }
 
+#[test]
+fn overlap_copy_walk_matches_search_across_skipped_entries() {
+    let mut copies: Vec<_> = (0..2048).step_by(3).map(|e| (e, e + 9)).collect();
+    copies.extend([(2047, 17), (2047, 18), (u32::MAX, NULL)]);
+    for entries in [&copies[..0], &copies[..1], &copies[..]] {
+        let mut next = 0;
+        for entry in (0..2050).filter(|e| e % 5 != 0).chain([u32::MAX, u32::MAX]) {
+            assert_eq!(copy_at(entries, &mut next, entry, true), copy_at(entries, &mut 0, entry, false));
+        }
+        assert_eq!(next, entries.partition_point(|c| c.0 < u32::MAX));
+    }
+}
+
+#[test]
+fn transient_words_match_the_general_walk_through_rebinds() {
+    let record = |optimized| {
+        let mut d = Desk::new("transient-words", &[], &[])?;
+        d.rec.record_opt = optimized;
+        persistent(&d);
+        let mut roots = Roots::default();
+        // A hole, an unbound record, two shifted views, a repeated entry (last wins),
+        // short constants, a forced descriptor and a line beyond the table.
+        roots.tables[0] = (d.layout(9, &[(2, 0), (3, 2), (4, 3), (2, 4), (3, 4), (5, 5), (3, 30)], &[], &[(1, 6), (2, 7), (4, 8)]), TABLE_A);
+        for (slot, place) in [(2, 7), (3, 8), (4, 20)] {
+            d.bind(0, slot, d.record(place));
+        }
+        d.constants(1, ARENA + 0x40, 16);
+        d.constants(2, ARENA + 0x100, 256);
+        d.constants(4, ARENA + 0x210, 16);
+        let plan = Plan { slot_entries: vec![(TABLE_A, 3), (TABLE_A, 7), (TABLE_A, 8)], stages: vec![], system: None, reno4: None, dwords: 0 };
+        let mut result = Vec::new();
+        for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
+            for place in [7, 8] {
+                d.bind(0, 2, d.record(place));
+                d.rec.tables[n][0].dirty = true;
+                // SAFETY: all layouts, slots and records belong to this desk. No GPU work reads the upload.
+                unsafe {
+                    d.rec.table(pipe, n, 0, &roots);
+                    assert_eq!(d.rec.transient_cell(n, 0, u32::MAX).slot, NULL);
+                    for packed in [false, true] {
+                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &[(TABLE_A, 1)]);
+                        let words = get::<[u32; 9]>(d.r.views.tables.cpu + at as usize);
+                        assert_eq!([words[0], words[1], words[2], words[3], words[4], words[5]],
+                            [place, NULL, 8, 20, 8, NULL].map(|slot| d.r.views.slot_word(slot, packed)));
+                        result.push((at, words));
+                    }
+                }
+            }
+        }
+        d.quiet();
+        Some(result)
+    };
+    let Some(reference) = record(false) else { return };
+    assert_eq!(record(true), Some(reference));
+}
+
+#[test]
+fn ordinary_words_match_across_layout_changes_and_holes() {
+    let Some(mut d) = Desk::new("ordinary-words", &[], &[]) else { return };
+    assert_eq!(d.rec.recorder_opt, super::super::dlss_inputs::says("LARP_PC_RECORDER_OPT"));
+    persistent(&d);
+    d.bind(0, 2, d.record(7));
+    d.bind(0, 4, d.record(8));
+    d.constants(2, ARENA + 0x100, 80);
+    let mut roots = Roots::default();
+    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, reno4: None, dwords: 0 };
+    let layouts = [
+        d.layout(16, &[(2, 0), (4, 15)], &[], &[(2, 3)]),
+        d.layout(16, &[(2, 1), (4, 1)], &[], &[]),
+        d.layout(0, &[], &[], &[]),
+        d.layout(1, &[], &[], &[(2, 0)]),
+        d.layout(17, &[(4, 15)], &[], &[(2, 16)]),
+    ];
+    let mut record = |opt| {
+        d.rec.recorder_opt = opt;
+        let mut result = vec![];
+        for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
+            for layout in layouts {
+                roots.tables[0] = (layout, TABLE_A);
+                // SAFETY: the desk owns each layout, record and upload.
+                unsafe {
+                    d.rec.table(pipe, n, 0, &roots);
+                    let count = d.rec.tables[n][0].cells.len();
+                    for packed in [false, true] {
+                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &[]);
+                        assert_eq!(d.rec.words(n, 0, TABLE_A, packed, &plan, &[]), at);
+                        for e in 0..count {
+                            result.push(get::<u32>(d.r.views.tables.cpu + at as usize + e * 4));
+                        }
+                    }
+                }
+            }
+        }
+        result
+    };
+    assert_eq!(record(false), record(true));
+    d.quiet();
+}
+
+#[test]
+fn overread_copies_keep_zeroes_and_count_only_new_uploads() {
+    if std::env::var("LARP_CBV_PAD").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+        return;
+    }
+    let Some(mut d) = Desk::new("constant-padding", &[], &[]) else { return };
+    let mut roots = Roots::default();
+    roots.tables[0] = (d.layout(1, &[], &[], &[(2, 0)]), TABLE_A);
+    for j in 0..10 {
+        let offset = 256 * j;
+        d.arena_words(offset, &[0xaaaa_aaaa; 64]);
+        d.constants(2, ARENA + offset as u64, 80);
+        d.rec.tables[0][0].dirty = true;
+        // SAFETY: the desk owns the title bytes and the entire upload.
+        unsafe {
+            d.rec.table(Pipe::Graphics, 0, 0, &roots);
+            let (va, reusable) = d.rec.cbv_va(0, 0, 0, 84);
+            assert!(reusable);
+            assert_eq!(d.rec.cbv_va(0, 0, 0, 128), (va, true));
+            let at = (va - d.r.views.tables.va) as usize;
+            let data = get::<[u32; 64]>(d.r.views.tables.cpu + at);
+            assert_eq!(&data[..20], &[0xaaaa_aaaa; 20]);
+            assert_eq!(&data[20..], &[0; 44]);
+            assert_ne!(d.rec.cbv_va(0, 0, 0, 80).0, va);
+        }
+    }
+    assert_eq!((d.rec.tally.beside, d.rec.tally.beside_bytes), (10, 2560));
+    assert!(d.r.line().contains(&format!("({PADDED_CONSTANTS:?}, 10)")));
+}
+
 /// Every way a program gets at something, in a dispatch between draws; then what a change costs. Both kinds of programs: those that find
 /// a raw view's shift in a list, and those that find it in the table's word.
 #[test]
@@ -561,8 +690,8 @@ fn a_long_dispatch_runs_in_parts() {
         }";
     let Some(code) = compiled("cs_6_6", COUNTS) else { return };
     let data = Data { stage: COMPUTE, words: vec![[0, 0, 6 + 0x104, 0]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() };
-    // Give the test program the hash of a list whose length goes by its contents (parts::BY_CONTENT).
-    let hash = 0x559d_9f01_84e1_5fe3;
+    // Exercise the packed lamp trace's pre-cut barrier as well as its content-sized list.
+    let hash = 0x07c9_3bfb_77fe_cebb;
     let object = Object { programs: vec![(5, hash)], parts: vec![] };
     let Some(mut d) = Desk::new("parts", &[(hash, 3, 0, data.written(), code)], &[object]) else { return };
     let program = d.m.take(0x130);
@@ -858,6 +987,10 @@ fn drawing(topology: u32, pixel: u64, writes: bool) -> Object {
 /// Two graphics PSOs share a signature. A third adds a descriptor after
 /// the existing parameters, so unchanged words and handles must be rebound.
 fn state_fixture() -> Option<(Desk, [usize; 3], [usize; 2])> {
+    state_fixture_with_words(false)
+}
+
+fn state_fixture_with_words(table_word: bool) -> Option<(Desk, [usize; 3], [usize; 2])> {
     let vs = compiled("vs_6_0", PLACES)?;
     let ps = compiled("ps_6_0", "
         Buffer<float4> src : register(t0, space2);
@@ -867,7 +1000,10 @@ fn state_fixture() -> Option<(Desk, [usize; 3], [usize; 2])> {
         Buffer<float4> src : register(t0, space2);
         RWByteAddressBuffer o : register(u4, space1);
         [numthreads(1,1,1)] void main() { o.InterlockedAdd(0, step + uint(src[0].x)); }")?;
-    let words = vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 0]];
+    let mut words = vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 0]];
+    if table_word {
+        words.push([1, u32::from(TABLE_A), TABLE, 0]);
+    }
     let mut programs = vec![(0x51, 1, 0, Data { words: words.clone(), ..Data::of(VERTEX) }.written(), vs)];
     for i in 0..2 {
         let srvs: Vec<_> = (0..=i).map(|n| [n, u32::from(TABLE_A), n, 10]).collect();
@@ -955,6 +1091,98 @@ fn draw_state(d: &mut Desk) -> Vec<&'static str> {
 fn dispatch_state(d: &mut Desk) -> Vec<&'static str> {
     // SAFETY: the fixture owns all resources and the context on this thread.
     setters(|| unsafe { d.rec.dispatch([1; 3], None) })
+}
+
+/// Release-only, fixed inputs and ABBA ordering. Query just the recording
+/// thread. Allocation of the list, closing it and any GPU work are excluded.
+#[test]
+#[ignore = "manual CPU microbenchmark, requires D3D12 and DXC"]
+fn recorder_cycles() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessorNumber, GetCurrentThread, SetThreadAffinityMask};
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    fn cycles() -> u64 {
+        let mut cycles = 0;
+        // SAFETY: the calling thread and one writable result.
+        assert_ne!(unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) }, 0);
+        cycles
+    }
+    // One logical processor for both sides on hybrid CPUs.
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: restore only the test thread's original affinity.
+            unsafe { SetThreadAffinityMask(GetCurrentThread(), self.0) };
+        }
+    }
+    const N: u64 = PIECE / (8 * 4);
+    let (mut d, _, _) = state_fixture_with_words(true).expect("D3D12 and DXC");
+    let mut roots = Roots::default();
+    roots.tables[0] = (d.layout(8, &[(2, 0), (4, 1), (6, 2), (8, 3), (2, 4), (4, 5)], &[], &[(2, 6), (4, 7)]), TABLE_A);
+    put(ctx!(d.rec, at::LAYOUT, usize) + 0x30, roots.tables[0].0);
+    put(ctx!(d.rec, at::PROGRAM, usize) + 0xe8, roots.tables[0].0);
+    d.bind(0, 6, d.record(7));
+    d.bind(0, 8, d.record(8));
+    d.constants(2, ARENA + 0x100, 256);
+    d.constants(4, ARENA + 0x240, 64);
+    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, reno4: None, dwords: 0 };
+    let work = Work::Indices { count: 3, instances: 1, first: 0, base: 0 };
+    // SAFETY: current processor in the calling thread's group.
+    let mask = unsafe { SetThreadAffinityMask(GetCurrentThread(), 1 << GetCurrentProcessorNumber()) };
+    assert_ne!(mask, 0);
+    let _restore = Restore(mask);
+    for case in ["table+words", "draw", "dispatch"] {
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..17 {
+            for opt in [false, true, true, false] {
+                d.rec.recorder_opt = opt;
+                // SAFETY: only this fixture uses the context. Discard the list
+                // after each sample, so its scratch upload can be used again.
+                unsafe {
+                    assert!(d.rec.begin());
+                    d.rec.piece = (WORDS, 0);
+                    let start = cycles();
+                    match case {
+                        "table+words" => {
+                            d.rec.views_base = Some(d.records as u64);
+                            for j in 0..N {
+                                let n = (j & 1) as usize;
+                                d.rec.tables[n][0].dirty = true;
+                                d.rec.table(if n == 0 { Pipe::Graphics } else { Pipe::Compute }, n, 0, &roots);
+                                std::hint::black_box(d.rec.words(n, 0, TABLE_A, j & 2 != 0, &plan, &[]));
+                            }
+                            d.rec.views_base = None;
+                        }
+                        "draw" => for _ in 0..N {
+                            d.raise(engine::table_bits(0));
+                            d.rec.draw(work);
+                        },
+                        _ => for _ in 0..N {
+                            d.raise(engine::table_bits(0));
+                            d.rec.dispatch([1; 3], None);
+                        },
+                    }
+                    let elapsed = cycles() - start;
+                    if round > 0 {
+                        samples[usize::from(opt)].push(elapsed);
+                    }
+                    let t = &d.rec.tally;
+                    assert_eq!(t.table_words, N * 8);
+                    assert_eq!(t.draws, if case == "draw" { N } else { 0 });
+                    assert_eq!(t.dispatches, if case == "dispatch" { N } else { 0 });
+                    d.rec.worked = false;
+                    d.rec.end();
+                }
+            }
+        }
+        let [off, on] = samples.map(|mut s| {
+            s.sort_unstable();
+            let mid = s.len() / 2;
+            (s[mid - 1] + s[mid]) as f64 / (2 * N) as f64
+        });
+        println!("{case}: median cycles/call off={off:.1} on={on:.1} saving={:.2}%", (1.0 - on / off) * 100.0);
+    }
+    assert!(d.ran.lock().unwrap().tokens.is_empty());
+    d.quiet();
 }
 
 #[test]
@@ -1358,7 +1586,7 @@ fn draws_of_every_kind_make_the_picture_they_should() {
         assert!(d.r.textures.get(other).is_none());
         println!("{}", d.r.views.line());
         d.rec.first_use(other, [0xffff; 3], true);
-        assert!(d.r.textures.get(other).is_some_and(|t| t.bytes >= 4 * 64));
+        assert!(d.r.textures.get(other).is_some_and(|t| t.bytes() >= 4 * 64));
         println!("{}\n{}", d.r.views.line(), d.r.textures.line());
         d.set(at::PROGRAM, compute[1]);
         d.bind(1, 2, d.record(32));
@@ -1371,6 +1599,89 @@ fn draws_of_every_kind_make_the_picture_they_should() {
     d.rec.segment();
     d.r.frame();
     d.quiet();
+}
+
+/// Compute programs write a depth texture through places the title filled at the start. What they write in its stead comes in the middle of a list
+/// that has copies of those places from before, goes after a while, and comes again with the texels of the time before. The same without any of that.
+#[test]
+fn depth_is_written_by_dispatches_whenever_what_they_write_came() {
+    const WRITES: &str = "
+        RWTexture2D<float> picture : register(u0, space2);
+        RWTexture2D<float> again : register(u1, space2);
+        [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { picture[p] = again[p] + (p.y * 8 + p.x + 1) / 256.0; }";
+    const READS: &str = "
+        Texture2D<float> picture : register(t0, space2);
+        RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o.Store(4 * (p.y * 8 + p.x), uint(picture[p] * 256 + 0.5)); }";
+    let (Some(writes), Some(reads)) = (compiled("cs_6_0", WRITES), compiled("cs_6_0", READS)) else { return };
+    let a = u32::from(TABLE_A);
+    let programs = [
+        (0x54, 3, 0, Data { srvs: vec![[0, a, 0, 2]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }.written(), reads),
+        (0x55, 3, 0, Data { uavs: vec![[0, a, 1, 2], [1, a, 2, 2]], ..Data::of(COMPUTE) }.written(), writes),
+    ];
+    let objects = [0x54, 0x55].map(|hash| Object { programs: vec![(5, hash)], parts: vec![] });
+    for lazy in [true, false] {
+        let make = |device: &ID3D12Device| Textures::thrifty(device, lazy, true);
+        let Some(mut d) = Desk::with_textures("late-twins", &programs, &objects, make) else { return };
+        let layout = d.layout(3, &[(6, 0)], &[(2, 1), (4, 2)], &[]);
+        let [reads, writes] = [1usize, 2].map(|object| {
+            let p = d.m.take(0x130);
+            put(p + 0xe8, layout);
+            put(p + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+            put(p + 0x112, [ROOT_UAV, 1]);
+            put(p + 0x120, object);
+            p
+        });
+        d.set(Pipe::Compute.values().3, RESULTS);
+        let shape = [3, 0, 0, 0, 8, 0, 8, 1 | 1 << 16, 40, 1, 0, 0, DEPTH | UNORDERED, 0u32];
+        let depth = api::plain(shape, 0);
+        d.r.views.own(31, depth, &shape, None, false);
+        // (Not side by side: the list copies them to have them so.)
+        d.r.views.own(32, depth, &shape, None, true);
+        d.r.views.own(40, depth, &shape, None, true);
+        d.bind(0, 6, d.record(31));
+        d.bind(1, 2, d.record(32));
+        d.bind(1, 4, d.record(40));
+        let dispatch = |d: &mut Desk, program: usize| {
+            d.set(at::PROGRAM, program);
+            d.raise(engine::table_bits(0));
+            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+            unsafe { d.rec.dispatch([1, 1, 1], None) };
+        };
+        let times = |n: u32| (1..=64).map(|i| n * i).collect::<Vec<_>>();
+        // Something else was done with it so far.
+        let tex = d.r.textures.of(depth, &shape).expect("a texture");
+        assert_eq!(tex.twins().is_none(), lazy);
+        // Nobody said that it is written: nothing comes of this, but the list has a copy of the place from here on.
+        dispatch(&mut d, writes);
+        assert_eq!(tex.twins().is_none(), lazy);
+        d.rec.tell();
+        assert_eq!(d.count(|c| &c.runs), 1);
+        let lists = d.ran.lock().unwrap().tokens.len();
+        d.rec.first_use(depth, [0xffff; 3], true);
+        assert!(tex.twins().is_some());
+        dispatch(&mut d, writes);
+        d.rec.first_use(depth, [0xffff; 3], false);
+        dispatch(&mut d, reads);
+        assert_eq!(d.ran.lock().unwrap().tokens.len(), lists, "all of it is in one list");
+        assert_eq!(d.results(64), times(1), "lazy: {lazy}");
+
+        // Long after that the card's memory is short.
+        d.rec.segment();
+        d.r.textures.starve(1 << 16);
+        assert!(tex.twins().is_none());
+        dispatch(&mut d, reads);
+        assert_eq!(d.results(64), times(1), "the depth texture has it");
+        d.rec.first_use(depth, [0xffff; 3], true);
+        dispatch(&mut d, writes);
+        d.rec.first_use(depth, [0xffff; 3], false);
+        dispatch(&mut d, reads);
+        assert_eq!(d.results(64), times(2), "it goes on from there");
+        assert_eq!(d.count(|c| &c.dispatches), 6);
+        d.rec.segment();
+        d.r.frame();
+        d.quiet();
+    }
 }
 
 /// The engine's objects of textures and buffers.
@@ -2126,4 +2437,112 @@ fn the_sums_of_the_exposure_wait_for_their_empty_histogram() {
     }
     let said = Wait::of(Wait::SUMS.sync, Wait::SUMS.access);
     assert_eq!(said, Some(Wait::SUMS), "Direct3D takes it as it is");
+}
+
+#[test]
+fn distant_windows_wait_for_both_arguments_and_visible_data() {
+    let pixel = Some(0xa09d_cf11_2c93_45a7);
+    assert!(window_fence(pixel, || true));
+    assert!(!window_fence(pixel, || false));
+    for other in [None, Some(0), Some(EXPOSURE_SUMS)] {
+        assert!(!window_fence(other, || unreachable!()));
+    }
+    assert_eq!(Wait::WINDOWS.sync, [
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32,
+        (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT | D3D12_BARRIER_SYNC_ALL_SHADING).0 as u32,
+    ]);
+    assert_eq!(Wait::WINDOWS.access, [
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32,
+        (D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_SHADER_RESOURCE).0 as u32,
+    ]);
+}
+
+#[test]
+fn only_lamp_traces_need_the_culled_tiles_before_the_cut() {
+    for hash in [0x96cc_b14e_f981_fd85, 0x0e64_f14f_ae06_0d04, 0x002e_93a6_cc2a_a355, 0xdbdb_f362_9872_7135, 0x07c9_3bfb_77fe_cebb] {
+        assert!(raw_shadows::lamp_trace(hash));
+    }
+    for other in [0xffd9_788b_a9fe_c033, 0xb1eb_5db3_61c1_0621, 0xc078_2359_1d4c_66c0, WINDOWS, EXPOSURE_SUMS] {
+        assert!(!raw_shadows::lamp_trace(other));
+    }
+    // The title's ordinary UAV -> indirect edge already covers the compute read when present.
+    let title = Wait::of(
+        [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32],
+        [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32],
+    );
+    assert_eq!(title, Some(LAMP_TILES));
+    let mut waits = waits::Waits::default();
+    waits.add(title.unwrap());
+    waits.add(LAMP_TILES);
+    assert_eq!(waits.api().count(), 1);
+}
+
+#[test]
+fn split_lamp_dispatch_tracks_the_original_counts_across_queues() {
+    let Some(mut d) = Desk::new("lamp-counts", &[], &[]) else { return };
+    let address = HIGH + 0x40;
+    d.write(address, &[65536, 1, 1]);
+    let va = d.r.space.va(address);
+    // SAFETY: the test owns this context and the three live argument words.
+    unsafe {
+        assert!(d.rec.begin());
+        d.rec.open.as_mut().unwrap().touch = Some(Box::default());
+        assert!(d.rec.cut(None, address, false).is_some());
+    }
+    let touch = d.rec.open.as_ref().unwrap().touch.as_deref().unwrap();
+    assert_eq!(touch.bytes_read, [[va, va + 12, 0]]);
+    for (offset, conflict) in [(0, true), (8, true), (12, false)] {
+        let mut writer = Touch::default();
+        writer.bytes(va + offset, 4, true);
+        let mut end = overlap::End::default();
+        end.add(Some(&writer));
+        assert_eq!(!end.meets(Some(touch)).is_empty(), conflict);
+    }
+    d.rec.end();
+}
+
+#[test]
+fn raw_exposure_uses_the_bound_view_after_release_and_never_reuses_it_for_null() {
+    let Some(mut d) = Desk::new("raw-exposure", &[], &[]) else { return };
+    let layout = d.layout(130, &[(2, 86)], &[], &[]);
+    let program = d.m.take(0x130);
+    put(program + 0x108, [0u8, 0xff, 0xff, 0xff]);
+    put(program + 0xe8, layout);
+    d.set(at::PROGRAM, program);
+    let pipe = Pipe::Compute;
+    let shape = [3, 0, 0, 0, 1, 0, 1, 1 | 1 << 16, 41, 1, 0, 0, TARGET, 0];
+    let object = api::plain(shape, HIGH);
+    let slot = 42;
+    let resource = Name::of(object);
+    put(d.record(slot), records::of_object(false, resource, None, slot).unwrap());
+    d.bind(0, 2, d.record(slot));
+    // SAFETY: all root tables, resources and view records belong to this test.
+    unsafe {
+        d.r.views.record(slot, d.record(slot) as u64);
+        let roots = pipe.roots(d.ctx).unwrap();
+        d.rec.table(pipe, 1, 0, &roots);
+        assert!(d.rec.exposure_for_test(pipe).unwrap().is_none(), "before the first write");
+        let tex = d.r.textures.of(object, &shape).unwrap();
+        d.r.views.born(object);
+        assert_eq!(d.rec.exposure_for_test(pipe).unwrap().as_ref(), Some(&tex.resource));
+        d.r.textures.let_go(object, HIGH);
+        assert!(d.r.textures.get(object).is_none());
+        assert_eq!(d.rec.exposure_for_test(pipe).unwrap().as_ref(), Some(&tex.resource));
+        d.set(at::SHADER + 16, 0usize);
+        d.rec.tables[1][0].dirty = true;
+        d.rec.table(pipe, 1, 0, &roots);
+        assert!(d.rec.exposure_for_test(pipe).unwrap().is_none());
+        // The same view in a ready table borrows its original descriptor slot.
+        let ready = 100;
+        let copied = d.record(ready + 86);
+        put(copied, records::of_object(false, resource, None, slot).unwrap());
+        d.r.views.entry(ready + 86, copied as u64);
+        assert_eq!(d.r.views.of(ready + 86), slot);
+        d.set(pipe.values().0, d.record(ready) as u64 + 0x7000_0000_0000);
+        d.rec.table(pipe, 1, 0, &roots);
+        assert_eq!(d.rec.exposure_for_test(pipe).unwrap().as_ref(), Some(&tex.resource));
+        put(layout + 8, 86u16);
+        assert!(d.rec.exposure_for_test(pipe).is_err());
+        assert_eq!(super::super::objects::tests::call!(object, 0x10), 0);
+    }
 }

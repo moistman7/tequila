@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use super::frames;
 use super::textures::Shape;
+use crate::engine::hud_width;
 
 /// In EV, the bits of it.
 static EXPOSURE: AtomicU32 = AtomicU32::new(0);
@@ -53,7 +54,7 @@ fn is_radar(width: u32, height: u32, format: u32) -> bool {
 /// How much lighter the dark parts of it get, the bits of it.
 static LIFT: AtomicU32 = AtomicU32::new(0);
 
-/// 0 (not at all) to 0.3 of the screen's white. (On an ordinary screen only.)
+/// 0 (not at all) to 0.3: of the screen's white on an ordinary one, a tenth of how many times more light on one in HDR (`screen.hlsl`).
 pub(crate) fn set_lift(lift: f32) {
     LIFT.store(if lift.is_finite() { lift.clamp(0.0, 0.3) } else { 0.0 }.to_bits(), Relaxed);
 }
@@ -70,6 +71,8 @@ pub(super) struct Wanted {
     /// There is a radar.
     pub(super) radar: bool,
     pub(super) lift: f32,
+    /// The part of the interface's width that the player's safe zone takes.
+    pub(super) zone: f32,
 }
 
 impl Wanted {
@@ -83,6 +86,7 @@ impl Wanted {
             scale: f32::from_bits(RADAR.load(Relaxed)),
             at_edge: AT_EDGE.load(Relaxed),
             lift: f32::from_bits(LIFT.load(Relaxed)),
+            zone: hud_width::zone(),
             radar: drew != 0 && frames::so_far() <= drew + LATELY,
         }
     }
@@ -116,6 +120,18 @@ impl Wanted {
         let moved = self.radar && (self.scale != 1.0 || edge != middle);
         [fit, if moved { self.scale } else { 0.0 }, edge]
     }
+
+    /// Where the radar and what belongs to it are in an interface of the size `of`, from and to, as parts of its width. In a zone narrower than the
+    /// engine has it the radar is further in, and this is no wider than the radar needs: subtitles may be beside it.
+    pub(super) fn across(&self, [width, height]: [u32; 2]) -> [f32; 2] {
+        const PART: f32 = 0.2;
+        if self.zone >= hud_width::SLIDER_LEAST {
+            return [0.0, PART];
+        }
+        let edge = (1.0 - self.zone) / 2.0;
+        let usual = 16.0 / 9.0 * height as f32 / width.max(1) as f32;
+        [edge, edge + PART * usual.min(1.0)]
+    }
 }
 
 #[cfg(test)]
@@ -125,7 +141,7 @@ mod tests {
     #[test]
     fn tint_preserves_neutral_luminance_in_both_colour_spaces() {
         for (bright, weights) in [(false, [0.2126, 0.7152, 0.0722]), (true, [0.2627, 0.678, 0.0593])] {
-            let tint = |warmth| Wanted { exposure: 0.0, warmth, lift: 0.0, scale: 1.0, at_edge: false, radar: false }.tint(bright);
+            let tint = |warmth| Wanted { exposure: 0.0, warmth, lift: 0.0, scale: 1.0, at_edge: false, radar: false, zone: 1.0 }.tint(bright);
             assert_eq!(tint(0.0), [1.0; 3]);
             for warmth in [-1.0, -0.25, 0.25, 1.0] {
                 let rgb = tint(warmth);
@@ -138,7 +154,7 @@ mod tests {
 
     #[test]
     fn the_radar_moves_only_if_it_is_there_and_somebody_wants_it() {
-        let w = |scale, at_edge, radar| Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale, at_edge, radar };
+        let w = |scale, at_edge, radar| Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale, at_edge, radar, zone: 1.0 };
         let (own, usual, ultra) = ([3840, 2160], [2560, 1440], [3440, 1440]);
         assert_eq!(w(1.0, false, true).places(usual, own), [1.0, 0.0, 0.0]);
         assert_eq!(w(1.0, true, true).places(usual, own), [1.0, 0.0, 0.0], "the edges are the same");
@@ -150,5 +166,21 @@ mod tests {
         // An interface laid out for the wide picture covers all of it.
         assert_eq!(w(1.0, false, true).places(ultra, [5160, 2160])[0], 1.0);
         assert!(is_radar(994, 624, 87) && !is_radar(994, 624, 28) && !is_radar(3840, 2160, 87));
+    }
+
+    #[test]
+    fn the_radar_is_found_in_a_narrow_zone() {
+        let across = |zone, of| Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale: 0.5, at_edge: false, radar: true, zone }.across(of);
+        let wide = [7680, 2160];
+        for zone in [1.0, 0.95, 0.93] {
+            assert_eq!(across(zone, wide), [0.0, 0.2]);
+        }
+        // Seen at 5120x1440 in a zone of 43:18: the radar is from 0.172 to 0.254 of the width. In one of 16:9 it is as much further in.
+        for (zone, from, to) in [(0.671875, 0.172, 0.254), (0.5, 0.258, 0.340)] {
+            let [first, last] = across(zone, wide);
+            assert!(first < from && to < last && last < 0.36, "{zone}: {first} to {last}");
+            // Smaller, it is still at the zone's edge, below what else is there.
+            assert!(from - (first + (from - first) * 0.75) < 0.005, "{zone}: {first}");
+        }
     }
 }

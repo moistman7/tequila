@@ -102,6 +102,9 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// Reflections traced on the full grid at every quality level (three switches in the title's
+    /// own table): 0 as the title has it, 1 on.
+    FullReflections,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -140,6 +143,12 @@ pub enum Target {
     /// Which top corner the F9 performance overlay sits in
     /// (`larp_gpu::overlay::ask_panel_side`): 0 left, 1 right.
     PanelSide,
+    /// How much of the performance overlay there is: 0 none, 1 the strip, 2 the small panel, 3 all. Kept from one start to the next.
+    /// Not chosen: as the launcher's switch says. (The two after VK v0.9.1, `perf_overlay` and `panel_key`, GPL-3.0-or-later.)
+    OverlayMode,
+    /// A key of the program's own, by Windows' number for it (0: none), and which it is unless chosen.
+    OverlayKey,
+    FirstPersonKey,
     /// Something of the PC program's own, around the title ([`Ours`]).
     Ours(Ours),
 }
@@ -149,6 +158,7 @@ pub enum Target {
 pub enum Ours {
     /// Session camera shortcut, independent of the saved camera mode.
     PadFirstPerson,
+    CameraNotice,
     /// The card to draw with, by its place in the list of them (1 to 4).
     Adapter,
     /// Every frame of the world stays for so many refreshes of the screen: 0 off, -1 as few as it keeps up with.
@@ -257,6 +267,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::FullReflections => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -268,6 +279,9 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::ColorFilter | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("left"),
+            Target::OverlayMode => Some("launcher"),
+            Target::OverlayKey => Some("f9"),
+            Target::FirstPersonKey => Some("f7"),
             Target::BeerRr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::HdrUiNits => Some("203"),
@@ -311,6 +325,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -325,6 +340,9 @@ impl Target {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelSide
+            | Target::OverlayMode
+            | Target::OverlayKey
+            | Target::FirstPersonKey
             | Target::BeerRr
             | Target::HdrPaperWhite
             | Target::HdrUiNits
@@ -344,7 +362,7 @@ impl Ours {
             Ours::PadFirstPerson => "off",
             Ours::Adapter => "Windows' choice",
             Ours::DarkTitle => "auto",
-            Ours::RecordSide | Ours::KeepAwake | Ours::PauseBars | Ours::CutsceneBars => "on",
+            Ours::CameraNotice | Ours::RecordSide | Ours::KeepAwake | Ours::PauseBars | Ours::CutsceneBars => "on",
             Ours::AspectRatio => "16:9",
             Ours::PreloadWorkers => "auto",
             Ours::HdrBrightness => "1.00x",
@@ -618,6 +636,8 @@ scene_levels!(
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// Ray Reconstruction that is never paused for low memory (`LARP_RR_FORCE=1`).
 pub const RR_FORCE: &str = "force on";
+/// Neural Rendering (DLSS 5) that skips VRAM, guardrail and backoff pauses (`LARP_NR_FORCE=1`).
+pub const NR_FORCE: &str = "force on";
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -731,6 +751,29 @@ const VOLUMES: &[Choice] = &[
 
 /// The F9 overlay's corner.
 const PANEL_SIDES: &[Choice] = &[c("left", 0.0), c("right", 1.0)];
+/// ... its sizes, in the order its key goes through them ...
+const OVERLAY_MODES: &[Choice] = &[c("off", 0.0), c("mini", 1.0), c("simple", 2.0), c("full", 3.0)];
+/// ... and the keys it can have. (F10 has the menu, F11 the alerts and F12 the pictures of the screen; Windows tells no window that Print Screen
+/// went down.)
+const OVERLAY_KEYS: &[Choice] = &[
+    c("f1", 0x70 as f64),
+    c("f2", 0x71 as f64),
+    c("f3", 0x72 as f64),
+    c("f4", 0x73 as f64),
+    c("f5", 0x74 as f64),
+    c("f6", 0x75 as f64),
+    c("f7", 0x76 as f64),
+    c("f8", 0x77 as f64),
+    c("f9", 0x78 as f64),
+    c("insert", 0x2d as f64),
+    c("home", 0x24 as f64),
+    c("end", 0x23 as f64),
+    c("pageup", 0x21 as f64),
+    c("pagedown", 0x22 as f64),
+    c("pause", 0x13 as f64),
+    c("scrolllock", 0x91 as f64),
+    c("off", 0.0),
+];
 
 /// Shares of the whole.
 const PERCENT: &[Choice] = &[
@@ -805,7 +848,7 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
 }
 
 /// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
-pub const TEQUILAS: usize = 150;
+pub const TEQUILAS: usize = 151;
 
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -1080,11 +1123,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "neural_rendering",
         page: Page::Picture,
         label: "Neural Rendering (DLSS 5)",
-        about: "Off by default. Native Windows + upscaler. Get Runtimes in System. RTX 50 uses NVIDIA-signed NGX. RTX 20/30/40 uses hash-pinned openNR.",
+        about: "Off by default. Native Windows + upscaler. Force on: skips VRAM/guardrail/backoff pauses (can overfill VRAM). Get Runtimes in System.",
         target: Target::NeuralRendering,
-        choices: &[c("off", 0.0), c("on", 1.0)],
+        choices: &[c("off", 0.0), c("on", 1.0), c(NR_FORCE, 2.0)],
         when: When::Now,
-        env: None,
+        env: Some("LARP_NEURAL_RENDERING"),
     },
     Setting {
         key: "neural_rendering_scale",
@@ -1195,6 +1238,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "full_reflections",
+        page: Page::Picture,
+        label: "Full-detail reflections",
+        about: "Traces ray-traced reflections at full detail at every quality level, as the title's Ultra does. Costs GPU time.",
+        target: Target::FullReflections,
+        choices: SWITCH,
+        when: When::Start("the title's quality table is changed at the start"),
+        env: Some("LARP_FULL_REFLECTIONS"),
     },
     Setting {
         key: "depth_of_field",
@@ -1704,7 +1757,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "shadow_lift",
         page: Page::Picture,
         label: "Gray shadow lift",
-        about: "Makes the dark parts of the finished picture lighter; bright ones and the interface stay. Not in HDR.",
+        about: "Makes the dark parts of the finished picture lighter; bright ones and the interface stay. In HDR black stays black as well.",
         target: Target::Light(Light::ShadowLift),
         choices: &[
             c("off", 0.0),
@@ -1897,6 +1950,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: PANEL_SIDES,
         when: When::Now,
         env: Some("LARP_HUD_SIDE"),
+    },
+    Setting {
+        key: "overlay_mode",
+        page: Page::Picture,
+        label: "Performance overlay mode",
+        about: "Off, Mini, Simple or Full. Its key changes this too, and the next start remembers it.",
+        target: Target::OverlayMode,
+        choices: OVERLAY_MODES,
+        when: When::Now,
+        env: Some("LARP_PERF_OVERLAY"),
+    },
+    Setting {
+        key: "overlay_key",
+        page: Page::Picture,
+        label: "Performance overlay key",
+        about: "Goes through Off, Mini, Simple and Full. The key does nothing else then. Off: no key.",
+        target: Target::OverlayKey,
+        choices: OVERLAY_KEYS,
+        when: When::Now,
+        env: Some("LARP_OVERLAY_KEY"),
+    },
+    Setting {
+        key: "first_person_key",
+        page: Page::Picture,
+        label: "First-person key",
+        about: "Choose Off to free F7 for another action.",
+        target: Target::FirstPersonKey,
+        choices: &[c("f7", 0x76 as f64), c("off", 0.0)],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON_KEY"),
     },
     // (Tequila has these two in its menu only, for as long as the game runs.)
     ours(
@@ -2151,6 +2234,15 @@ pub const SETTINGS: &[Setting] = &[
         When::Now,
         Some("LARP_PAD_FIRST_PERSON"),
     ),
+    ours(
+        "camera_notice",
+        "Camera switch notice",
+        "Show First person or Third person when switching views with F7 or the controller shortcut.",
+        Ours::CameraNotice,
+        SWITCH,
+        When::Now,
+        None,
+    ),
 ];
 
 #[cfg(test)]
@@ -2245,6 +2337,14 @@ mod tests {
     }
 
     #[test]
+    fn upscaler_modes_keep_their_places() {
+        let mode = SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap();
+        let texts: Vec<_> = mode.choices.iter().map(|c| c.text).collect();
+        assert_eq!(texts, ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"]);
+        assert!(mode.choices.windows(2).all(|w| w[0].value > w[1].value));
+    }
+
+    #[test]
     fn panel_scale_is_a_live_picture_setting() {
         let def = SETTINGS.iter().find(|s| s.key == "panel_scale").unwrap();
         assert_eq!(def.page, Page::Picture);
@@ -2259,6 +2359,26 @@ mod tests {
             assert_eq!(choice.text, format!("{percent}%"));
             assert_eq!(choice.value, f64::from(percent) / 100.0);
         }
+    }
+
+    #[test]
+    fn the_overlay_keeps_its_mode_and_has_a_key_of_its_own() {
+        let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
+        for (key, target, usual, env) in [
+            ("overlay_mode", Target::OverlayMode, "launcher", "LARP_PERF_OVERLAY"),
+            ("overlay_key", Target::OverlayKey, "f9", "LARP_OVERLAY_KEY"),
+            ("first_person_key", Target::FirstPersonKey, "f7", "LARP_FIRST_PERSON_KEY"),
+        ] {
+            let def = of(key);
+            assert_eq!((def.target, def.target.layer_default(), def.env, def.when), (target, Some(usual), Some(env), When::Now));
+            assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+            assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{key}");
+        }
+        assert_eq!(of("overlay_mode").choices.iter().map(|c| c.text).collect::<Vec<_>>(), ["off", "mini", "simple", "full"]);
+        let keys = of("overlay_key").choices;
+        let vk = |text: &str| keys.iter().find(|c| c.text == text).map(|c| c.value);
+        assert_eq!([vk("f1"), vk("f9"), vk("off"), vk("f10"), vk("f11"), vk("f12")], [Some(112.0), Some(120.0), Some(0.0), None, None, None]);
+        assert!(keys.iter().enumerate().all(|(i, a)| keys[..i].iter().all(|b| a.value != b.value)), "each key once");
     }
 
     /// Tequila's table, as its own crate has it.

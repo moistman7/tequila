@@ -11,7 +11,7 @@
 //! * what the frames before leave of the light from other surfaces: on shelves, caps and all else that is small, and wherever the view moves, it was
 //!   forgotten after a frame or two, and soft spots of shadow or light came and went there, most of all with DLSS and Ray Reconstruction. From Beer 0.15.6
 //!   (Beer-XOF, GPL-3.0-or-later), with rules against light that stays behind vehicles from Fidelity (808squigg, GPL-3.0-or-later) and of our own;
-//!   the source says what was changed. `LARP_STEADY_INDIRECT_LIGHT=0`, a switch in the launcher, leaves the pack's own.
+//!   the source says what was changed. `LARP_STEADY_INDIRECT_LIGHT=1`, a switch in the launcher (off by default), enables it instead of the pack's own.
 //!
 //! Darner has seven more here: the five shadows of local lights (VODKA #2460) and their two filters (VODKA #4057). Tequila's packs have those
 //! already, in versions of its own that are faster, so they stay out.
@@ -25,33 +25,53 @@ use super::desc::Stage;
 /// What the frames before leave of the light from other surfaces.
 const LIGHT: u64 = 0x34fb_51b8_a031_2e82;
 
+// On RX 6800 a negative bent cone tilt can become positive and occlude
+// a flat floor at grazing angles. Reported and tested by zadyma.
+// Rebuild with shaders/programs/build_bent_cones.py.
+const BENT_CONES: u64 = 0x1171_43a2_78e9_a631;
+static SIGNED_CONES: &[u8] = include_bytes!("../../shaders/programs/117143a278e9a631.dxil");
+
+/// `LARP_RDNA2_BENT_CONES=0`: the pack's own runs, to compare.
+fn use_signed_cones() -> bool {
+    super::card::radeon() == Some(super::card::Radeon::Rdna2) && super::light::rays() && super::dlss_inputs::says("LARP_RDNA2_BENT_CONES")
+}
+
 /// Compute programs by hash, each in the forms a pack may have it in.
 static RENEWED: [(u64, &[&[u8]]); 2] = [
     (0x0e90_505e_ff27_4aa4, &[include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil")]),
     (LIGHT, &[include_bytes!("../../shaders/programs/34fb51b8a0312e82.dxil")]),
 ];
 
-fn off(said: &str) -> bool {
-    let said = said.trim();
-    said == "0" || said.eq_ignore_ascii_case("off")
+fn on(said: &str) -> bool {
+    matches!(said.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
-/// Whether the pack's own [`LIGHT`] was asked for.
+/// Whether the pack's own [`LIGHT`] runs (default: off unless `LARP_STEADY_INDIRECT_LIGHT=1`).
 fn light_stays() -> bool {
     static STAYS: OnceLock<bool> = OnceLock::new();
     *STAYS.get_or_init(|| {
-        let stays = std::env::var("LARP_STEADY_INDIRECT_LIGHT").is_ok_and(|v| off(&v));
-        if stays {
+        let enabled = std::env::var("LARP_STEADY_INDIRECT_LIGHT").is_ok_and(|v| on(&v));
+        if enabled {
+            tracing::info!("PC renderer: LARP_STEADY_INDIRECT_LIGHT is on: using steady indirect light program");
+        } else {
             tracing::info!("PC renderer: LARP_STEADY_INDIRECT_LIGHT is off: light from other surfaces keeps as few frames as the title does");
         }
-        stays
+        !enabled
     })
 }
 
 /// Another name when others of these run, as [`super::pack::ours`]: after an update, or after the player's switch, the programs are compiled before
 /// play and not in it.
 pub(super) fn named() -> super::compiled::Name {
-    named_without(light_stays().then_some(LIGHT))
+    with_cones(named_without(light_stays().then_some(LIGHT)), use_signed_cones())
+}
+
+fn with_cones(base: super::compiled::Name, enabled: bool) -> super::compiled::Name {
+    use super::compiled::name;
+    if !enabled {
+        return base;
+    }
+    name(name(base, &BENT_CONES.to_le_bytes()), blake3::hash(SIGNED_CONES).as_bytes())
 }
 
 fn named_without(stays: Option<u64>) -> super::compiled::Name {
@@ -105,7 +125,29 @@ fn declared(code: &[u8]) -> Option<Vec<[u32; 6]>> {
 
 /// The newer code for program `hash`, of which a pack has `code`.
 pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
-    if stage != Stage::Compute || hash == LIGHT && light_stays() {
+    if hash == BENT_CONES {
+        return signed_cones(stage, code, use_signed_cones());
+    }
+    of_with(hash, stage, code, light_stays())
+}
+
+fn signed_cones(stage: Stage, code: &[u8], enabled: bool) -> Option<&'static [u8]> {
+    if !enabled || stage != Stage::Compute {
+        return None;
+    }
+    // PSVRuntimeInfo2 adds the three thread dimensions after 36 bytes.
+    fn group(code: &[u8]) -> Option<[u32; 3]> {
+        let psv = part(code, b"PSV0")?;
+        (word(psv, 0)? >= 48).then_some([word(psv, 40)?, word(psv, 44)?, word(psv, 48)?])
+    }
+    if group(code)? != group(SIGNED_CONES)? || traces(code) != traces(SIGNED_CONES) || declared(code)? != declared(SIGNED_CONES)? {
+        return None;
+    }
+    Some(SIGNED_CONES)
+}
+
+fn of_with(hash: u64, stage: Stage, code: &[u8], stays: bool) -> Option<&'static [u8]> {
+    if stage != Stage::Compute || hash == LIGHT && stays {
         return None;
     }
     let forms = RENEWED.iter().find(|r| r.0 == hash)?.1;
@@ -123,22 +165,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signed_cones_require_a_matching_dispatch_and_a_separate_cache_key() {
+        let base = named_without(Some(LIGHT));
+        assert_eq!(with_cones(base, false), base);
+        assert_ne!(with_cones(base, true), base);
+        let code = SIGNED_CONES;
+        assert!(signed_cones(Stage::Compute, code, true).is_some());
+        assert!(signed_cones(Stage::Compute, code, false).is_none());
+        assert!(signed_cones(Stage::Pixel, code, true).is_none());
+        assert!(signed_cones(Stage::Compute, &[], true).is_none());
+        let mut other = code.to_vec();
+        let psv = other.windows(4).position(|w| w == b"PSV0").unwrap() + 8;
+        other[psv + 40] ^= 1;
+        assert!(signed_cones(Stage::Compute, &other, true).is_none());
+        other[psv + 40] ^= 1;
+        let list = psv + 4 + word(&other, psv).unwrap() as usize;
+        other[list + 8 + 8] ^= 1;
+        assert!(signed_cones(Stage::Compute, &other, true).is_none());
+    }
+
+    #[test]
+    #[ignore = "needs the pack of the game's programs"]
+    fn signed_cones_fit_the_existing_pack() {
+        let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
+        let program = pack.program(BENT_CONES, Stage::Compute).unwrap();
+        assert!(signed_cones(Stage::Compute, &program.code, true).is_some());
+    }
+
+    #[test]
     fn a_newer_program_takes_the_place_of_one_that_binds_the_same() {
         for (hash, forms) in RENEWED {
             for (n, form) in forms.iter().enumerate() {
                 assert!(form.starts_with(b"DXBC") && u32::from_le_bytes(form[24..28].try_into().unwrap()) as usize == form.len(), "{hash:016x}");
                 assert!(!declared(form).unwrap().is_empty());
                 // Each form for its own kind of pack, whatever else is in the code there.
-                assert_eq!(of(hash, Stage::Compute, form).unwrap().as_ptr(), forms[n].as_ptr(), "{hash:016x}");
+                assert_eq!(of_with(hash, Stage::Compute, form, false).unwrap().as_ptr(), forms[n].as_ptr(), "{hash:016x}");
             }
-            assert!(of(hash, Stage::Pixel, forms[0]).is_none());
+            assert!(of_with(hash, Stage::Pixel, forms[0], false).is_none());
         }
+        let light_form = RENEWED.iter().find(|r| r.0 == LIGHT).unwrap().1[0];
+        assert!(of_with(LIGHT, Stage::Compute, light_form, true).is_none());
     }
 
     #[test]
     fn the_light_is_left_to_the_pack_only_where_that_is_asked_for() {
-        assert!(["0", " off ", "OFF"].iter().all(|said| off(said)));
-        assert!(!["", "1", "on", "00"].iter().any(|said| off(said)));
+        assert!(["1", " on ", "ON", "true", "yes"].iter().all(|said| on(said)));
+        assert!(!["", "0", "off", "false", "10"].iter().any(|said| on(said)));
     }
 
     #[test]
@@ -183,7 +255,13 @@ mod tests {
         let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
         for (hash, forms) in RENEWED {
             let program = pack.program(hash, Stage::Compute).unwrap();
-            assert!(forms.iter().any(|f| **f == program.code[..]), "{hash:016x}");
+            let code = &program.code[..];
+            // With steady light off, check that the pack still accepts the contact fix when enabled.
+            let replacement = of_with(hash, Stage::Compute, code, false).unwrap();
+            assert!(forms.contains(&replacement), "{hash:016x}");
+            if hash != LIGHT || !light_stays() {
+                assert!(code == replacement, "{hash:016x}");
+            }
         }
     }
 }

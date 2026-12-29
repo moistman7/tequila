@@ -228,18 +228,25 @@ pub(crate) fn down() -> Keys {
 }
 
 /// What this frame is given, `down` being down: the presses since the frame before are in it.
-/// Returns `(raw_for_keyboard, filtered_for_mnk)`. When `mnk::refused()` is true,
+/// The host keyboard stays intact for plugins. Menu keys are removed from
+/// the mapped keyboard here and from the game's raw table after the plugins.
+/// When mnk::refused() is true,
 /// `filtered_for_mnk` is empty so Tequila's pad-mapper stays off, while
 /// `raw_for_keyboard` still carries raw keyboard keys for `KEY_TABLES` and the
 /// `GameInput` shim.
-pub(crate) fn frame_with_raw(down: Keys, keep: Keep) -> (Keys, Keys) {
+pub(crate) fn frame_with_raw(down: Keys, keep: Keep, reserved: Keys) -> (Keys, Keys) {
     // SAFETY: a plain query. After `down` was read, so that no press in it is younger than this.
     let now = unsafe { GetTickCount() };
-    let mut raw = latch().frame(down, now, keep);
+    let mut raw = {
+        let mut latch = latch();
+        let raw = latch.frame(down, now, keep);
+        latch.forget(reserved);
+        raw
+    };
     if !crate::ways::on("game_keyboard") {
         raw = raw.and(MOUSE);
     }
-    let held = if crate::mnk::refused() { Keys::default() } else { raw };
+    let held = if crate::mnk::refused() { Keys::default() } else { raw.without(reserved) };
     for (word, bits) in HELD.iter().zip(held.0) {
         word.store(bits, Relaxed);
     }
@@ -354,7 +361,7 @@ mod tests {
             if crate::alone(THIS, &[("LARP_MNK", &switch)]) {
                 let on = std::env::var("LARP_MNK").is_ok_and(|v| v == "1");
                 let down = keys(&[b'W', 0x01]);
-                let (raw, mapped) = frame_with_raw(down, ALL);
+                let (raw, mapped) = frame_with_raw(down, ALL, Keys::default());
                 assert_eq!(raw.without(MOUSE), keys(b"W"));
                 assert_eq!(mapped, if on { down } else { Keys::default() });
                 assert_eq!(held(), mapped);

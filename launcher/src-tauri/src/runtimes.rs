@@ -30,6 +30,8 @@ struct Member {
     name: &'static str,
     in_archive: &'static str,
     sha256: &'static str,
+    /// Only an option of the package needs it: an install without it (from before Tequila took it) is whole.
+    optional: bool,
 }
 
 impl Member {
@@ -46,7 +48,12 @@ impl Member {
             name,
             in_archive,
             sha256,
+            optional: false,
         }
+    }
+
+    const fn optional(self) -> Self {
+        Self { optional: true, ..self }
     }
 }
 
@@ -72,6 +79,10 @@ struct Package {
 impl Package {
     fn is_nr(&self) -> bool {
         matches!(self.id, "dlss-nr" | "dlss-nr-compat")
+    }
+
+    fn is_optional(&self) -> bool {
+        self.is_nr() || self.id == "virage"
     }
 
     fn download_limit(&self) -> u64 {
@@ -224,6 +235,13 @@ const PACKAGES: &[Package] = &[
                 "dlssg_sm86/kernels/fg_kernels.dll",
                 "1b98a185873edefbfac0fbc2874b1da85289b84c963d340f87c7cc5e7eaff7b3",
             ),
+            // `[FrameGeneration] Engine=XeSS` only.
+            Member::new(
+                "dlssg_sm86/xefg/xefg_kernels.dll",
+                "dlssg_sm86/xefg/xefg_kernels.dll",
+                "00bf4d9a07ba9e855c9af2cdf76037c55ed14ab42a19e7f78917413ca846e73f",
+            )
+            .optional(),
             Member::new(
                 "dlssg_sm86/runtime/nvngx_dlssg.dll",
                 "dlssg_sm86/runtime/nvngx_dlssg.dll",
@@ -372,6 +390,68 @@ const PACKAGES: &[Package] = &[
             "b61d7f8441a369b2b2c795b73ed4a17d2ca379ed26ab48f45bd31c50a442089a",
         )],
     },
+    Package {
+        id: "virage",
+        title: "VIrage Benchmark 1.0.0 (headless)",
+        detail: "Optional headless benchmark harness for automated frame-time and flight-route runs (VIrage-bench, GPL-3.0-or-later).",
+        folder: "benchmark",
+        source: Source::Archive {
+            url: "https://github.com/VIrage-bench/VIrage/releases/download/v1.0.0/virage-v1.0.0-headless-win-x64.zip",
+            pin: Some("6349c732b1658376436b6b7ad213a1a1cd4df438bfdd2c5229542698dcdf62a0"),
+        },
+        members: &[
+            Member::new(
+                "VIrage.asi",
+                "virage-v1.0.0-headless-win-x64/mods/VIrage.asi",
+                "ea953503209a1b5439a56950408894ff0be76fbc5c580fc081c5ad9d2f63a5de",
+            ),
+            Member::new(
+                "VIrage.ini",
+                "virage-v1.0.0-headless-win-x64/mods/VIrage.ini",
+                "70b32205be7cd9f186604aef0ec5001a4932542075fac8032e579d120fa5bafd",
+            ),
+            Member::new(
+                "routes/city_30s_smoke.flight",
+                "virage-v1.0.0-headless-win-x64/mods/routes/city_30s_smoke.flight",
+                "0a3a569ce6c033fee7fdc938b4fc492ec44fbb6452ea429e578697fdc0446144",
+            ),
+            Member::new(
+                "routes/city_60s.flight",
+                "virage-v1.0.0-headless-win-x64/mods/routes/city_60s.flight",
+                "56bf9d6b83588e68d36684f6568f7396e42b35069b304ebcf4ade03675946fbb",
+            ),
+            Member::new(
+                "routes/city_60s_camera.flight",
+                "virage-v1.0.0-headless-win-x64/mods/routes/city_60s_camera.flight",
+                "5708de4a93ee5f671b8f7c61f3dbd3542f98de482ddda776e504e13e9857ac81",
+            ),
+            Member::new(
+                "routes/city_60s_reverse.flight",
+                "virage-v1.0.0-headless-win-x64/mods/routes/city_60s_reverse.flight",
+                "57f74de33bc9e59b72c8c89f75bca0094092908f48b20b5dbb9cf4ff3c7bc825",
+            ),
+            Member::new(
+                "routes/city_brickell_50kmh_60s.flight",
+                "virage-v1.0.0-headless-win-x64/mods/routes/city_brickell_50kmh_60s.flight",
+                "1879932d86826eb29dafc4885ddccafe11d7f471555af034e8636dfa0c9c81f8",
+            ),
+            Member::new(
+                "routes/night_fog_60s.flight",
+                "virage-v1.0.0-headless-win-x64/mods/routes/night_fog_60s.flight",
+                "2716f2516b1d4d58278b041aae47e6b449e1fe1ec5846752ddc6c4465f74c720",
+            ),
+            Member::new(
+                "routes/static_gpu_30s.flight",
+                "virage-v1.0.0-headless-win-x64/mods/routes/static_gpu_30s.flight",
+                "480e1ef9f956259be6baff56842b1c714cec2a702974262862554c2d85ae1298",
+            ),
+            Member::new(
+                "LICENSE",
+                "virage-v1.0.0-headless-win-x64/LICENSE",
+                "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+            ),
+        ],
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -390,6 +470,8 @@ pub struct Status {
     status: State,
     missing: Vec<&'static str>,
     mismatched: Vec<&'static str>,
+    /// Files only an option needs that are not there.
+    extras: Vec<&'static str>,
 }
 
 #[derive(Clone, Serialize)]
@@ -431,10 +513,11 @@ fn status(root: &Path, package: &Package) -> Status {
     let dir = root.join(package.folder);
     let mut missing = Vec::new();
     let mut mismatched = Vec::new();
+    let mut extras = Vec::new();
     for member in package.members {
         let file = dir.join(member.name);
         if !file.is_file() {
-            missing.push(member.name);
+            if member.optional { extras.push(member.name) } else { missing.push(member.name) }
         } else if !File::open(file)
             .ok()
             .and_then(|file| hash(file, member.size_limit()).ok())
@@ -458,6 +541,7 @@ fn status(root: &Path, package: &Package) -> Status {
         status,
         missing,
         mismatched,
+        extras,
     }
 }
 
@@ -474,8 +558,9 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
                     detail: package.detail,
                     folder: package.folder,
                     status: State::Missing,
-                    missing: package.members.iter().map(|file| file.name).collect(),
+                    missing: package.members.iter().filter(|file| !file.optional).map(|file| file.name).collect(),
                     mismatched: Vec::new(),
+                    extras: package.members.iter().filter(|file| file.optional).map(|file| file.name).collect(),
                 }
             }
         })
@@ -654,7 +739,7 @@ fn install_one(
         Source::Files { base } => {
             let mut staged = Vec::new();
             for member in package.members.iter().filter(|member| {
-                current.missing.contains(&member.name) || current.mismatched.contains(&member.name)
+                [&current.missing, &current.mismatched, &current.extras].into_iter().any(|names| names.contains(&member.name))
             }) {
                 let file = download(
                     app,
@@ -674,7 +759,7 @@ fn install_one(
 }
 
 fn bulk_packages() -> impl Iterator<Item = &'static Package> {
-    PACKAGES.iter().filter(|p| !p.is_nr())
+    PACKAGES.iter().filter(|p| !p.is_optional())
 }
 
 pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
@@ -687,7 +772,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
     if let Some(id) = id {
         let package = lookup(id)?;
         let current = status(root, package);
-        if current.status != State::Verified {
+        if current.status != State::Verified || !current.extras.is_empty() {
             install_one(app, &client, root, package, &current)?;
         }
         return Ok(());
@@ -857,6 +942,102 @@ mod tests {
         );
         assert_eq!(member.size_limit(), MAX_MEMBER);
         assert_eq!(package.download_limit(), MAX_DOWNLOAD);
+    }
+
+    #[test]
+    fn virage_uses_the_pinned_v1_0_0_headless_runtime() {
+        let package = lookup("virage").unwrap();
+        assert_eq!(package.title, "VIrage Benchmark 1.0.0 (headless)");
+        assert_eq!(package.folder, "benchmark");
+        assert!(package.is_optional());
+        assert!(!bulk_packages().any(|p| p.id == package.id));
+        match package.source {
+            Source::Archive { url, pin } => {
+                assert_eq!(
+                    url,
+                    "https://github.com/VIrage-bench/VIrage/releases/download/v1.0.0/virage-v1.0.0-headless-win-x64.zip"
+                );
+                assert_eq!(
+                    pin,
+                    Some("6349c732b1658376436b6b7ad213a1a1cd4df438bfdd2c5229542698dcdf62a0")
+                );
+            }
+            Source::Files { .. } => panic!("expected archive source for virage"),
+        }
+        assert_eq!(package.members.len(), 10);
+        assert!(package.members.iter().any(|m| {
+            m.name == "VIrage.asi"
+                && m.in_archive == "virage-v1.0.0-headless-win-x64/mods/VIrage.asi"
+        }));
+        assert!(package.members.iter().any(|m| {
+            m.name == "VIrage.ini"
+                && m.in_archive == "virage-v1.0.0-headless-win-x64/mods/VIrage.ini"
+        }));
+        assert!(package.members.iter().any(|m| {
+            m.name == "LICENSE" && m.in_archive == "virage-v1.0.0-headless-win-x64/LICENSE"
+        }));
+        let routes: Vec<_> = package
+            .members
+            .iter()
+            .filter(|m| m.name.starts_with("routes/") && m.name.ends_with(".flight"))
+            .collect();
+        assert_eq!(routes.len(), 7);
+        for route in routes {
+            assert_eq!(
+                route.in_archive,
+                format!("virage-v1.0.0-headless-win-x64/mods/{}", route.name)
+            );
+            assert_eq!(route.size_limit(), MAX_MEMBER);
+        }
+        assert_eq!(package.download_limit(), MAX_DOWNLOAD);
+
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, _guard) = prepare_dir(temp.path(), package).unwrap();
+        let error = extract(std::io::Cursor::new(b"tampered"), &dir, package)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("SHA-256 mismatch"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let route_member = Member::new(
+            "routes/city_60s.flight",
+            "",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        );
+        let staged = stage(&b"abc"[..], &dir, &route_member).unwrap();
+        commit(&dir, vec![(&route_member, staged)]).unwrap();
+        assert_eq!(
+            fs::read(temp.path().join("benchmark/routes/city_60s.flight"))
+                .unwrap()
+                .as_slice(),
+            b"abc"
+        );
+    }
+
+    #[test]
+    fn int8_installs_without_the_xess_kernels_stay_whole() {
+        let int8 = lookup("dlss-int8").unwrap();
+        let optional: Vec<_> = int8.members.iter().filter(|member| member.optional).collect();
+        assert_eq!(optional.len(), 1);
+        assert_eq!(optional[0].in_archive, "dlssg_sm86/xefg/xefg_kernels.dll");
+        assert_eq!(optional[0].sha256, "00bf4d9a07ba9e855c9af2cdf76037c55ed14ab42a19e7f78917413ca846e73f");
+        assert!(PACKAGES.iter().filter(|p| p.id != "dlss-int8").all(|p| p.members.iter().all(|m| !m.optional)));
+
+        const FILES: [Member; 2] = [
+            Member::new("a.dll", "", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            Member::new("xefg/b.dll", "", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").optional(),
+        ];
+        let package = Package { id: "t", title: "", detail: "", folder: "t", source: Source::Files { base: "" }, members: &FILES };
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("t/xefg")).unwrap();
+        let state = || status(temp.path(), &package);
+        assert!(state().status == State::Missing && state().missing == ["a.dll"]);
+        fs::write(temp.path().join("t/a.dll"), "abc").unwrap();
+        assert!(state().status == State::Verified && state().missing.is_empty() && state().extras == ["xefg/b.dll"]);
+        fs::write(temp.path().join("t/xefg/b.dll"), "other").unwrap();
+        assert!(state().status == State::Installed && state().mismatched == ["xefg/b.dll"] && state().extras.is_empty());
+        fs::write(temp.path().join("t/xefg/b.dll"), "abc").unwrap();
+        assert!(state().status == State::Verified && state().extras.is_empty());
     }
 
     #[test]

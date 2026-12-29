@@ -39,6 +39,12 @@ pub(super) fn all() -> Vec<Control> {
 /// larp-more-better, GPL-3.0-or-later; the speaker is this program's.)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Pad {
+    // The controller as GIN TONIC AMERICA / VODKA 0.9.2 play it. Live, and kept in the F1 menu's file.
+    HapticsBoost,
+    TriggerBoost,
+    Touchpad,
+    TouchSpeed,
+    Background,
     OtherLight,
     LightBar,
     Triggers,
@@ -46,15 +52,50 @@ pub(super) enum Pad {
 }
 
 /// Which choice each has.
-static AT: [AtomicUsize; 4] = [const { AtomicUsize::new(NOT_YET) }; 4];
+static AT: [AtomicUsize; 9] = [const { AtomicUsize::new(NOT_YET) }; 9];
 const NOT_YET: usize = usize::MAX;
 const LAUNCH: &str = "launch default";
 
 impl Pad {
-    const ALL: [Self; 4] = [Self::OtherLight, Self::LightBar, Self::Triggers, Self::Speaker];
+    const ALL: [Self; 9] = [
+        Self::HapticsBoost,
+        Self::TriggerBoost,
+        Self::Touchpad,
+        Self::TouchSpeed,
+        Self::Background,
+        Self::OtherLight,
+        Self::LightBar,
+        Self::Triggers,
+        Self::Speaker,
+    ];
+
+    /// The F1 menu's row that keeps it for the next start, where there is one.
+    fn row(self) -> Option<&'static str> {
+        match self {
+            Self::HapticsBoost => Some("haptics_boost"),
+            Self::TriggerBoost => Some("ds_trigger_boost"),
+            Self::Touchpad => Some("ds_touchpad"),
+            Self::TouchSpeed => Some("ds_touch_speed"),
+            Self::Background => Some("pad_background"),
+            _ => None,
+        }
+    }
+
+    /// The choice without a word from the start or the menu.
+    fn usual(self) -> usize {
+        match self {
+            Self::TouchSpeed => 2,
+            _ => 0,
+        }
+    }
 
     fn words(self) -> &'static [&'static str] {
         match self {
+            Self::HapticsBoost => &["off", "low", "medium", "high", "max"],
+            Self::TriggerBoost => &["0", "12", "15", "18", "20"],
+            Self::Touchpad => &["on", "map", "swipes", "off"],
+            Self::TouchSpeed => &["0.5", "0.75", "1", "1.5", "2", "3"],
+            Self::Background => &["0", "1"],
             Self::OtherLight => &[LAUNCH, "auto", "dynamic", "off", "blue", "magenta", "red", "amber", "white"],
             Self::LightBar => &[LAUNCH, "dynamic", "off", "blue", "magenta", "red", "amber", "white"],
             Self::Triggers => &["strong", "medium", "weak", "off"],
@@ -67,6 +108,12 @@ impl Pad {
             (Self::Speaker, "0") => "0 dB".into(),
             (Self::Speaker, _) if word.starts_with('-') => format!("{word} dB"),
             (Self::Speaker, _) => format!("+{word} dB"),
+            (Self::TriggerBoost, "0") => "10 (PS5)".into(),
+            (Self::TriggerBoost, "20") => "20 (max)".into(),
+            (Self::Touchpad, "on") => "map + swipes".into(),
+            (Self::TouchSpeed, _) => format!("{word}x"),
+            (Self::Background, "1") => "on".into(),
+            (Self::Background, _) => "off".into(),
             _ => word.into(),
         }
     }
@@ -74,6 +121,11 @@ impl Pad {
     /// What the launcher said at the start.
     fn began(self) -> Option<String> {
         let name = match self {
+            Self::HapticsBoost => "LARP_HAPTICS_BOOST",
+            Self::TriggerBoost => "LARP_DS_TRIGGER_BOOST",
+            Self::Touchpad => "LARP_DS_TOUCHPAD",
+            Self::TouchSpeed => "LARP_DS_TOUCH_SPEED",
+            Self::Background => "LARP_PAD_BACKGROUND",
             Self::OtherLight => "LARP_XBOX_LED",
             Self::LightBar => "LARP_DS_LIGHTBAR",
             Self::Triggers => "LARP_DS_TRIGGER_STRENGTH",
@@ -85,6 +137,19 @@ impl Pad {
     fn at(self) -> usize {
         match (AT[self as usize].load(Relaxed), self) {
             (NOT_YET, Self::OtherLight | Self::LightBar) => 0,
+            (NOT_YET, Self::HapticsBoost | Self::TriggerBoost | Self::Touchpad | Self::TouchSpeed | Self::Background) => {
+                let began = self.began().map(|w| match (self, w.as_str()) {
+                    (Self::Touchpad, "1" | "auto" | "split") => "on".to_owned(),
+                    (Self::Background, "off" | "false" | "no") => "0".to_owned(),
+                    (Self::Background, _) => "1".to_owned(),
+                    (Self::TriggerBoost, n) => match n.parse::<u8>() {
+                        Ok(n @ 1..=10) => (n + 10).to_string(),
+                        _ => n.to_owned(),
+                    },
+                    _ => w,
+                });
+                began.and_then(|w| self.words().iter().position(|&of| of == w)).unwrap_or(self.usual())
+            }
             (NOT_YET, Self::Triggers) => self.began().and_then(|w| self.words().iter().position(|&of| of == w)).unwrap_or(0),
             (NOT_YET, Self::Speaker) => {
                 let is = self.began().and_then(|w| w.parse::<f32>().ok()).filter(|db| db.is_finite()).unwrap_or(0.0);
@@ -104,6 +169,14 @@ impl Pad {
             Self::LightBar => tequila_input::set_lightbar(&light("dynamic")),
             Self::Triggers => tequila_input::set_trigger_strength(tequila_input::TriggerRow::Both, word),
             Self::Speaker => tequila_input::set_speaker_gain_db(word.parse().unwrap_or(0.0)),
+            Self::HapticsBoost => tequila_input::set_haptics_boost(word),
+            Self::TriggerBoost => tequila_input::set_trigger_boost(word),
+            Self::Touchpad => tequila_input::set_touchpad(word),
+            Self::TouchSpeed => tequila_input::set_touch_speed(word),
+            Self::Background => tequila_input::set_background_pads(word),
+        }
+        if let Some(row) = self.row() {
+            crate::panels::f1::keep_row(row, word);
         }
     }
 }
@@ -237,6 +310,27 @@ impl Control {
             Self::Pad(Pad::LightBar) => ("PlayStation light bar", "now", "Dynamic follows game effects. Launch default restores the original light bar setting."),
             Self::Pad(Pad::Triggers) => ("DualSense trigger strength", "now", "Change resistance and vibration on adaptive triggers. Requires DualSense trigger effects."),
             Self::Pad(Pad::Speaker) => ("DualSense speaker volume", "now", "How much louder the controller's speaker is than the game's own mix."),
+            Self::Pad(Pad::HapticsBoost) => (
+                "DualSense haptics boost",
+                "now",
+                "As in VODKA / GIN TONIC: stronger USB haptics and rumble than on PS5, up to about an Xbox pad at max. Quiet effects grow, full stays full.",
+            ),
+            Self::Pad(Pad::TriggerBoost) => (
+                "DualSense triggers above PS5",
+                "now",
+                "As in VODKA: 10 is the PS5's strength, 11 to 20 stiffer, up to the controller's full at 20. Needs trigger strength on strong.",
+            ),
+            Self::Pad(Pad::Touchpad) => (
+                "DualSense touchpad",
+                "now",
+                "As in VODKA: on the map one finger moves it and two zoom it; while playing, swipes press the D-pad.",
+            ),
+            Self::Pad(Pad::TouchSpeed) => ("Touchpad map speed", "now", "How fast the touchpad moves and zooms the map."),
+            Self::Pad(Pad::Background) => (
+                "Controller in the background",
+                "now",
+                "The controller keeps playing while another window is in front. Keyboard and mouse still need the game's window.",
+            ),
             Self::Bind(i) => (mnk::CONTROLS[i].label, "rebind", mnk::CONTROLS[i].about),
             Self::Reset => ("Reset controls to defaults", "now", "Restore all default Mouse & Keyboard settings and bindings in bindings.ini."),
         };
@@ -316,6 +410,9 @@ impl Menu {
                 Ok(path) => format!("Cleared {} (saved {}).", control.label, file(&path)),
                 Err(e) => format!("Cleared {}, could not save ({e}).", control.label),
             },
+            _ if crate::panels::is_overlay_key(vk.into()) => {
+                format!("{} is the performance overlay's key (HDR & FX page).", mnk::vk_name(vk))
+            }
             _ => {
                 let name = mnk::vk_name(vk);
                 match mnk::set_binding(control.key, Some(vk)) {
@@ -364,6 +461,7 @@ impl Menu {
         rows.extend(wrapped(list[at].view().3, ABOUT_ROWS, Tone::Text));
         let (effect, tone) = match list[at] {
             _ if self.rebind.is_some() => ("Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned(), Tone::Later),
+            Control::Pad(pad) if pad.row().is_some() => ("Applies immediately and is kept for every start (menu_style.ini).".to_owned(), Tone::Now),
             Control::Pad(_) => ("Applies until the game closes. The launcher keeps this choice for every start.".to_owned(), Tone::Now),
             Control::Bind(i) => (format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text), Tone::Now),
             _ => ("Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned(), Tone::Now),

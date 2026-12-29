@@ -219,3 +219,116 @@ fn a_strength_is_what_each_program_takes_for_it() {
     let nis = of_nis(0.5, SIZE, false);
     assert_eq!((f32::from_bits(nis[8]), &nis[18..]), (0.4, &[0, 0, 32, 16, 0, 0, 31, 15, 0, 0][..]));
 }
+
+/// A separate software device, and local sharpening state, so no driver runtime or player settings are required.
+fn sharpening_test_gpu() -> Option<Gpu> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
+    use windows::Win32::Graphics::Dxgi::*;
+    // SAFETY: plain creations on a software adapter.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
+        let description = adapter.GetDesc1().ok()?;
+        assert_ne!(description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?;
+        let device = device?;
+        let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).ok()?;
+        println!("synthetic sharpening test adapter: WARP (vendor {:04x})", description.VendorId);
+        Some(Gpu { device, queue })
+    }
+}
+
+/// Simulate a successful producer with a compute dispatch to the same target selection as DLSS.
+/// All transitions and sharpening use the real renderer; the producer does not need NGX.
+fn sharpening_picture(gpu: &Gpu, all: &mut All, choice: Choice, success: bool, changed: Option<Choice>) -> ([u16; 2], bool) {
+    const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let (from, out) = (texture(&gpu.device, SIZE, FORMAT).unwrap(), texture(&gpu.device, SIZE, FORMAT).unwrap());
+    let bytes = |v: u16| {
+        (0..SIZE[0] * SIZE[1]).flat_map(|_| [v, v, v, ONE]).flat_map(u16::to_le_bytes).collect::<Vec<_>>()
+    };
+    let staging = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(PITCH * SIZE[1]), D3D12_RESOURCE_FLAG_NONE);
+    gpu.write_buffer(&staging, 0, &bytes(0x3400)); // An unmistakable old frame.
+    gpu.copy_rows(&out, &staging, FORMAT, SIZE, PITCH, true);
+    gpu.write_buffer(&staging, 0, &bytes(0x3800));
+    gpu.copy_rows(&from, &staging, FORMAT, SIZE, PITCH, true);
+    let mut writer = Pass::new(&gpu.device, PROGRAMS[1], 4, 1, 1).unwrap();
+    let prepared = all.between(&gpu.device, FORMAT, SIZE, choice);
+    let between = prepared.as_ref().map(|p| &p.texture);
+    let target = between.unwrap_or(&out);
+    if let Some(changed) = changed {
+        let p = prepared.as_ref().expect("the first pass was prepared");
+        assert_eq!((p.choice.kind, p.choice.strength, p.choice.hdr, p.choice.program), (choice.kind, choice.strength, choice.hdr, choice.program));
+        FAIL_NEXT_PASS.set(true);
+        assert!(all.between(&gpu.device, FORMAT, SIZE, changed).is_none());
+        assert!(all.broken);
+        assert!(all.left.iter().any(|(_, t)| t == &p.texture));
+    }
+    gpu.run(|list| {
+        turn_pair(list, [Some(&out), between], Is::Home, Is::Written);
+        if success {
+            turn(list, &from, Is::Home, Is::Read);
+            writer.run(&gpu.device, list, &constants(Kind::Rcas, 0.2, SIZE, true), &[Some((&from, FORMAT))], &[(target, FORMAT)], SIZE.map(|n| n.div_ceil(8)));
+            turn(list, &from, Is::Read, Is::Home);
+        }
+        finish_with(list, prepared.as_ref(), &out, success, |p| all.sharpen(&gpu.device, list, p, &out));
+    });
+    gpu.copy_rows(&out, &staging, FORMAT, SIZE, PITCH, false);
+    let got = gpu.read_buffer(&staging, 0, u64::from(PITCH * SIZE[1]));
+    let red = got.chunks_exact(8).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    ([red.clone().min().unwrap(), red.max().unwrap()], target == &out)
+}
+
+#[test]
+fn sharpening_pass_failure_leaves_the_successful_picture_in_the_real_output() {
+    let Some(gpu) = sharpening_test_gpu() else { eprintln!("skipped: no D3D12 WARP device for sharpening"); return };
+    let mut all = All::default();
+    let choice = Choice { kind: Kind::Rcas, strength: 0.2, hdr: true, program: 1 };
+    FAIL_NEXT_PASS.set(true);
+    let (pixels, direct) = sharpening_picture(&gpu, &mut all, choice, true, None);
+    assert!(pixels.iter().all(|v| v.abs_diff(0x3800) <= 2), "the new frame must reach the real output: {pixels:x?}");
+    assert!(direct, "do not divert to an intermediate when sharpening cannot be prepared");
+    assert!(all.broken);
+    assert!(!FAIL_NEXT_PASS.replace(false), "the injected failure was reached");
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+#[test]
+fn sharpening_success_and_disabled_sharpening_both_write_the_picture() {
+    let Some(gpu) = sharpening_test_gpu() else { eprintln!("skipped: no D3D12 WARP device for sharpening"); return };
+    let mut all = All::default();
+    let choice = Choice { kind: Kind::Rcas, strength: 0.2, hdr: true, program: 1 };
+    let (pixels, direct) = sharpening_picture(&gpu, &mut all, choice, true, None);
+    assert!(pixels.iter().all(|v| v.abs_diff(0x3800) <= 2), "{pixels:x?}");
+    assert!(!direct && all.passes[1].is_some());
+    let (pixels, direct) = sharpening_picture(&gpu, &mut all, Choice { strength: 0.0, ..choice }, true, None);
+    assert!(pixels.iter().all(|v| v.abs_diff(0x3800) <= 2), "{pixels:x?}");
+    assert!(direct && all.between.is_none());
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+#[test]
+fn sharpening_does_not_publish_a_failed_producer() {
+    let Some(gpu) = sharpening_test_gpu() else { eprintln!("skipped: no D3D12 WARP device for sharpening"); return };
+    let mut all = All::default();
+    let choice = Choice { kind: Kind::Rcas, strength: 0.2, hdr: true, program: 1 };
+    let (pixels, direct) = sharpening_picture(&gpu, &mut all, choice, false, None);
+    assert_eq!(pixels, [0x3400; 2]);
+    assert!(!direct);
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+#[test]
+fn sharpening_a_prepared_picture_survives_a_later_variant_failure() {
+    let Some(gpu) = sharpening_test_gpu() else { eprintln!("skipped: no D3D12 WARP device for sharpening"); return };
+    let mut all = All::default();
+    let choice = Choice { kind: Kind::Rcas, strength: 0.2, hdr: true, program: 1 };
+    let changed = Choice { kind: Kind::Cas, strength: 0.7, hdr: true, program: 3 };
+    let (pixels, direct) = sharpening_picture(&gpu, &mut all, choice, true, Some(changed));
+    assert!(pixels.iter().all(|v| v.abs_diff(0x3800) <= 2), "{pixels:x?}");
+    assert!(!direct && all.said == Some(1) && all.passes[3].is_none());
+    assert!(!FAIL_NEXT_PASS.replace(false), "the other variant failed before selection");
+    let (pixels, direct) = sharpening_picture(&gpu, &mut all, choice, true, None);
+    assert!(pixels.iter().all(|v| v.abs_diff(0x3800) <= 2) && direct, "{pixels:x?}");
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}

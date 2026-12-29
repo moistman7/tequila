@@ -37,8 +37,9 @@ mod reverb;
 mod scheduling;
 mod xma;
 
-pub use choice::{Latency, Output, Speakers, set_latency, set_mute_in_background, set_output, set_realtime, set_speakers, set_volume};
-pub use imports::imports;
+pub use choice::{Latency, Output, Speakers, optimized, set_latency, set_mute_in_background, set_output, set_realtime, set_speakers, set_volume};
+pub use imports::{imports, enqueue_address};
+pub use opus::observe_opus;
 pub use level::loudness;
 pub use memory::stays;
 pub use outputs::outputs;
@@ -77,6 +78,8 @@ struct Sound {
     rooms: reverb::Rooms,
     counts: counts::Counts,
     record: Option<record::Recorder>,
+    /// [`Host::ahead`].
+    ahead: u32,
 }
 
 impl Sound {
@@ -93,6 +96,7 @@ impl Sound {
             rooms: reverb::Rooms::new(),
             counts: counts::Counts::default(),
             record: record.map(record::Recorder::new),
+            ahead,
         }
     }
 }
@@ -129,7 +133,13 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
 
 /// What happened since it was asked last, for the log, every ten seconds or so.
 pub fn line() -> String {
-    SOUND.get().map_or_else(|| "sound: not installed".into(), |sound| sound.counts.line())
+    SOUND.get().map_or_else(
+        || "sound: not installed".into(),
+        |sound| {
+            sound.counts.warn(sound.ahead);
+            sound.counts.line()
+        },
+    )
 }
 
 /// Runs ours where the engine called: nothing may unwind into it.
@@ -234,6 +244,9 @@ mod tests {
             block[0] = echo[5].clamp(-1.0, 1.0);
         });
         say("a block of a reverb of five seconds", one, 467.0);
+        // SAFETY: a processor as the game needs it.
+        let mute = each(|| assert_eq!(unsafe { convolver.block(&block, [0.0; 2]) }[5], 0.0));
+        println!("(the same block with the echo turned off: {:.1} us)", mute.as_secs_f64() * 1e6);
         println!("in all: {sum:.0} % of one processor");
     }
 

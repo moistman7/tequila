@@ -381,7 +381,7 @@ fn side_intensity(row: TriggerRow) -> Intensity {
 /// [`set_trigger_strength`]. None while another program's window is in front.
 pub(super) fn triggers() -> Triggers {
     if RELEASING.load(std::sync::atomic::Ordering::Acquire)
-        || !crate::frame::focused()
+        || !crate::frame::pads_focused()
         || !crate::Feedback::current().enabled()
         || !enabled()
     {
@@ -2358,6 +2358,7 @@ mod host {
                         if out.click_as_menu {
                             apply_split_click(&mut state, create_held && crate::hotkeys::create_is_select());
                         }
+                        crate::menumouse::touch_map(out.map_pan, out.map_zoom);
                         if out.clear_pulse {
                             pulse_update = Some(None);
                         }

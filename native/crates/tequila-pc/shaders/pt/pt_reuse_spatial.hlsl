@@ -79,7 +79,8 @@ void main(uint3 id : SV_DispatchThreadID) {
             kept.weight = 0.0;
             PtTally(TALLY_SPATIAL_OCCLUDED);
         }
-        kept.count_age_flags = PtPackReceiver(r.Ns, r.roughness, min(draw.count, PT_GI_COUNT_LIMIT), 0u);
+        uint kept_age = kept.weight > 0.0 ? ((kept.count_age_flags >> 5u) & 31u) : 0u;
+        kept.count_age_flags = PtPackReceiver(r.Ns, r.roughness, min(draw.count, PT_GI_COUNT_LIMIT), kept_age);
         kept.seed = asuint(r.z);
     }
     float3 radiance = r.valid && kept.weight > 0.0 ? PtSampleLight(r, kept) * kept.weight : 0.0;

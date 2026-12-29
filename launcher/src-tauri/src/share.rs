@@ -18,15 +18,21 @@ const MAX_FILE_BYTES: u64 = 1 << 20;
 const MAX_SETTINGS: usize = 1000;
 
 /// Launch options that describe this PC rather than a taste: the display,
-/// what the player owns, a local path and one-time migration flags.
+/// what the player owns, a local path, where updates come from and one-time
+/// migration flags.
 const LOCAL_LAUNCH: &[&str] = &[
     "engine",
     "resolution",
     "ultrawide",
     "amdFoliageFix",
+    "rdna2ShadowFix",
     "ultimateEdition",
     "viceCityPack",
     "mfgUnlocker",
+    "xemfgStandalone",
+    "dlssInt8FgEngine",
+    "allowDevUpdates",
+    "debugVars",
     "prewarmReviewed",
     "workersReviewed",
     "weatherFixReviewed",
@@ -309,6 +315,15 @@ mod tests {
         let (merged, taken) = merge_launch(&mine, &incoming).unwrap();
         assert_eq!(taken, 0);
         assert_eq!(merged, mine);
+    }
+
+    #[test]
+    fn a_shared_file_never_changes_where_updates_come_from() {
+        for allow in [false, true] {
+            let mine = LaunchOptions { allow_dev_updates: allow, ..LaunchOptions::default() };
+            let incoming = Map::from_iter([("allowDevUpdates".to_owned(), Value::Bool(!allow))]);
+            assert_eq!(merge_launch(&mine, &incoming).unwrap(), (mine, 0));
+        }
     }
 
     #[test]

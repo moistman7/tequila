@@ -80,15 +80,19 @@ fn rays_that_drop(async_drop: bool) -> Option<(Gpu, Rays)> {
     }
     let mapper = Mapper::new(&gpu.device).unwrap();
     let r = Rays::on_a_card(&gpu.device, &mapper, crate::render::card::rays_of(&gpu.device), None, async_drop).expect("structures for rays");
-    assert_eq!(r.drops.is_some(), async_drop);
+    assert_eq!(drop_thread(&r).is_some(), async_drop);
     Some((gpu, r))
+}
+
+fn drop_thread(r: &Rays) -> Option<&std::thread::Thread> {
+    r.reaper.as_ref().map(|reaper| reaper.thread()).or_else(|| r.drops.as_ref().map(|d| d.worker.thread()))
 }
 
 #[test]
 fn old_buffers_go_on_a_thread_of_their_own_once_no_list_uses_them() {
     let Some((gpu, r)) = rays_that_drop(true) else { return };
-    let worker = r.drops.as_ref().unwrap().worker.thread();
-    assert_eq!(worker.name(), Some("pc-rays-drop"));
+    let worker = drop_thread(&r).unwrap();
+    assert_eq!(worker.name(), Some(if Reaper::enabled() { "pc-d3d12-drop" } else { "pc-rays-drop" }));
     let worker = worker.id();
     let (send, seen) = channel();
     (0..4).for_each(|_| r.no_longer(watched(&gpu, &send, None)));
@@ -108,6 +112,25 @@ fn old_buffers_go_on_a_thread_of_their_own_once_no_list_uses_them() {
 }
 
 #[test]
+fn reaper_retries_a_full_queue_without_releasing_scratch_on_the_frame() {
+    let Some((gpu, mut r)) = rays_that_drop(false) else { return };
+    let (reaper, open) = crate::render::reaper::tests::blocked();
+    r.reaper = Some(reaper.clone());
+    let (send, seen) = channel();
+    r.no_longer(watched(&gpu, &send, None));
+    drop(send);
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert!(seen.try_recv().is_err());
+    open.send(()).unwrap();
+    reaper.flush();
+    r.frame();
+    drop(r);
+    assert_eq!(seen.try_recv().unwrap(), (reaper.thread().id(), true));
+    assert_eq!(seen.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+    assert!(gpu.complaints().is_empty());
+}
+
+#[test]
 fn without_the_thread_old_buffers_go_at_the_frames_end_with_their_books_unlocked() {
     let Some((gpu, r)) = rays_that_drop(false) else { return };
     let (send, seen) = channel();
@@ -124,7 +147,7 @@ fn without_the_thread_old_buffers_go_at_the_frames_end_with_their_books_unlocked
 #[test]
 fn the_variable_says_where_old_buffers_go() {
     let Some((_gpu, r)) = rays() else { return };
-    assert_eq!(r.drops.is_some(), crate::render::dlss_inputs::says("LARP_PC_RAYS_ASYNC_DROP"));
+    assert_eq!(drop_thread(&r).is_some(), crate::render::dlss_inputs::says("LARP_PC_RAYS_ASYNC_DROP"));
 }
 
 /// What was handed to the thread and what still waits for its frame are both gone when the books are.
@@ -133,7 +156,7 @@ fn no_old_buffer_outlives_the_books() {
     for async_drop in [true, false] {
         let Some((gpu, r)) = rays_that_drop(async_drop) else { return };
         let here = current().id();
-        let there = r.drops.as_ref().map_or(here, |d| d.worker.thread().id());
+        let there = drop_thread(&r).map_or(here, |worker| worker.id());
         let (send, seen) = channel();
         // Three batches that are done with, in frames behind each other, and two buffers that are not.
         for _ in 0..3 {
@@ -204,7 +227,9 @@ fn memory_goes_to_who_gives_it_back() {
     assert_eq!(r.at(stretch), None);
     assert!(r.piece(stretch, 4096) && r.piece(stretch + 8192, 256) && !r.piece(0x7000, 16));
     assert_eq!(r.at(stretch + 8192), Some((256, None)));
+    assert!(r.whereabouts(stretch + 8192 + 128).ends_with("128 bytes into one of 256") && r.whereabouts(stretch + 65536 - 256).contains("dealt out to nobody"));
     assert!(!r.given_back(stretch + 8192, ""), "the engine's books have to hear of it");
+    assert!(r.whereabouts(stretch + 8192).contains("dealt out to nobody"));
     assert_eq!(r.at(stretch + 8192), None);
     assert!(r.piece(stretch + 8192, 512));
     assert!(!r.given_back(stretch, ""), "its first piece");

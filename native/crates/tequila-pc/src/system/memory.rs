@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Instant;
 
-use windows::Win32::Foundation::S_OK;
+use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
 use windows::Win32::System::Memory::{
     MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, VIRTUAL_ALLOCATION_TYPE, VirtualAlloc, VirtualAlloc2, VirtualFree,
@@ -62,12 +62,77 @@ pub(super) fn commit(at: usize, bytes: usize) -> bool {
     done
 }
 
+static PINNED_DECOMMIT_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EmptyResult {
+    freed: usize,
+    pinned: usize,
+    failed: usize,
+}
+
+/// Decommits `[at, at + bytes)`. When Windows returns `E_INVALIDARG` (`0x80070057`), which happens
+/// when one or more 64 KiB granules were pinned by `ID3D12Device13::OpenExistingHeapFromAddress1`
+/// (`render::space`), retries granule-by-granule so unpinned neighbor pages are still reclaimed.
+fn empty_with<F>(at: usize, bytes: usize, mut decommit: F) -> EmptyResult
+where
+    F: FnMut(usize, usize) -> windows::core::Result<()>,
+{
+    if bytes == 0 {
+        return EmptyResult { freed: 0, pinned: 0, failed: 0 };
+    }
+    match decommit(at, bytes) {
+        Ok(()) => EmptyResult { freed: bytes, pinned: 0, failed: 0 },
+        Err(e) if e.code() == E_INVALIDARG => {
+            if bytes <= PAGE {
+                return EmptyResult { freed: 0, pinned: bytes, failed: 0 };
+            }
+            let (mut freed, mut pinned, mut failed) = (0usize, 0usize, 0usize);
+            let end = at.saturating_add(bytes);
+            let mut page = at;
+            while page < end {
+                let len = (end - page).min(PAGE);
+                match decommit(page, len) {
+                    Ok(()) => freed += len,
+                    Err(pe) if pe.code() == E_INVALIDARG => pinned += len,
+                    Err(pe) => {
+                        failed += len;
+                        tracing::error!("memory: {len:#x} bytes at {page:#x} did not go back: {pe}");
+                    }
+                }
+                page = page.saturating_add(PAGE);
+            }
+            EmptyResult { freed, pinned, failed }
+        }
+        Err(e) => {
+            tracing::error!("memory: {bytes:#x} bytes at {at:#x} did not go back: {e}");
+            EmptyResult { freed: 0, pinned: 0, failed: bytes }
+        }
+    }
+}
+
 /// Gives it back, and what was in it is gone.
 pub(super) fn empty(at: usize, bytes: usize) {
     let began = Instant::now();
-    // SAFETY: pages of a range of ours that nobody uses any more (the caller's).
-    if let Err(e) = unsafe { VirtualFree(at as *mut c_void, bytes, MEM_DECOMMIT) } {
-        tracing::error!("memory: {bytes:#x} bytes at {at:#x} did not go back: {e}");
+    let res = empty_with(at, bytes, |addr, len| {
+        // SAFETY: pages of a range of ours that nobody uses any more (the caller's).
+        unsafe { VirtualFree(addr as *mut c_void, len, MEM_DECOMMIT) }
+    });
+    if res.pinned > 0 {
+        let n = PINNED_DECOMMIT_SKIPS.fetch_add(1, Relaxed) + 1;
+        if n == 1 {
+            tracing::info!(
+                "memory: {:#x} bytes at {at:#x} stayed committed (D3D12-pinned granule; reclaimed {:#x} unpinned bytes; further skips logged at debug)",
+                res.pinned,
+                res.freed,
+            );
+        } else {
+            tracing::debug!(
+                "memory: skipped decommit of {:#x} D3D12-pinned bytes at {at:#x} (reclaimed {:#x} bytes, skip #{n})",
+                res.pinned,
+                res.freed,
+            );
+        }
     }
     slow::spent(On::Memory, began.elapsed());
 }
@@ -532,5 +597,57 @@ mod tests {
         let (one, other) = (plain(100, 16 << 24), plain(100, 16 << 24));
         assert!(one != other && !one.is_null() && !other.is_null());
         plain_back(std::ptr::null_mut(), 0);
+    }
+
+    #[test]
+    fn empty_reclaims_unpinned_neighbors_when_d3d12_pins_a_granule() {
+        let base = 0x1000_0000usize;
+        let pinned_page = base + 2 * PAGE;
+        let mut calls = Vec::new();
+        let res = empty_with(base, 5 * PAGE, |addr, len| {
+            calls.push((addr, len));
+            let range = addr..addr + len;
+            if range.contains(&pinned_page) {
+                Err(windows::core::Error::from(E_INVALIDARG))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(res, EmptyResult { freed: 4 * PAGE, pinned: PAGE, failed: 0 });
+        assert_eq!(
+            calls,
+            vec![
+                (base, 5 * PAGE),
+                (base, PAGE),
+                (base + PAGE, PAGE),
+                (base + 2 * PAGE, PAGE),
+                (base + 3 * PAGE, PAGE),
+                (base + 4 * PAGE, PAGE),
+            ]
+        );
+
+        let mut single_calls = Vec::new();
+        let single = empty_with(pinned_page, PAGE, |addr, len| {
+            single_calls.push((addr, len));
+            Err(windows::core::Error::from(E_INVALIDARG))
+        });
+        assert_eq!(single, EmptyResult { freed: 0, pinned: PAGE, failed: 0 });
+        assert_eq!(single_calls, vec![(pinned_page, PAGE)]);
+
+        let access_denied = HRESULT(0x8007_0005u32 as i32);
+        let other = empty_with(base, 2 * PAGE, |_, _| Err(windows::core::Error::from(access_denied)));
+        assert_eq!(other, EmptyResult { freed: 0, pinned: 0, failed: 2 * PAGE });
+
+        let real = region(0, 4 * PAGE, 0x2040_2000, 0x21, 4);
+        assert!(real != 0 && commit(real, 4 * PAGE));
+        for i in 0..4 {
+            assert!(is_there(real + i * PAGE));
+        }
+        empty(real, 4 * PAGE);
+        for i in 0..4 {
+            assert!(!is_there(real + i * PAGE));
+        }
+        // SAFETY: range allocated by this test.
+        unsafe { VirtualFree(real as *mut c_void, 0, MEM_RELEASE) }.unwrap();
     }
 }

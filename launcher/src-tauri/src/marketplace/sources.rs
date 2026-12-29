@@ -3,7 +3,7 @@
 //! and suggests none.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
@@ -27,6 +27,9 @@ const VERSION: u32 = 1;
 pub const FRESH: u64 = 15 * 60;
 /// The lists that are read at once.
 const PAGES: usize = 3;
+/// A source that was read to its end is read that far again after this; until
+/// then only its first lists are, where new mods are.
+const WHOLE: u64 = 24 * 3600;
 /// More mods of a source than this are not kept.
 const MOST_MODS: usize = 20_000;
 
@@ -208,6 +211,7 @@ impl Sources {
         let mut lists: Vec<Listing> = Vec::new();
         let mut next = Some(start);
         let mut read = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         let mut failed = None;
         while let Some(url) = next.take() {
             if lists.len() >= PAGES || read.contains(&url) {
@@ -215,6 +219,18 @@ impl Sources {
             }
             match adapters::read(http, id, config.format, &url) {
                 Ok(list) => {
+                    // The same mods once more: the site has no such page and
+                    // shows another one in its place.
+                    let mut new = 0;
+                    for own in &list.mods {
+                        new += usize::from(seen.insert(own.item.key.id.clone()));
+                    }
+                    if new == 0
+                        && let Some(last) = lists.last_mut()
+                    {
+                        last.next = None;
+                        break;
+                    }
                     next.clone_from(&list.next);
                     lists.push(list);
                 }
@@ -234,6 +250,7 @@ impl Sources {
                 // The end of the pages is not always marked.
                 if more && matches!(error, FetchError::Format(_) | FetchError::Status(400 | 404)) {
                     index.next = None;
+                    index.whole_at = index.tried_at;
                     index.status = HealthStatus::Ok;
                     index.message = None;
                 }
@@ -251,6 +268,12 @@ impl Sources {
     fn take_in(&self, id: &str, lists: Vec<Listing>, from_start: bool) -> Result<()> {
         let complete = from_start && lists.first().is_some_and(|list| list.complete);
         let next = lists.last().and_then(|list| list.next.clone());
+        let last: Vec<String> = lists
+            .last()
+            .into_iter()
+            .flat_map(|list| &list.mods)
+            .map(|own| own.item.key.id.clone())
+            .collect();
         let mods: Vec<StoredMod> = lists.into_iter().flat_map(|list| list.mods).collect();
         self.cache.update(id, |index| {
             let mut old: HashMap<String, StoredMod> = std::mem::take(&mut index.mods)
@@ -259,6 +282,7 @@ impl Sources {
                 .collect();
             let order: Vec<String> = mods.iter().map(|own| own.item.key.id.clone()).collect();
             let had_more = !old.is_empty();
+            let meets_known = last.iter().any(|id| old.contains_key(id));
             for own in mods {
                 let own = match old.remove(&own.item.key.id) {
                     Some(before) => with_page_of(own, before),
@@ -279,11 +303,17 @@ impl Sources {
                 rest.into_iter().chain(first).collect()
             };
             index.mods.truncate(MOST_MODS);
+            let now = now();
+            let whole = meets_known
+                && index.whole_at.is_some_and(|at| at <= now && now - at < WHOLE);
             // (Read again from the start, it goes on where it had come to.)
-            if !from_start || !had_more || complete || index.next.is_none() {
+            if !from_start || !had_more || complete || (index.next.is_none() && !whole) {
                 index.next = next;
+                if index.next.is_none() {
+                    index.whole_at = Some(now);
+                }
             }
-            index.synced_at = Some(now());
+            index.synced_at = Some(now);
             index.tried_at = index.synced_at;
             index.status = HealthStatus::Ok;
             index.message = None;
@@ -304,6 +334,7 @@ fn with_page_of(mut new: StoredMod, before: StoredMod) -> StoredMod {
     new.description_html = before.description_html;
     new.history = before.history;
     new.requirements = before.requirements;
+    new.thumbnail = new.thumbnail.or(before.thumbnail);
     if !before.screenshots.is_empty() {
         new.screenshots = before.screenshots;
         new.item.pictures = new.screenshots.len();

@@ -23,7 +23,7 @@ pub use reservoir::{pt_reservoirs_enabled, set_pt_reservoirs_enabled};
 
 use super::{hooks, recorder::Renderer, textures::Tex};
 use camera::{Frame, Lens, NearSphere};
-pub use config::{ProfileMode, boot_profile_mode, note_profile_var, profile_vars};
+pub use config::{ProfileMode, boot_override, boot_profile_mode, note_profile_var, profile_vars};
 pub use frontdoor::*;
 pub use scene::{
     LiveExposure, PinnedHitScene, PtSceneMetaCbv, PtSlotMeta, hit_probe_enabled, hit_probe_mode, pinned_hit_scene,
@@ -309,7 +309,7 @@ fn record(command: usize, request: LightFallback, input: Option<&Light>) -> Resu
                 size,
                 to_sun: sun,
                 sun_color: color,
-                bound: camera::FAR_BOUND,
+                bound: camera::FAR_BOUND | if is_sun || standalone.is_some() { 0 } else { config::steady_samples() },
                 index: index as u32,
                 seconds: seconds(),
                 params: &params,
@@ -329,10 +329,12 @@ fn record(command: usize, request: LightFallback, input: Option<&Light>) -> Resu
             // SAFETY: isolated list with all title surfaces visited in their home layout.
             unsafe {
                 rec.aside(&used, |list| {
-                    use super::passes::{Is, turn};
-                    for t in &used[4..] {
-                        turn(list, &t.resource, Is::Home, Is::Read);
-                    }
+                    use super::passes::Is;
+                    let extra = |from, to| {
+                        let all: Vec<_> = used[4..].iter().map(|t| (&t.resource, from, to)).collect();
+                        gpu::turn_all(list, gpu_opt_enabled(), &all);
+                    };
+                    extra(Is::Home, Is::Read);
                     result = gpu::record(
                         &r,
                         list,
@@ -345,9 +347,7 @@ fn record(command: usize, request: LightFallback, input: Option<&Light>) -> Resu
                         exposure,
                         live,
                     );
-                    for t in &used[4..] {
-                        turn(list, &t.resource, Is::Read, Is::Home);
-                    }
+                    extra(Is::Read, Is::Home);
                 })
             };
             result?;

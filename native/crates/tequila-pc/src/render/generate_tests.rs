@@ -58,6 +58,55 @@ fn a_card_that_is_late_does_not_put_the_engine_s_own_behind_the_next_frame() {
 }
 
 #[test]
+fn a_count_that_is_not_the_one_asked_for_is_told() {
+    // From players' logs: an RTX 3060 at 3x, an RTX 5060 at 3x, an RTX 4060 whose unlocker was set to 6x.
+    let (fewer, more) = (3 << 4 | 2, 2 << 4 | 6);
+    assert_eq!([otherwise(2, 232, 464), otherwise(1, 254, 1524)], [Some(fewer), Some(more)]);
+    assert_eq!([otherwise(2, 353, 1059), otherwise(2, 290, 867), otherwise(1, 328, 656)], [Some(0); 3]);
+    assert_eq!([otherwise(3, 21, 42), otherwise(2, 0, 0)], [None; 2], "too few to say anything of");
+    assert!(holds(true, fewer).contains("Follow game") && !holds(true, more).contains("Follow game"));
+    assert!(holds(false, fewer).is_empty());
+}
+
+/// When each picture of a frame is on the screen, in milliseconds from the engine's present, where the card has the first one `made` so long after it.
+/// What is handed over earlier waits behind that one.
+fn on_the_screen(each: u32, every: u64, made: u64) -> Vec<f64> {
+    let (mut pace, now) = steady(every);
+    pace.plan(now, each, 7);
+    let (mut at, mut seen) = (now, vec![ms(made)]);
+    while pace.next().is_some() && at < now + ms(every) {
+        // (As the thread that shows them asks.)
+        at += Duration::from_micros(500);
+        let done = if at >= now + ms(made) { 7 } else { 6 };
+        if pace.begins(done, at)
+            && let Some(one) = pace.due(at)
+        {
+            seen.push((at - now).max(ms(made)));
+            assert_eq!(one == One::Real, seen.len() == each as usize + 1);
+        }
+    }
+    seen.into_iter().map(|at| at.as_secs_f64() * 1000.0).collect()
+}
+
+#[test]
+fn a_card_that_needs_half_a_frame_does_not_show_all_of_3x_or_4x_at_once() {
+    for (each, made) in [(2, 12), (2, 16), (2, 20), (2, 24), (3, 8), (3, 12), (3, 16), (3, 20), (3, 23)] {
+        let seen = on_the_screen(each, 28, made);
+        println!("{}x, the first after {made} of 28 ms: {seen:.1?}", each + 1);
+        assert_eq!(seen.len(), each as usize + 1, "none is left out: {seen:?}");
+        assert!(seen.windows(2).all(|w| w[1] - w[0] >= 1.0), "{each} {made}: {seen:?}");
+        assert!(*seen.last().unwrap() < 28.0, "the engine's own is ahead of its next frame: {seen:?}");
+    }
+    // At 2x the engine's own comes when it always did, also where the card is not done by then.
+    for made in [16, 20, 24] {
+        assert!((on_the_screen(1, 28, made)[1] - 27.0).abs() <= 0.5);
+    }
+    for each in 1..=3 {
+        assert_eq!(on_the_screen(each, 28, 40).len(), each as usize + 1);
+    }
+}
+
+#[test]
 fn late_pictures_are_left_out_but_never_the_engine_s_own() {
     let (mut pace, now) = steady(24);
     pace.plan(now, 3, 1);
@@ -181,10 +230,28 @@ const SAID: Said =
     Said { render: [64, 32], vectors_size: [64, 32], vectors_scale: [1.0; 2], jitter: [0.0; 2], reset: false, planes: [900.0, 0.2], fov: 1.0, inverted: true, vectors_jittered: false };
 
 #[test]
+fn changing_mip_count_replaces_the_copy_even_when_the_extent_matches() {
+    let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+    let input = |mips| {
+        let mut desc = plain([64, 32], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        desc.MipLevels = mips;
+        texture(&gpu.device, &desc).unwrap()
+    };
+    let (one, two) = (input(1), input(2));
+    let mut first = None;
+    gpu.run(|list| first = Some(copy_resources(list, &one, &one, true).unwrap()));
+    let mut next = None;
+    gpu.run(|list| next = Some(copy_resources(list, &one, &two, true).unwrap()));
+    assert_ne!(first.unwrap().of, next.unwrap().of);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{said:?}");
+}
+
+#[test]
 fn inputs_reach_the_present_after_their_list_and_keep_a_reset() {
     let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
     let one = || texture(&gpu.device, &plain([64, 32], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE)).unwrap();
-    let copies = Arc::new(Copies { depth: one(), vectors: one(), of: [(64, 32, 34); 2] });
+    let copies = Arc::new(Copies::for_tests(one(), one()));
     let inputs = |x: f32, reset| Inputs { copies: copies.clone(), moves: true, said: Said { reset, jitter: [x, 0.0], ..SAID }, view: None, consumed: Default::default() };
     let mut way = Way { pending: Vec::new(), ran: None, dropped: false };
     let x = |i: &Option<Inputs>| i.as_ref().map(|i| (i.said.jitter[0], i.said.reset));

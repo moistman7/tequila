@@ -20,6 +20,7 @@ pub mod flight;
 mod frame;
 mod gameinput_shim;
 mod generic;
+mod gin_feel;
 mod haptics;
 pub mod hotkeys;
 pub mod impulse;
@@ -66,8 +67,32 @@ pub use controls_ini::{keep as keep_in_controls_ini, kept as kept_in_controls_in
 pub use engine::{bind_gameinput, refresh_truekeys_pad_calls};
 pub use haptics::{DUALSENSE_MOD, defer_to_mod as defer_haptics_to_mod, set_gain_db as set_haptics_gain_db, set_speaker_gain_db};
 pub use playstation::{TriggerRow, set_lightbar, set_trigger_strength};
+// The controller as GIN TONIC AMERICA / VODKA 0.9.2 play it, live from the menus.
+pub use frame::set_background_pads;
+pub use gin_feel::set_boost as set_haptics_boost;
+pub use ps5_trigger::set_trigger_boost;
+pub use touchpad::{set_mode as set_touchpad, set_speed as set_touch_speed};
 pub use xbox_led::set_other_light;
 pub use vehicle::{AutoCenterMode, auto_center_hook_active};
+
+// FasterMP owns F8 and F9 only for this process and only if both DLLs loaded.
+static MOD_KEYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn reserve_mod_key(f: u8) {
+    if (2..=12).contains(&f) { MOD_KEYS.fetch_or(1 << f, Ordering::Release); }
+}
+pub fn mod_key(vk: usize) -> bool {
+    (0x71..=0x7b).contains(&vk) && MOD_KEYS.load(Ordering::Acquire) & (1 << (vk-0x6f)) != 0
+}
+
+static FASTERMP: OnceLock<()> = OnceLock::new();
+
+pub fn use_fastermp_keys() {
+    let _ = FASTERMP.set(());
+}
+
+pub fn fastermp_keys() -> bool {
+    FASTERMP.get().is_some()
+}
 
 /// External input mods whose cursor lock / look-hook ownership we cooperate with.
 pub const EXTERNAL_INPUT_MODS: &[&str] = &[
@@ -81,7 +106,6 @@ pub const EXTERNAL_INPUT_MODS: &[&str] = &[
 ];
 
 static EXTERNAL_INPUT_MOD: AtomicBool = AtomicBool::new(false);
-
 /// Records that an external input mod (e.g. `native_input.dll`, `TrueKey.dll`) was loaded.
 pub fn note_external_input_mod(name: &str) {
     if !EXTERNAL_INPUT_MOD.swap(true, Ordering::Release) {
@@ -241,15 +265,21 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     frame::watch();
     // SAFETY: the caller's promise; each compares the program's code before it changes any.
     unsafe {
-        prompts::install(&image);
+        if !truekeys() { prompts::install(&image); }
         playstation::install_hook(base, image.info().size_of_image as usize);
         haptics::install(base, image.info().size_of_image as usize);
-        mouselook::install_asked(base);
-        linearlook::install(base, image.info().size_of_image as usize);
-        vehicle::install(base);
-        native_actions::install(base);
+        if !truekeys() {
+            mouselook::install_asked(base);
+            linearlook::install(base, image.info().size_of_image as usize);
+            vehicle::install(base);
+            native_actions::install(base);
+        }
     }
-    tracing::info!("input: pads, keyboard and mouse are ours");
+    if truekeys() {
+        tracing::info!("input: TrueKeys owns keyboard, mouse and prompts; Tequila keeps pads");
+    } else {
+        tracing::info!("input: pads, keyboard and mouse are ours");
+    }
     Ok(())
 }
 

@@ -1,5 +1,6 @@
 #define PT_SHARED_SUN_HELPER
 #include "pt_common.hlsli"
+#include "pt_contact_filter.hlsli"
 #include "pt_irradiance_cache.hlsli"
 
 Texture2D<float4>   in_stock : register(t2);
@@ -47,7 +48,12 @@ static const uint STAT_SUN_LIT = 12u;
 static const uint STAT_STOCK_LUMA = 13u;
 static const uint STAT_FINAL_LUMA = 14u;
 
-float Exposure(uint at) { return asfloat(in_exposure.Load(exposure_shift + at)); }
+// Each conversion must be valid independently. Two bad signs can otherwise
+// cancel in the product, and an invalid sample would still replace stock GI.
+float Exposure(uint at) {
+    float v = asfloat(in_exposure.Load(exposure_shift + at));
+    return PtFinite1(v) && v > 0.0 && v < 65504.0 ? v : 0.0;
+}
 
 float Max3(float3 v) { return max(v.x, max(v.y, v.z)); }
 
@@ -142,7 +148,7 @@ bool Bounced(float3 origin, float3 dir, Struck struck, float3 live_sun, inout ui
     if (found != IC_LIT) return false;
     float3 shaded = Exposure(SHADED_FROM_CACHE) * irradiance + SunAt(lookup, normal, live_sun, counts);
     light = Exposure(STOCK_FROM_SHADED) * shaded * HitAlbedo(at, counts) * (2.0 / TWO_PI);
-    return true;
+    return PtFinite3(light);
 }
 
 float3 ClampFirefly(float3 light, float limit, inout uint counts[STAT_WORDS]) {
@@ -160,46 +166,49 @@ float3 KeepsLuma(float3 light, float3 stock) {
     return missing > 0.0 && stock_luma > 1e-6 ? safe_light + safe_stock * (missing / stock_luma) : safe_light;
 }
 
-[RootSignature(PT_ROOT IC_ROOT)]
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint2 px = id.xy;
-    if (any(px >= size)) return;
-    float4 stock = in_stock.Load(int3(px, 0));
-    float depth = DepthAt(px);
-    gi_out[px] = stock;
-    if (IsSky(depth) || LeftOfDivider(px)) return;
-    if (gi_override == OVERRIDE_ZERO) {
-        gi_out[px] = float4(0.0, 0.0, 0.0, stock.a);
-        return;
-    }
-    if (gi_override != 0u) return;
+float4 ContactBounce(uint2 px, float depth, float3 stock, out float4 surface, out float reference,
+                     inout uint counts[STAT_WORDS]) {
+    surface = 0.0;
+    reference = 0.0;
+    const float4 unchanged = float4(0.0, 0.0, 0.0, 1.0);
+    if (IsSky(depth) || LeftOfDivider(px)) return unchanged;
+    if (gi_override != 0u) return gi_override == OVERRIDE_ZERO ? 0.0 : unchanged;
     float z = LinearZ(depth);
     float3 P = Position(px, z);
     float weight = NearWeight(P);
     float strength = gi_strength * weight * CONTACT_SHARE;
     float scale = Has(IC_BOUND) ? Exposure(SHADED_FROM_CACHE) * Exposure(STOCK_FROM_SHADED) : 0.0;
     float bounce = scale > 0.0 && scale < 65504.0 ? bounce_strength * weight : 0.0;
-    if (!(strength > 0.0 || bounce > 0.0)) return;
+    if (!(strength > 0.0 || bounce > 0.0)) return unchanged;
 
     float3 Ns = DecodeTitleNormal(in_normal.Load(int3(px, 0)).yzw);
+    surface = float4(Ns, z);
     float3 Ng = GeometricNormal(px, z, P, Ns);
     float3 origin = BiasedOrigin(P, Ng, z);
     float3 t, bt;
     Basis(Ns, t, bt);
-    uint state = SeedPixel(px, frame_index ^ 0x9E3779B9u);
-    uint seed_x = NextUint(state);
-    uint2 seeds = uint2(seed_x, NextUint(state));
     uint samples = clamp(spp, 1u, 8u);
-    uint counts[STAT_WORDS] = (uint[STAT_WORDS])0;
+    BlockSequence sequence;
+    if (Has(STEADY_SAMPLES)) {
+        sequence = MakeSteadyBlockSequence(px, frame_index, samples, 0x9E3779B9u);
+    } else {
+        uint state = SeedPixel(px, frame_index ^ 0x9E3779B9u);
+        sequence.first = 0u;
+        sequence.seeds.x = NextUint(state);
+        sequence.seeds.y = NextUint(state);
+    }
     float reach = bounce > 0.0 ? max(gi_bounce_radius, gi_radius) : gi_radius;
-    float limit = BOUNCE_FIREFLY * max(Max3(stock.rgb), scale * BOUNCE_LEAST_LIMIT);
+    // Stock is already exposed. Don't let an exposure swing raise the
+    // dark-surface floor without bound. Filter relative to this pixel's
+    // reference so a bright headlight cannot spill into a dark neighbour.
+    reference = max(Max3(stock), saturate(scale) * BOUNCE_LEAST_LIMIT);
+    float limit = BOUNCE_FIREFLY * reference;
     float3 live_sun = bounce > 0.0 ? LiveSunColor() : 0.0;
     float open = 0.0;
     float replaced = 0.0;
     float3 light = 0.0;
     for (uint i = 0u; i < samples; ++i) {
-        float3 dir = CosineHemisphere(Ns, t, bt, OwenSobol2(i, seeds));
+        float3 dir = CosineHemisphere(Ns, t, bt, BlockSample(sequence, i));
         Struck struck;
         if (!(dot(dir, Ng) > 0.0) || !Strikes(origin, dir, reach, struck)) {
             open += 1.0;
@@ -215,16 +224,34 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     float per_sample = 1.0 / float(samples);
     float contact = max(lerp(1.0, MultiBounce(open * per_sample, bounce_albedo), strength), CONTACT_FLOOR);
-    float3 lit = stock.rgb * (contact * (1.0 - replaced * per_sample)) + light * per_sample;
-    lit = min(max(KeepsLuma(lit, stock.rgb), 0.0), 65504.0);
+    counts[STAT_MISS] = samples - counts[STAT_HIT];
+    counts[STAT_TOTAL] = samples;
+    return float4(light * (per_sample / max(reference, 1e-8)), contact * (1.0 - replaced * per_sample));
+}
+
+[RootSignature(PT_ROOT IC_ROOT)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint2 px = id.xy;
+    uint counts[STAT_WORDS] = (uint[STAT_WORDS])0;
+    float4 stock = 0.0;
+    float4 surface = 0.0;
+    float reference = 0.0;
+    float4 estimate = 0.0;
+    if (all(px < size)) {
+        stock = in_stock.Load(int3(px, 0));
+        estimate = ContactBounce(px, DepthAt(px), stock.rgb, surface, reference, counts);
+    }
+    estimate = FilterContact(surface, estimate);
+    if (any(px >= size)) return;
+    float3 lit = stock.rgb * estimate.w + estimate.rgb * reference;
+    if (surface.w > 0.0) lit = min(KeepsLuma(lit, stock.rgb), 65504.0);
     gi_out[px] = float4(lit, stock.a);
-    if (Counts(px)) {
-        counts[STAT_MISS] = samples - counts[STAT_HIT];
-        counts[STAT_TOTAL] = samples;
-        if (bounce > 0.0) {
-            float shaded_from_stock = 1.0 / Exposure(STOCK_FROM_SHADED);
-            counts[STAT_STOCK_LUMA] = LumaSteps(Luma(stock.rgb) * shaded_from_stock);
-            counts[STAT_FINAL_LUMA] = LumaSteps(Luma(lit) * shaded_from_stock);
+    if (surface.w > 0.0 && Counts(px)) {
+        float exposure = Has(IC_BOUND) ? Exposure(STOCK_FROM_SHADED) : 0.0;
+        if (exposure > 0.0) {
+            counts[STAT_STOCK_LUMA] = LumaSteps(Luma(stock.rgb) / exposure);
+            counts[STAT_FINAL_LUMA] = LumaSteps(Luma(lit) / exposure);
         }
         AddCounts(counts);
     }

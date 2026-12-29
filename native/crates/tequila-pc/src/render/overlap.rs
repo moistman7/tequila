@@ -297,6 +297,8 @@ pub(crate) struct Touch {
 /// another frame when the card is through with the first.
 /// (In front, up to the third of these, are its pages. Up to the fourth come frame heaps with one or two turns.)
 static FRAMES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Optional second contiguous GPU VA span when the arena crosses a `STEP` window boundary: `[va, len]`.
+static FRAMES_SECOND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static THREE_TURNS: AtomicBool = AtomicBool::new(false);
 
 /// The frame heaps the processor reads too have three turns each ([`super::engine::three_turns`]). It is said before the block is there.
@@ -306,17 +308,45 @@ pub(super) fn has_three_turns() {
 
 /// `pages`: the bytes of its pages. `read`: how much lies before the heaps the processor reads too.
 pub(super) fn frames_data(va: u64, len: u64, pages: u64, read: u64) {
-    let few = if THREE_TURNS.load(Relaxed) { read } else { len };
-    for (one, now) in FRAMES.iter().zip([va, len, pages, few]) {
-        one.store(now, Relaxed);
+    frames_data_span(va, len, 0, 0, pages, read);
+}
+
+/// Records the frame-data arena across one or two contiguous GPU VA spans (when it crosses a 2 GiB window boundary).
+pub(super) fn frames_data_span(va: u64, first_len: u64, second_va: u64, second_len: u64, pages: u64, read: u64) {
+    let total = first_len.checked_add(second_len).unwrap_or(u64::MAX);
+    let few = if THREE_TURNS.load(Relaxed) { read } else { total };
+    FRAMES_SECOND[0].store(second_va, Relaxed);
+    FRAMES_SECOND[1].store(second_len, Relaxed);
+    FRAMES[0].store(va, Relaxed);
+    FRAMES[2].store(pages, Relaxed);
+    FRAMES[3].store(few, Relaxed);
+    FRAMES[1].store(first_len, std::sync::atomic::Ordering::Release);
+}
+
+/// Offset into the frame-data arena if `va` lies in either recorded GPU VA span.
+fn frame_place(va: u64) -> Option<u64> {
+    let first_len = FRAMES[1].load(std::sync::atomic::Ordering::Acquire);
+    let first = va.wrapping_sub(FRAMES[0].load(Relaxed));
+    if first < first_len {
+        return Some(first);
     }
+    let second_len = FRAMES_SECOND[1].load(Relaxed);
+    if second_len != 0 {
+        let second = va.wrapping_sub(FRAMES_SECOND[0].load(Relaxed));
+        if second < second_len {
+            return Some(first_len.saturating_add(second));
+        }
+    }
+    None
 }
 
 impl Touch {
     pub(super) fn bytes(&mut self, va: u64, len: u64, written: bool) {
-        let place = va.wrapping_sub(FRAMES[0].load(Relaxed));
-        let own = place < FRAMES[1].load(Relaxed);
-        if own && (FRAMES[2].load(Relaxed)..FRAMES[3].load(Relaxed)).contains(&place) {
+        let place = frame_place(va);
+        let own = place.is_some();
+        if let Some(place) = place
+            && (FRAMES[2].load(Relaxed)..FRAMES[3].load(Relaxed)).contains(&place)
+        {
             self.heaps = true;
             self.heaps_by = (self.program, place, len);
         }
@@ -844,7 +874,7 @@ pub(super) struct Known {
 impl Known {
     #[cfg(test)]
     pub(super) fn for_test(device: &ID3D12Device, tex: &Arc<Tex>, lists: TwinLists) -> Self {
-        let copy = Arc::new(Twin { of: Arc::downgrade(tex), twin: like(device, tex).unwrap(), bytes: tex.bytes, late: false });
+        let copy = Arc::new(Twin { of: Arc::downgrade(tex), twin: like(device, tex).unwrap(), bytes: tex.bytes(), late: false });
         Self { twins: Map::from_iter([(tex.id, Arc::new(Published { copy, lists }))]), readers: Set::from_iter([(tex.id, RAYS)]) }
     }
 
@@ -1325,6 +1355,20 @@ mod tests {
     }
 
     #[test]
+    fn frames_data_span_tracks_arena_across_window_boundary() {
+        has_three_turns();
+        frames_data_span(0x10_0000, 0x2000, 0x90_0000, 0x2000, 0x1000, 0x3000);
+        assert_eq!(frame_place(0x10_0000), Some(0));
+        assert_eq!(frame_place(0x10_1fff), Some(0x1fff));
+        assert_eq!(frame_place(0x10_2000), None);
+        assert_eq!(frame_place(0x90_0000), Some(0x2000));
+        assert_eq!(frame_place(0x90_1fff), Some(0x3fff));
+        assert_eq!(frame_place(0x90_2000), None);
+        THREE_TURNS.store(false, Relaxed);
+        frames_data(0, 0, 0, 0);
+    }
+
+    #[test]
     fn the_light_is_brought_to_its_place_before_the_next_end() {
         let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
         let buffer = sixteen(&gpu.device).expect("a buffer");
@@ -1368,7 +1412,7 @@ mod tests {
         let textures = Textures::new(&gpu.device).unwrap();
         let live = textures.of(0x100, &[3, 0, 0, 0, 16, 0, 16, 1 | 1 << 16, 10, 1, 0, 0, 5, 0]).unwrap();
         let twin = |of| Arc::new(Published {
-            copy: Arc::new(Twin { of, twin: like(&gpu.device, &live).unwrap(), bytes: live.bytes, late: false }),
+            copy: Arc::new(Twin { of, twin: like(&gpu.device, &live).unwrap(), bytes: live.bytes(), late: false }),
             lists: TwinLists::default(),
         });
         let snapshot = Arc::new(Known {

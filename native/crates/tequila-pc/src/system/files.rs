@@ -6,6 +6,8 @@
 //!
 //! Reads past Windows' copy in memory ([`File::from_drive`]) are from Darner 6c3248b9 (GPL-3.0-or-later).
 
+mod dgtex;
+
 use std::ffi::{CStr, c_char};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -144,6 +146,7 @@ pub(super) struct File {
     /// (With one such handle Windows makes one read wait for the other, so there are as many as there were reads at once.)
     free: [Mutex<Vec<Handle>>; 2],
     ahead: super::ahead::Ahead,
+    textures: OnceLock<&'static dgtex::View>,
     /// Where it is, for Windows; it ends with a nought.
     path: Box<[u16]>,
     /// As the engine spells it, in small letters.
@@ -172,6 +175,7 @@ impl File {
         Ok(File {
             free: [Mutex::new(vec![handle]), Mutex::default()],
             ahead: Default::default(),
+            textures: OnceLock::new(),
             path: path.into(),
             name: name.to_lowercase().into(),
             bytes,
@@ -220,7 +224,14 @@ impl File {
     }
 
     /// All of `out`, from the file's byte `at` on. What cannot be read now is tried again for some seconds ([`PAUSES`]).
-    pub(super) fn read(&self, mut at: u64, mut out: &mut [u8]) -> io::Result<()> {
+    pub(super) fn read(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
+        if let Some(view) = self.textures.get() {
+            return view.read(self, at, out);
+        }
+        self.read_disk(at, out)
+    }
+
+    fn read_disk(&self, mut at: u64, mut out: &mut [u8]) -> io::Result<()> {
         let mut pauses = PAUSES.into_iter();
         while !out.is_empty() {
             match super::shield::disk(|| self.some(at, out)) {
@@ -249,7 +260,7 @@ impl File {
 
     /// These bytes will be read next.
     pub(super) fn soon(&self, at: u64, bytes: u64) {
-        if super::ahead::on() {
+        if at < self.bytes && super::ahead::on() {
             let _ = self.with_handle(false, |handle| {
                 self.ahead.ask(handle, self.bytes, at, bytes);
                 Ok(())
@@ -307,7 +318,14 @@ impl File {
     }
 
     fn some(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
-        self.with_handle(super::quiet::now(), |handle| Self::read_at(handle, at, out))
+        self.with_handle(super::quiet::now(), |handle| {
+            if crate::engine::fast_startup::active() && self.name.ends_with("shaders.rpf")
+                && crate::engine::fast_startup::shaders::copy(handle, at, out)
+            {
+                return Ok(out.len());
+            }
+            Self::read_at(handle, at, out)
+        })
     }
 
     /// `handle` is nobody else's just now, and not for overlapped reads.
@@ -437,6 +455,11 @@ const PIECE: u64 = 128 << 20;
 impl GameFile {
     /// Makes the engine's object of a file.
     fn new(file: File) -> io::Result<GameFile> {
+        let pool = dgtex::for_file(&file.name);
+        Self::with_pool(file, pool)
+    }
+
+    fn with_pool(file: File, pool: Option<&'static dgtex::Pool>) -> io::Result<GameFile> {
         let mut start = vec![0; file.bytes.min(PART) as usize];
         file.read(0, &mut start)?;
         let sixteen = |bytes: &[u8]| {
@@ -459,8 +482,16 @@ impl GameFile {
             made.file.read(0, &mut head)?;
             let words: Box<[u64]> = head[BEFORE..table].chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap_or_default())).collect();
             made.bytes = word(8) & 0xFF_FFFF_FFFF;
-            made.entries = entries;
-            made.table = Box::leak(words).as_ptr();
+            if let Some(view) = pool.and_then(|pool| pool.open(file, &words, made.bytes)) {
+                // Both read paths now see the same directory and immutable tail.
+                let _ = file.textures.set(view);
+                made.bytes = view.bytes;
+                made.entries = view.table.len() as u32;
+                made.table = view.table.as_ptr();
+            } else {
+                made.entries = entries;
+                made.table = Box::leak(words).as_ptr();
+            }
             made.mark = sixteen(&head[table..]);
         }
         Ok(made)
@@ -641,7 +672,12 @@ fn opened(path: *const c_char) -> *const GameFile {
     // SAFETY: the engine's text.
     let Some(path) = (unsafe { path_of(path) }) else { return std::ptr::null() };
     let there: Vec<u16> = real(drives(), &path).into_iter().chain([0]).collect();
-    let file = match File::open(&there, &path) {
+    let replacement = crate::mods::profiles::replacement(&path).and_then(|p| {
+        use std::os::windows::ffi::OsStrExt;
+        let wide:Vec<_> = p.as_os_str().encode_wide().chain([0]).collect();
+        File::open(&wide, &p.to_string_lossy()).map_err(|why|tracing::warn!("mod content {path}: {why}")).ok()
+    });
+    let file = match replacement.map_or_else(|| File::open(&there, &path), Ok) {
         Ok(file) => file,
         // (It asks for many that are not there, by names a part of the game may have.)
         Err(why) => {

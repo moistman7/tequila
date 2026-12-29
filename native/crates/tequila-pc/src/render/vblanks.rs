@@ -38,17 +38,29 @@ fn shorter(rate: Rate, n: u32) -> Duration {
     Duration::from_nanos((u128::from(n) * u128::from(rate.1) * SECOND * 999 / (u128::from(rate.0.max(1)) * 1000)) as u64)
 }
 
-/// Nanoseconds a frame is to be long by the limit alone, and at the most while the presents are held (0: they are not).
+/// Nanoseconds a frame is to be long by the limit alone.
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Publish the interval that matched the display together with its shorter clock tick.
+/// Otherwise the first 30 Hz film frame can inherit a 60 Hz tick from the last present.
 static HELD: AtomicU64 = AtomicU64::new(0);
+
+fn alignment(frame: Duration, tick: Duration) -> u64 {
+    // At most four refreshes, each shorter than a second, plus 0.5% tolerance. Both fit in 32 bits.
+    (frame.as_nanos() as u64) << 32 | tick.as_nanos() as u64
+}
+
+fn aligned(frame: Duration, held: u64, check: bool) -> Duration {
+    if held == 0 || check && frame.as_nanos() != u128::from(held >> 32) {
+        frame
+    } else {
+        frame.min(Duration::from_nanos(held & u64::from(u32::MAX)))
+    }
+}
 
 /// The engine's frames are to be so long by its own wish and the player's limit: how long they are.
 pub(super) fn paced(frame: Duration) -> Duration {
     FRAME.store(frame.as_nanos() as u64, Relaxed);
-    match HELD.load(Relaxed) {
-        0 => frame,
-        most => frame.min(Duration::from_nanos(most)),
-    }
+    aligned(frame, HELD.load(Relaxed), super::pace::opt2())
 }
 
 /// How long a frame is to be by the limit, in microseconds (0: nobody has said).
@@ -64,7 +76,7 @@ pub(super) fn held(window: usize, alone: bool) -> u32 {
     let frame = Duration::from_nanos(FRAME.load(Relaxed));
     let rate = if alone && on() { rate_of(window) } else { None };
     let n = rate.map_or(1, |rate| refreshes(rate, frame));
-    HELD.store(rate.filter(|_| n > 1).map_or(0, |rate| shorter(rate, n).as_nanos() as u64), Relaxed);
+    HELD.store(rate.filter(|_| n > 1).map_or(0, |rate| alignment(frame, shorter(rate, n))), Relaxed);
     if SAID.swap(n, Relaxed) != n {
         tracing::info!("pace: with V-Sync each frame of {frame:?} stays for {n} refreshes (the screen has {rate:?} a second)");
     }
@@ -109,24 +121,38 @@ const HOLDS: Duration = Duration::from_secs(5);
 /// The exact rate of the screen a window is on. Windows is asked again when the screen or its mode is another one.
 fn rate_of(window: usize) -> Option<Rate> {
     let later: fn(usize) -> bool = if super::pace::opt2() { ask_beside } else { |_| false };
-    rate_in(&SEEN, window, Instant::now(), later, asked)
+    rate_in(&SEEN, window, Instant::now(), HOLDS, later, asked).1
+}
+
+/// The auto cap used to call EnumDisplaySettingsW under the frame clock's lock once a second.
+/// Share the present's background check, keeping the cap's whole-Hz rate and one-second interval.
+pub(super) fn cap_refresh(window: usize) -> Option<Duration> {
+    let (_, hz) = rate_in(&SEEN, window, Instant::now(), Duration::from_secs(1), ask_beside, asked).0?;
+    Some(Duration::from_secs(1) / hz)
 }
 
 /// [`rate_of`]. What it knew of the same window goes on until `later` has asked (it says whether it will); else it asks right here with `ask`.
-fn rate_in(seen: &Mutex<Option<Seen>>, window: usize, now: Instant, later: impl FnOnce(usize) -> bool, ask: impl FnOnce(usize, Option<Seen>) -> (Mode, Option<Rate>)) -> Option<Rate> {
+fn rate_in(
+    seen: &Mutex<Option<Seen>>,
+    window: usize,
+    now: Instant,
+    age: Duration,
+    later: impl FnOnce(usize) -> bool,
+    ask: impl FnOnce(usize, Option<Seen>) -> (Mode, Option<Rate>),
+) -> (Mode, Option<Rate>) {
     let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((when, of, _, rate)) = seen.as_mut().filter(|seen| seen.1 == window) {
-        if now.saturating_duration_since(*when) < HOLDS {
-            return *rate;
+    if let Some((when, of, mode, rate)) = seen.as_mut().filter(|seen| seen.1 == window) {
+        if now.saturating_duration_since(*when) < age {
+            return (*mode, *rate);
         }
         if later(*of) {
             *when = now;
-            return *rate;
+            return (*mode, *rate);
         }
     }
     let (mode, rate) = ask(window, *seen);
     *seen = Some((Instant::now(), window, mode, rate));
-    rate
+    (mode, rate)
 }
 
 fn asked(window: usize, seen: Option<Seen>) -> (Mode, Option<Rate>) {
@@ -232,6 +258,18 @@ mod tests {
     }
 
     #[test]
+    fn a_new_film_rate_does_not_inherit_the_previous_refresh_count() {
+        let play = alignment(fps(60), shorter((120, 1), 2));
+        let film = alignment(fps(30), shorter((120, 1), 4));
+        assert_eq!(aligned(fps(30), play, false), shorter((120, 1), 2));
+        assert_eq!(aligned(fps(30), play, true), fps(30));
+        assert_eq!(aligned(fps(30), film, true), shorter((120, 1), 4));
+        assert_eq!(aligned(fps(60), film, true), fps(60));
+        assert_eq!(aligned(fps(60), play, true), shorter((120, 1), 2));
+        assert_eq!(aligned(fps(60), 0, true), fps(60));
+    }
+
+    #[test]
     fn the_queue_runs_empty_but_for_one() {
         let run = |n: u32, mut queue: u32| {
             let queue = std::cell::RefCell::new(&mut queue);
@@ -246,7 +284,25 @@ mod tests {
     }
 
     #[test]
+    fn the_auto_cap_keeps_the_mode_rate_while_windows_is_asked_again() {
+        let start = Instant::now();
+        let old = (Some(([7; 32], 59)), Some((60_000, 1001)));
+        let seen = Mutex::new(Some((start, 1, old.0, old.1)));
+        let now = start + Duration::from_secs(1);
+        let mut asks = 0;
+        let mut read = |age| rate_in(&seen, 1, now, age, |_| { asks += 1; true }, |_, _| panic!("asked under the frame clock"));
+        assert_eq!(read(HOLDS), old);
+        assert_eq!(read(Duration::from_secs(1)), old);
+        answered(&seen, 1, Some(([8; 32], 144)), Some((144, 1)));
+        assert_eq!(read(Duration::from_secs(1)).0, Some(([8; 32], 144)));
+        assert_eq!(asks, 1);
+    }
+
+    #[test]
     fn a_present_does_not_wait_for_what_windows_says_again() {
+        fn rate_in(seen: &Mutex<Option<Seen>>, window: usize, now: Instant, later: impl FnOnce(usize) -> bool, ask: impl FnOnce(usize, Option<Seen>) -> (Mode, Option<Rate>)) -> Option<Rate> {
+            super::rate_in(seen, window, now, HOLDS, later, ask).1
+        }
         let mode = |hertz| Some(([7; 32], hertz));
         let (seen, start) = (Mutex::new(None), Instant::now());
         let never = |_, _| -> (Mode, Option<Rate>) { panic!("asked in the present") };

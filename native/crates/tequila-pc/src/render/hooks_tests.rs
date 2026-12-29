@@ -315,7 +315,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
         assert!(refused.contains("flush"), "{refused}");
         assert_eq!(get::<u8>(base + DISPATCH), 0x41, "nothing was touched");
         put(base + FLUSH + 1, right);
-        hooks::install(base, d.r.clone(), lists, screen, device).unwrap();
+        hooks::install(base, d.r.clone(), lists.clone(), screen, device).unwrap();
         assert_ne!(get::<u8>(base + DISPATCH), 0x41);
         // Room for constants is asked for on multiples of 256, wherever a number says so.
         let asked: Vec<_> = on256::places().iter().map(|&(place, was)| (was.len(), get::<u32>(base + place + 2))).filter(|a| a.0 == 6).collect();
@@ -387,6 +387,38 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     }
     (1..4).for_each(|i| put(base + FRAME_HEAPS_AT + 8 * i, 0usize));
     put(base + LASTING, [0usize; 2]);
+    // Exercise the real submission queues behind the hooked frame counter. A batch with
+    // no dispatches can still have a new dependency, unlike a second empty signal.
+    {
+        use crate::render::submit::{Order, Word};
+        let address = word.as_ptr() as u64;
+        let published = AtomicU64::new(0);
+        let ready = published.as_ptr() as u64;
+        let batch: [Arc<Word>; 4] = Default::default();
+        lists.go(1, vec![Order::Wait { address, value: 8 }, Order::Write { address: ready, value: 1 }]);
+        lists.sent(1);
+        lists.signal(1, &batch[0], 1);
+        lists.signal(1, &batch[1], 2);
+        lists.go(1, vec![Order::Wait { address, value: 9 }]);
+        lists.signal(1, &batch[2], 3);
+        lists.go(0, vec![Order::Wait { address: ready, value: 1 }]);
+        lists.signal(0, &batch[3], 4);
+        let poll = || {
+            lists.land();
+            batch.each_ref().map(|w| w.now())
+        };
+        assert_eq!(poll(), [0; 4]);
+        for expected in [[1, 2, 0, 4], [1, 2, 3, 4]] {
+            counts();
+            assert_eq!(done(), 1);
+            let start = std::time::Instant::now();
+            while poll() != expected {
+                assert!(start.elapsed() < Duration::from_secs(5), "batch words {:?}, wanted {expected:?}", poll());
+                std::thread::yield_now();
+            }
+            assert_eq!(published.load(Relaxed), 1);
+        }
+    }
     // A thread of the engine's waits for a queue: it is as far already (its number stands above the count), then it comes to be.
     let fence = objects::fence(5);
     let awaited = at_place!(QUEUE_AWAITED, fn(usize, u64, u8));

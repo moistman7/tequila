@@ -26,6 +26,7 @@ const ALWAYS: &[(&str, &str)] = &[
 /// Why an option of the settings cannot be changed.
 fn of_option(key: &str) -> &'static str {
     match key {
+        "hud_placement" if crate::engine::wide::plane().is_some() => "The interface is as wide as the picture here, so this changes nothing. The game's Safe Zone (Settings > Display) brings it further in.",
         "hud_placement" => "The picture is not wider than 16:9, so the interface is at its edges already.",
         "hud_scale" => "At 3840x2160 with LARP_UI_PLANE_4K=0 the game draws the interface into the picture itself, so it cannot be scaled.",
         _ => LATER,
@@ -35,7 +36,7 @@ fn of_option(key: &str) -> &'static str {
 /// Why a row of the menu's own file cannot be changed.
 fn why(row: &str) -> &'static str {
     let always = ALWAYS.iter().find(|(of, _)| *of == row).map(|(_, why)| *why);
-    always.or_else(|| super::at_once::why(row)).or_else(|| lighting::locked(row).then(|| lighting::locked_note(row).map(extra::name)).flatten()).unwrap_or(LATER)
+    always.or_else(|| super::at_once::why(row)).or_else(|| lighting::locked(row).then(|| lighting::locked_note(row).map(extra::name)).flatten()).unwrap_or_else(|| of_option(row))
 }
 
 /// Why a row does nothing in this program yet; none for one that works. The menu shows such a row dim, with this in place of its help, and changes

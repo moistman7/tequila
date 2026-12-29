@@ -571,6 +571,15 @@ html[data-game-running="true"] .top-tab[aria-selected="true"]::after {
   height: 13px;
 }
 
+.top-report-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+:root:is([data-theme="paper"], [data-theme="chalk"]) [data-action="report-problem"] svg {
+  filter: drop-shadow(0 0 0.5px rgb(124 85 0 / 0.55));
+}
+
 :is(.top-report-btn, .top-fluxer-btn, .top-bmc-btn, .top-ver-btn):active:not(:disabled) {
   transform: scale(0.97);
 }
@@ -3919,6 +3928,20 @@ button.fact-item:hover {
 }
 
 /* Narrow windows: controls go below their text */
+@media (max-width: 1120px) {
+  .setting-row:has(.segmented > :nth-child(7)) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .setting-row:has(.segmented > :nth-child(7)) .setting-control-cell {
+    justify-content: flex-start;
+  }
+
+  .setting-row:has(.segmented > :nth-child(7)) .setting-control-cell > .revert-btn {
+    order: 1;
+  }
+}
+
 @media (max-width: 1040px) {
   .quick-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -3981,6 +4004,10 @@ button.fact-item:hover {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .settings-content .flat-rows > .setting-row:has(.segmented > :nth-child(7)) {
+    grid-column: 1 / -1;
+  }
+
   .vk-opt-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
@@ -3992,6 +4019,10 @@ button.fact-item:hover {
 }
 
 @media (max-width: 700px) {
+  .setting-row:has(.segmented > :nth-child(7)) .segmented {
+    flex-wrap: wrap;
+  }
+
   .vk-opt-grid {
     grid-template-columns: minmax(0, 1fr);
   }

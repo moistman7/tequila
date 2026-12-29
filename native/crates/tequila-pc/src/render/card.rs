@@ -4,7 +4,7 @@
 //! before anything is made: a card that is not enough is named together with all it lacks.
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -89,7 +89,7 @@ pub(super) fn get() -> Option<&'static Card> {
 }
 
 /// What this process has of the card's own memory, and how much it may have: what Windows gives it (beyond that, some of it is put
-/// away elsewhere), or less if the player says so ([`super::limit`]).
+/// away elsewhere), a little more on a card of 6 GB, or less if the player says so ([`super::limit`]).
 pub(super) fn memory_used() -> Option<[u64; 2]> {
     memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(limited)
 }
@@ -98,9 +98,14 @@ fn limited([used, room]: [u64; 2]) -> [u64; 2] {
     [used, super::limit::of(room)]
 }
 
-/// So much of what Windows gives us is left free, or the card's memory is short.
-const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+/// What was in use and to be had when a frame ended last (0 to be had: nobody knows, or memory was refused a short time ago).
+static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The same, without a question to the driver.
+pub(super) fn seen() -> [u64; 2] {
+    SEEN.each_ref().map(|n| n.load(Relaxed))
+}
 
 // Nerr / beef-71 ab44cbd (GPL-3.0-or-later). Reserve extra headroom for caches only.
 // IS_SHORT also governs live effects (including RR), whose quality policy must not change.
@@ -120,7 +125,7 @@ pub(super) fn fg_reserve() -> bool {
 }
 
 pub(super) fn trim_short(was: bool, used: u64, room: u64, fg: bool, adaptive: bool) -> bool {
-    let margin = if fg { 1024 << 20 } else { SHORT };
+    let margin = super::limit::margin(room, fg);
     let hysteresis = if adaptive && was { 256 << 20 } else { 0 };
     room.saturating_sub(used) < margin + hysteresis
 }
@@ -172,7 +177,7 @@ pub(super) fn look() {
     // Apply changes to the player's limit and run the pressure and RR policies every frame, even on a cache hit.
     let memory = LOOK_CACHE.poll(Instant::now(), cache, || memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)).map(limited);
     let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until);
-    let short = refused || memory.is_some_and(|[used, room]| room.saturating_sub(used) < SHORT);
+    let short = refused || memory.is_some_and(|[used, room]| trim_short(false, used, room, false, false));
     static RAISE: OnceLock<bool> = OnceLock::new();
     let fg = *RAISE.get_or_init(|| super::dlss_inputs::says("LARP_PC_FG_VRAM_RESERVE"))
         && super::generate::wanted().is_ok_and(|count| count != 0);
@@ -180,6 +185,9 @@ pub(super) fn look() {
     let early = memory.is_some_and(|[used, room]| trim_short(TRIM_EARLY.load(Relaxed), used, room, fg, adaptive_trim()));
     TRIM_EARLY.store(early, Relaxed);
     IS_SHORT.store(short, Relaxed);
+    let [used, room] = memory.filter(|_| !refused).unwrap_or_default();
+    SEEN[0].store(used, Relaxed);
+    SEEN[1].store(room, Relaxed);
     super::rr::has_room(memory.map_or(0, |[_, room]| room), short);
 }
 
@@ -243,7 +251,7 @@ pub(super) fn memory() -> Option<[u64; 3]> {
 }
 
 /// What Windows gives this process and what it has, of the card's own memory and of the PC's beside it. (Its own word: what the player says of
-/// it, [`super::limit`], is a wish of ours, and no lack of memory.)
+/// it, and what a card of 6 GB counts as, [`super::limit`], is a wish of ours, and no lack of memory.)
 pub(super) fn groups() -> Option<[[u64; 2]; 2]> {
     let of = |kind| memory_of(kind).map(|[used, room]| [room, used]);
     Some([of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?, of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?])
@@ -251,7 +259,25 @@ pub(super) fn groups() -> Option<[[u64; 2]; 2]> {
 
 /// The same in a few words, for the log.
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
-    format!("{} of {} MiB on the card, {} beside it", used >> 20, room >> 20, beside >> 20)
+    let strayed = super::strayed::bytes();
+    let moved = if strayed < super::strayed::WORTH_A_WORD { String::new() } else { format!(" ({} MiB of the card's moved out by Windows)", strayed >> 20) };
+    format!("{} of {} MiB on the card, {} beside it{moved}", used >> 20, room >> 20, beside >> 20)
+}
+
+/// How the card is while the game stands still: its device's end with the exact code, if it is gone, else its memory. This asks the driver, and one that
+/// hangs may not answer: whatever else there is to say of such a game is said before. (VK #42, #3966, v0.9.2, GPL-3.0-or-later.)
+pub(super) fn standing() -> String {
+    // SAFETY: a plain query.
+    let gone = get().and_then(|card| unsafe { card.device.GetDeviceRemovedReason() }.err());
+    state(gone, memory_used)
+}
+
+fn state(gone: Option<windows::core::Error>, memory: impl FnOnce() -> Option<[u64; 2]>) -> String {
+    if let Some(why) = gone {
+        // (Last, in the form the launcher reads: [`crash::ended`].)
+        return format!("the card's device is gone: {}; dxgi_removal_reason={:#010x}", why.message(), why.code().0);
+    }
+    memory().map_or("the card does not say what memory it has".into(), |[used, room]| format!("the card's device is there and has {} of {} MiB", used >> 20, room >> 20))
 }
 
 /// What this process has of one kind of memory, and what Windows gives it.
@@ -368,9 +394,12 @@ pub(super) fn make() -> Result<(), String> {
     for (card, said) in in_turn(which)? {
         let name = name_of(&said);
         let id = luid(said.AdapterLuid);
-        if said.VendorId == driver_profile::NVIDIA {
+        let nvidia = said.VendorId == driver_profile::NVIDIA;
+        if nvidia || super::unlock::xemfg_wanted() {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(super::unlock::before_the_device);
+        }
+        if nvidia {
             driver_profile::ask_for_room();
         }
         let device = match device_of(&card) {
@@ -425,6 +454,17 @@ mod tests {
     use cvv::probe::{order, tests::adapter};
 
     #[test]
+    fn a_device_that_is_gone_is_told_of_with_its_exact_code() {
+        for (code, says) in [(DXGI_ERROR_DEVICE_HUNG, "0x887a0006"), (DXGI_ERROR_DEVICE_RESET, "0x887a0007"), (DXGI_ERROR_DRIVER_INTERNAL_ERROR, "0x887a0020")] {
+            let line = state(Some(code.into()), || panic!("a device that is gone is not asked for its memory"));
+            assert!(line.starts_with("the card's device is gone: ") && line.ends_with(&format!("; dxgi_removal_reason={says}")), "{line}");
+        }
+        let there = state(None, || Some([5886 << 20, 6971 << 20]));
+        assert!(there.contains("5886 of 6971 MiB") && !there.contains("dxgi_removal_reason"), "{there}");
+        assert!(!state(None, || None).contains("dxgi_removal_reason"));
+    }
+
+    #[test]
     fn automatic_selection_prefers_discrete_cards_then_more_vram() {
         const GIB: usize = 1 << 30;
         let rtx = adapter("NVIDIA GeForce RTX 3080", 0x10de, 10 * GIB, 16 * GIB, 1);
@@ -473,6 +513,16 @@ mod tests {
         assert_eq!([0x744c, 0x73f0].map(of), [Some(Radeon::Rdna3); 2]);
         assert_eq!([0x7550, 0x7590, 0x15bf].map(of), [Some(Radeon::Later); 3]);
         assert_eq!(Radeon::of(0x10de, 0x73df), None);
+    }
+
+    #[test]
+    fn a_limit_above_what_windows_gives_changes_nothing() {
+        // The launcher's 8000 MB on a card of 8 GB, of which Windows gave 7073 MiB. (Any limit another test sets meanwhile is above that as well.)
+        let given = [5857 << 20, 7073 << 20];
+        super::super::limit::set_most(Some(8000));
+        let had = limited(given);
+        super::super::limit::set_most(None);
+        assert_eq!([had, limited(given)], [given; 2]);
     }
 
     #[test]

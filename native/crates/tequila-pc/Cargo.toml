@@ -7,10 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-# Requires the LLVM profiling runtime supplied by -Cprofile-generate.
-pgo-flush = []
-
 [dependencies]
 blake3.workspace = true
 tequila-input.workspace = true
@@ -41,6 +37,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_DataExchange",
+    "Win32_System_Environment",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Kernel",

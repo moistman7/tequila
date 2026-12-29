@@ -124,6 +124,15 @@ pub fn probe(
             if let Ok(page) = http.page(link)
                 && let Ok(listing) = feed::parse(source, &page)
             {
+                // A feed has only the newest, often without pictures. Where the page
+                // lists the same mods, it is the page that goes on to all of them.
+                if may(Format::Html)
+                    && let Ok(list) = &list
+                    && shares_mods(list, &listing)
+                    && (list.next.is_some() || list.mods.len() >= listing.mods.len())
+                {
+                    break;
+                }
                 return found(Format::Feed, link, listing);
             }
         }
@@ -133,6 +142,13 @@ pub fn probe(
         Err(error @ FetchError::Challenge) => Err(error),
         _ => Err(nothing()),
     }
+}
+
+/// Whether most mods of `other` are in `one` too.
+fn shares_mods(one: &Listing, other: &Listing) -> bool {
+    let known: HashSet<&str> = one.mods.iter().map(|own| own.item.key.id.as_str()).collect();
+    let shared = other.mods.iter().filter(|own| known.contains(own.item.key.id.as_str()));
+    shared.count() * 2 > other.mods.len()
 }
 
 pub fn nothing() -> FetchError {

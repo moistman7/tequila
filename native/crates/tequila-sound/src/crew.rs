@@ -147,19 +147,19 @@ impl Sound {
         let said = |name| std::env::var(name).ok();
         let (priority, asked) = priority(said("LARP_AUDIO_PRIORITY").as_deref(), said("LARP_XMA_PRIORITY").as_deref());
         for n in 1..=count {
-            if let Err(e) = std::thread::Builder::new().name(format!("tequila sound {n}")).spawn(move || self.run(priority, asked)) {
+            if let Err(e) = std::thread::Builder::new().name(format!("tequila sound {n}")).spawn(move || self.run(n, priority, asked)) {
                 tracing::error!("sound: thread {n} of {count} did not begin: {e}");
             }
         }
         tracing::info!("sound: {count} threads decode at priority {}{}", priority.0, if asked { ", as asked" } else { "" });
     }
 
-    fn run(&self, priority: THREAD_PRIORITY, asked: bool) {
+    fn run(&self, n: usize, priority: THREAD_PRIORITY, asked: bool) {
         // SAFETY: the thread's own handle and a priority there is.
         if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), priority) } {
             tracing::warn!("sound: a decoding thread keeps the usual priority: {e}");
         }
-        crate::scheduling::decoder_is_here(asked);
+        crate::scheduling::decoder_is_here(n, asked);
         if let Some(begins) = self.crew.begins {
             begins();
         }

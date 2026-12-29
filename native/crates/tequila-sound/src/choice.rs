@@ -5,10 +5,20 @@
 //!
 //! The choices, their words and what they do are those of COROQ 1.5.1 (rad:z4UZCHMaBaq3yLXwHoG1q5DXVQL5U, `coroq-hle/src/modules/media/`,
 //! GPL-3.0-or-later).
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use crate::{endpoint, level, lock};
+
+/// Whether the savings of processor time in here and around the films (`system/skip.rs`) are on. `LARP_PC_AUDIO_OPT=0`: all as it was before them.
+pub fn optimized() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| optimized_with(std::env::var("LARP_PC_AUDIO_OPT").ok().as_deref()))
+}
+
+fn optimized_with(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|no| v.trim().eq_ignore_ascii_case(no)))
+}
 
 /// The loudspeakers the engine mixes for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -140,6 +150,12 @@ pub(crate) fn realtime() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_savings_are_on_unless_they_are_turned_off() {
+        assert!([None, Some(""), Some("1"), Some("nonsense")].into_iter().all(optimized_with));
+        assert!(!["0", " off ", "FALSE", "no"].into_iter().any(|v| optimized_with(Some(v))));
+    }
 
     #[test]
     fn everything_is_as_the_engine_has_it_until_something_is_chosen() {

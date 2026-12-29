@@ -18,10 +18,12 @@
 //! * [`dlss`]: NVIDIA's upscaler in the place of the engine's. [`generate`], [`dlssg`]: pictures between the engine's frames. [`streamline`]: NVIDIA's
 //!   library that makes and shows them by itself, with Reflex.
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`asked`]: what its processor can read of what the card wrote, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
-//!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
+//!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines,
+//!   [`broken`]: those its compiler crashes on.
 mod ahead;
 mod asked;
 pub mod bindings;
+mod broken;
 pub(crate) mod buffers;
 mod cached;
 pub(crate) mod canvas;
@@ -36,10 +38,12 @@ mod crash;
 pub(crate) mod cvv;
 mod driver;
 mod driver_profile;
+pub(crate) mod startup_profiles;
 pub(crate) mod created;
 pub mod desc;
 pub(crate) mod dlss;
 mod dlss_inputs;
+mod dlss_resets;
 pub(crate) mod neural;
 mod neural_direct;
 mod dlssg;
@@ -64,6 +68,7 @@ pub(crate) mod facts;
 mod fast;
 mod field;
 pub(crate) mod figures;
+mod filling;
 mod finished;
 pub mod generate;
 mod given_back;
@@ -86,6 +91,8 @@ mod ledger;
 pub(crate) mod libraries;
 pub(crate) mod limit;
 pub(crate) mod mapper;
+#[path = "mod_reaper.rs"]
+mod reaper;
 mod meshtrim;
 mod met;
 mod objects;
@@ -122,6 +129,7 @@ mod renewed;
 pub(crate) mod resources;
 mod sampler_places;
 pub(crate) mod samplers;
+mod scenes;
 mod sizes;
 pub(crate) mod slow;
 pub(crate) mod smooth;
@@ -129,6 +137,7 @@ pub(crate) mod space;
 mod sides;
 mod start;
 mod stock;
+pub(crate) mod strayed;
 pub(crate) mod streamline;
 pub(crate) mod submit;
 pub(crate) mod targets;

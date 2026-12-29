@@ -20,7 +20,7 @@
 //! Ported from Darner's `trainer.rs`, there from others (credited in NOTICE.md, GPL-3.0-or-later): the options, the script
 //! functions each one calls and their arguments, the flags and values used.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -1323,9 +1323,53 @@ fn held_controls_tick() {
     }
 }
 
+/// `IsCutscenePlaying` asks this first: the title's table of a cutscene's states, made the first time one of its scripts asks and gone again when a save is
+/// loaded. While there is none, the function makes it for the script that runs. After the update none runs, and it reads address 0x248.
+const CUTSCENE_STATES: usize = 0x1d7_b380;
+/// How it begins: six pushes, `sub rsp, 0x68`, `cmp qword [rip + the table's pointer], 0`, `mov al, 1`.
+const CUTSCENE_STATES_BEGINS: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x68];
+
+/// Where the table's pointer is in the image, by the code that looks at it; `None` where that is not the code known.
+fn cutscene_states_at(code: &[u8], rva: usize) -> Option<usize> {
+    let rest = code.strip_prefix(&CUTSCENE_STATES_BEGINS)?.strip_prefix(&[0x48, 0x83, 0x3d])?;
+    let far = i32::from_le_bytes(rest.get(..4)?.try_into().ok()?);
+    if rest.get(4..7)? != [0, 0xb0, 1] {
+        return None;
+    }
+    (rva + CUTSCENE_STATES_BEGINS.len() + 8).checked_add_signed(far as isize)
+}
+
+/// Whether the title has its table of a cutscene's states: without it none plays, and it must not be asked.
+fn cutscenes_set_up() -> bool {
+    static AT: OnceLock<Option<usize>> = OnceLock::new();
+    let base = scripthook::base();
+    if base == 0 {
+        return false;
+    }
+    let at = AT.get_or_init(|| {
+        let size = scripthook::image_size(base);
+        let there = |rva: usize, len: usize| rva.checked_add(len).is_some_and(|end| end <= size);
+        if !there(CUTSCENE_STATES, 32) {
+            return None;
+        }
+        // SAFETY: inside the mapped image.
+        let code = unsafe { std::slice::from_raw_parts((base + CUTSCENE_STATES) as *const u8, 32) };
+        let at = cutscene_states_at(code, CUTSCENE_STATES).filter(|&at| at % 8 == 0 && there(at, 8));
+        if at.is_none() {
+            tracing::warn!("whether a cutscene plays is not asked: the title's code for it is not the one known");
+        }
+        at
+    });
+    // SAFETY: an aligned pointer in the mapped image's data, which the title writes too.
+    at.is_some_and(|at| unsafe { &*((base + at) as *const AtomicUsize) }.load(Ordering::Acquire) != 0)
+}
+
 /// Calls `n` if it matched.
 fn call(n: N, args: &[u64]) -> Option<[u64; 4]> {
     if !MATCHED[n as usize].load(Ordering::Relaxed) {
+        return None;
+    }
+    if matches!(n, N::IsCutscenePlaying) && !cutscenes_set_up() {
         return None;
     }
     // SAFETY: only from `tick`, on the script thread after its update, and the
@@ -2683,6 +2727,21 @@ mod tests {
         }
         assert_eq!(TABLE[N::PlayerPedId as usize], Native { rva: 0x450_4480, hash: 0x6471_f11f_f69d_8a77 });
         assert_eq!(TABLE[N::GetVehiclePedIsUsing as usize], Native { rva: 0x4bf_5050, hash: 0xe5d1_5782_9f6b_52fe });
+    }
+
+    /// The first bytes of `CUTSCENE_STATES` in build 1.0.2.1.
+    #[test]
+    fn a_cutscene_is_only_asked_about_where_its_states_are_known() {
+        let code = [
+            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x68, 0x48, 0x83, 0x3d, 0x4c, 0x17, 0xc7, 0x08, 0x00, 0xb0, 0x01, 0x0f, 0x85,
+        ];
+        assert_eq!(cutscene_states_at(&code, CUTSCENE_STATES), Some(0xa9e_cae0));
+        for changed in [0, 11, 14, 19, 21] {
+            let mut other = code;
+            other[changed] ^= 0x10;
+            assert_eq!(cutscene_states_at(&other, CUTSCENE_STATES), None, "byte {changed}");
+        }
+        assert_eq!(cutscene_states_at(&code[..18], CUTSCENE_STATES), None);
     }
 
     #[test]

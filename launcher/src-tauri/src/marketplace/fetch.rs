@@ -337,6 +337,9 @@ impl Http {
         drop(loading);
         let _turn = Turn;
         let accept = "image/avif, image/webp, image/*;q=0.8";
+        // (Old pages still write http; a browser asks for such a picture by https too.)
+        let secure = secure_address(url);
+        let url = secure.as_deref().unwrap_or(url);
         let (_, response) = self.ask(&self.client, url, &[(header::ACCEPT, accept)], false)?;
         let bytes = read_all(response, MOST_IMAGE)?;
         let kind = picture_type(&bytes)
@@ -487,6 +490,13 @@ impl Http {
             .insert(origin, (Instant::now(), robots.clone()));
         Ok(robots)
     }
+}
+
+/// The https address in place of an http one, but not on this PC.
+fn secure_address(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    let local = Url::parse(url).is_ok_and(|url| is_local(&url));
+    (!local).then(|| format!("https://{rest}"))
 }
 
 fn network(error: reqwest::Error) -> FetchError {
@@ -750,6 +760,14 @@ mod tests {
         let turn = |host: &str| take_turn(host, pause);
         assert_eq!(turn("rest.example:443"), Err(FetchError::RateLimited));
         assert_eq!(turn("other.example:443"), Ok(()));
+    }
+
+    #[test]
+    fn a_picture_is_asked_for_by_https() {
+        let secure = secure_address("http://example.com/a.png");
+        assert_eq!(secure.as_deref(), Some("https://example.com/a.png"));
+        assert_eq!(secure_address("https://example.com/a.png"), None);
+        assert_eq!(secure_address("http://127.0.0.1/a.png"), None);
     }
 
     #[test]

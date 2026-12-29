@@ -3,6 +3,8 @@
 //! Pads, keys and mouse are read at one moment, on the thread that makes the frame, when the engine asks for the first of them
 //! ([`crate::engine`]). Everything it asks afterwards is answered from that, so a press reaches the game in the very frame that reads it.
 
+mod menu_nav;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -11,7 +13,7 @@ use crate::joined::{AutoHid, MotorTarget, any_pressed, joined_input, select_host
 use crate::keys::{self, Kept, Keys};
 use crate::chord_gate::Gate;
 use crate::hotkeys::{Hotkeys, OURS};
-use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, stand_in, with_keys};
+use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, merged, stand_in, with_keys};
 use crate::pad_bindings::Router;
 use crate::pad_camera::{self, Bind, Camera, PadConnection};
 use crate::script::Scripted;
@@ -22,6 +24,8 @@ use crate::{Asked, Look, flight, menumouse, mnk, pads, playstation, rumble, stre
 static FOCUSED: AtomicBool = AtomicBool::new(true);
 /// ... and nothing of ours has the input.
 static THE_GAMES: AtomicBool = AtomicBool::new(false);
+/// The pads are the game's: its window is in front, or [`background_pads`] is on; and nothing of ours has the input.
+static THE_PADS: AtomicBool = AtomicBool::new(false);
 /// When the player last did something in the game's window: milliseconds by [`clock`] and one (0: nothing yet).
 static TOUCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -43,6 +47,42 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(crate) fn focused() -> bool {
     FOCUSED.load(Relaxed)
+}
+
+/// The pads stay the game's while another window is in front (`LARP_PAD_BACKGROUND=1`, off by default; as
+/// GIN TONIC AMERICA / VODKA play): the keyboard and the mouse still count only in the game's window.
+pub(crate) fn background_pads() -> bool {
+    match BACKGROUND.load(Relaxed) {
+        2 => {
+            let on = parse_background(std::env::var("LARP_PAD_BACKGROUND").ok().as_deref());
+            tracing::info!(on, "pads: {} (LARP_PAD_BACKGROUND)", if on { "the game keeps them while another window is in front" } else { "only while the game's window is in front" });
+            BACKGROUND.store(u8::from(on), Relaxed);
+            on
+        }
+        on => on == 1,
+    }
+}
+
+/// 0 off, 1 on, 2 not read yet.
+static BACKGROUND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn parse_background(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// The pads in the background from now on (the menu's row: `1`/`0`).
+pub fn set_background_pads(word: &str) {
+    BACKGROUND.store(u8::from(parse_background(Some(word))), Relaxed);
+}
+
+/// Whether the pads reach the game now: its window is in front or [`background_pads`].
+pub(crate) fn pads_focused() -> bool {
+    focused() || background_pads()
+}
+
+/// Whether this frame's pad input is the game's.
+pub(crate) fn is_the_pads() -> bool {
+    THE_PADS.load(Relaxed)
 }
 
 /// Whether this frame's input is the game's: its window is in front, and nothing of ours has the input.
@@ -212,6 +252,7 @@ struct Reader {
     /// The keyboard in the frame before.
     held: Keys,
     confirms: Confirms,
+    menu_nav: menu_nav::MenuNav,
 }
 
 /// What all pads together read, and which kind of them the player is using.
@@ -246,6 +287,7 @@ impl Reader {
             every_press: false,
             held: Keys::default(),
             confirms: Confirms::default(),
+            menu_nav: menu_nav::MenuNav::default(),
         }
     }
 
@@ -337,7 +379,8 @@ impl Reader {
         first_look: impl FnOnce(bool, bool) -> Look,
     ) -> Look {
         let raw = given.confirms();
-        let (now, new) = self.confirms.step(games, raw, cursor, in_menu);
+        // (A pad's own A goes by what is selected, not by the cursor: a mouse that moves a little meanwhile does not hold it up.)
+        let (now, new) = self.confirms.step(games, raw, cursor, || all.buttons & A == 0 && in_menu());
         let look = first_look(new, raw != 0 || all.buttons & A != 0 || !down.is_empty());
         match look {
             Look::Games => given.confirm_with(now),
@@ -377,9 +420,10 @@ pub(crate) fn watch() {
     const EVERY: Duration = Duration::from_millis(4);
     let watching = std::thread::Builder::new().name("input: between frames".into()).spawn(|| {
         loop {
-            std::thread::sleep(EVERY);
+            // (Without a pad there is no press to miss.)
+            std::thread::sleep(pads::period(EVERY, playstation::connected() || pads::connected()));
             // (The frame reads for itself what it needs; it is not waited for.)
-            if is_the_games()
+            if is_the_pads()
                 && let Ok(mut reader) = READER.try_lock()
                 && let Some(reader) = reader.as_mut()
             {
@@ -399,6 +443,8 @@ pub(crate) fn next() -> Keys {
     let (out, (made, world)) = (crate::held_out(), crate::progress());
     FOCUSED.store(focused, Relaxed);
     THE_GAMES.store(focused && !out, Relaxed);
+    let pad_focus = focused || background_pads();
+    THE_PADS.store(pad_focus && !out, Relaxed);
 
     let mut guard = lock(&READER);
     let reader = guard.get_or_insert_with(|| Reader::new(None));
@@ -410,10 +456,12 @@ pub(crate) fn next() -> Keys {
     reader.camera(bind, playing);
     reader.pads = pads::read(&mut reader.xbox, &mut reader.connections);
     let now = reader.began.elapsed().as_micros() as u64;
-    let Pads { all, used } = reader.pads(playstation::mode(), focused && !pads::left_out(), now, playstation_pads);
+    let Pads { all, used } = reader.pads(playstation::mode(), pad_focus && !pads::left_out(), now, playstation_pads);
     rumble::route(&reader.motors);
-    let games = focused && !out;
+    let games = pad_focus && !out;
     let used = used.or(reader.used.take().filter(|_| games));
+    let nav = if games { menu_nav::requested() } else { 0 };
+    reader.taps.consume(nav);
     let all = reader.taps.poll(all, games, now);
     reader.taps.read(all);
     let (all, asked) = reader.asks(out, all, Instant::now());
@@ -447,7 +495,8 @@ pub(crate) fn next() -> Keys {
     if focused && !out {
         strength::frame();
     }
-    let (raw, held) = keys::frame_with_raw(passed, if reader.every_press { keys::ALL } else { keys::LAST });
+    let reserved = reader.menu_nav.begin(nav, down);
+    let (raw, held) = keys::frame_with_raw(passed, if reader.every_press { keys::ALL } else { keys::LAST }, reserved);
     let refused = mnk::refused();
     if !refused {
         menumouse::on_keys(held, std::mem::replace(&mut reader.held, held), crate::mouselook::ui_mode);
@@ -467,16 +516,18 @@ pub(crate) fn next() -> Keys {
     // the same confirmation filter as the built-in devices, only once a frame.
     let hooked = games && crate::gameinput_shim::external_gameinput_hooked();
     if hooked {
-        crate::gameinput_shim::publish(pad, raw_keyboard);
-        if let Some((keyboard, controller)) = crate::engine::external_readings() {
-            if let Some(keys) = keyboard {
-                given.keyboard = keys.without(keys::MOUSE);
-            }
-            if let Some(controller) = controller {
-                given.pad = controller;
-                given.typed = PadState::REST;
-            }
+        let (keyboard, controller) = through_mod(pad, raw_keyboard);
+        if let Some(keys) = keyboard {
+            given.keyboard = keys.without(keys::MOUSE);
         }
+        if let Some(controller) = controller {
+            given.pad = controller;
+            given.typed = PadState::REST;
+        }
+    }
+    reader.menu_nav.filter(&mut given);
+    if nav & A != 0 {
+        reader.confirms.late = 0;
     }
     let in_menu = || crate::mouselook::ui_mode() == menumouse::UiMode::Menu;
     let look = reader.look(&mut given, (all, down), games, menumouse::cursor_norm(), in_menu, crate::first_look);
@@ -497,6 +548,15 @@ pub(crate) fn next() -> Keys {
     keyboard
 }
 
+/// The keys and the pad that an external GameInput hook makes of this frame's; `None` where it has nothing to say. A mod that never reads our pad has
+/// one of its own beside the player's controller, which goes on playing then.
+pub(crate) fn through_mod(pad: PadState, keyboard: Keys) -> (Option<Keys>, Option<PadState>) {
+    crate::gameinput_shim::publish(pad, keyboard);
+    let (keys, its) = crate::engine::external_readings().unwrap_or_default();
+    let chained = crate::gameinput_shim::pad_is_chained();
+    (keys, its.map(|its| if chained { its } else { merged(&[Some(pad), Some(its)]) }))
+}
+
 /// The frame could not be read: nothing is pressed in it.
 pub(crate) fn nothing() -> Keys {
     THE_GAMES.store(false, Relaxed);
@@ -513,6 +573,15 @@ pub(crate) fn show(pad: PadState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_pads_are_opt_in() {
+        assert!(!parse_background(None));
+        assert!(!parse_background(Some("")));
+        assert!(!parse_background(Some("0")));
+        assert!(parse_background(Some("1")));
+        assert!(parse_background(Some(" ON ")));
+    }
     use crate::pad::{B, X};
     use crate::playstation::Mode;
 
@@ -745,6 +814,15 @@ mod tests {
         assert_eq!(c.step(true, TYPED_A, there, || true), (0, false));
         assert_eq!(c.step(false, 0, there, || true), (0, false));
         assert_eq!(c.step(true, 0, there, || true), (0, false));
+    }
+
+    #[test]
+    fn a_pads_confirm_does_not_wait_for_the_cursor() {
+        let mut r = Reader::new(None);
+        let press = Given { pad: PadState { buttons: A, ..PadState::REST }, ..nothing() };
+        assert_eq!(looked(&mut r, press, Keys::default(), [0.2, 0.7], Look::Games), (press, (true, true)));
+        assert_eq!(looked(&mut r, press, Keys::default(), [0.3, 0.7], Look::Games), (press, (false, true)), "one press");
+        assert_eq!(looked(&mut r, nothing(), Keys::default(), [0.4, 0.7], Look::Games), (nothing(), (false, false)));
     }
 
     #[test]

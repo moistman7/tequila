@@ -44,6 +44,27 @@ struct Now {
     begins: bool,
     /// The player wants to play now, and what the game cannot do without is still to be done.
     hastens: bool,
+    /// They are only loaded from disk, as at every start.
+    loads: bool,
+}
+
+impl Now {
+    /// The title, what it is for, and what "Play now" means.
+    fn words(&self) -> [&'static str; 3] {
+        if self.loads {
+            [
+                "Loading shaders",
+                "This happens at every start and takes up to a minute. It keeps the game from stuttering while you play.",
+                "The rest is loaded while you play, and the game may stutter until then.",
+            ]
+        } else {
+            [
+                "Preparing graphics programs",
+                "This happens at the first start and after a new graphics driver. It keeps the game from stuttering while you play.",
+                "The game may stutter where it is new to you. The rest is prepared at the next start.",
+            ]
+        }
+    }
 }
 
 /// What the pointer can be over.
@@ -58,7 +79,7 @@ enum Spot {
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static WISH: AtomicU8 = AtomicU8::new(Wish::Wait as u8);
 /// What stands there, and since when it says how long it takes.
-static NOW: Mutex<(Now, Option<Instant>)> = Mutex::new((Now { part: 0.0, left: None, begins: false, hastens: false }, None));
+static NOW: Mutex<(Now, Option<Instant>)> = Mutex::new((Now { part: 0.0, left: None, begins: false, hastens: false, loads: false }, None));
 static OVER: AtomicU8 = AtomicU8::new(Spot::None as u8);
 static DOWN: AtomicU8 = AtomicU8::new(Spot::None as u8);
 /// It is to be painted anew, and has been told so.
@@ -113,12 +134,17 @@ pub(crate) fn open() -> bool {
     std::thread::Builder::new().name("pc-waiting".into()).spawn(lives).is_ok() && there.recv() == Ok(true)
 }
 
-/// Shows it once more, for something else: the same window, if it is still there.
+/// Shows it once more, for what is only loaded: the same window, if it is still there.
 pub(crate) fn again() -> bool {
     if WINDOW.load(Acquire) == 0 {
-        return open();
+        let there = open();
+        now().0.loads = true;
+        if there {
+            anew();
+        }
+        return there;
     }
-    *now() = Default::default();
+    *now() = (Now { loads: true, ..Now::default() }, None);
     WISH.store(Wish::Wait as u8, Release);
     anew();
     true
@@ -277,17 +303,18 @@ fn write_embed(dir: &Path, is: &Now, force: bool) {
         String::new()
     };
     let can_play_now = !is.begins && !is.hastens;
+    let [title, why, then] = is.words();
     let payload = format!(
         "{{\"phase\":\"waiting\",\"title\":{},\"about\":{},\"stepLine\":{},\"countLine\":{},\"doingLine\":{},\"percent\":{},\"indeterminate\":false,\"canPlayNow\":{},\"playLabel\":{},\"playAbout\":{},\"begins\":{},\"hastens\":{}}}",
-        json_esc("Preparing graphics programs"),
-        json_esc("This happens at the first start and after a new graphics driver. It keeps the game from stuttering while you play."),
+        json_esc(title),
+        json_esc(why),
         json_esc(&step_line),
         json_esc(&count_line),
         json_esc(&doing_line),
         percent,
         can_play_now,
         json_esc("Play now"),
-        json_esc("The game may stutter where it is new to you. The rest is prepared at the next start."),
+        json_esc(then),
         is.begins,
         is.hastens,
     );
@@ -333,10 +360,10 @@ fn page(now: &Now, over: Spot) -> Page {
     // (A window of its own, over whatever there is.)
     page.covers = 1.0;
     page.words([MARGIN, 1.0], [ROOM / 2.0, 1.4], "GRAND THEFT AUTO VI", How::of(ACCENT).em(0.8).bold());
+    let [title, why, then] = now.words();
     let mark = How::of(if over == Spot::Close { TEXT } else { QUIET }).em(1.4).at(Side::Middle);
     page.words(CLOSE[0], CLOSE[1], "\u{d7}", mark);
-    page.words([MARGIN, 2.7], [ROOM, 2.4], "Preparing graphics programs", How::of(TEXT).em(1.6).bold());
-    let why = "This happens at the first start and after a new graphics driver. It keeps the game from stuttering while you play.";
+    page.words([MARGIN, 2.7], [ROOM, 2.4], title, How::of(TEXT).em(1.6).bold());
     page.words([MARGIN, 5.3], [ROOM, 2.9], why, How::of(QUIET).wrap());
     let part = if now.begins { 1.0 } else { now.part };
     page.fill([MARGIN, 8.8], [ROOM, 0.5], LINE);
@@ -360,7 +387,6 @@ fn page(now: &Now, over: Spot) -> Page {
         page.fill([x + 0.07, y + 0.07], [w - 0.14, h - 0.14], CHOSEN);
     }
     page.words([x, y], [w, h], "Play now", How::of(TEXT).bold().at(Side::Middle));
-    let then = "The game may stutter where it is new to you. The rest is prepared at the next start.";
     page.words([x + w + 1.2, y - 0.1], [ROOM - w - 1.2, h + 0.3], then, How::of(QUIET).em(0.88).wrap());
     page
 }
@@ -537,7 +563,7 @@ mod tests {
 
     #[test]
     fn it_says_how_far_it_is_and_how_long_it_takes() {
-        let is = Now { part: 0.439, left: Some(Duration::from_secs(341)), begins: false, hastens: false };
+        let is = Now { part: 0.439, left: Some(Duration::from_secs(341)), begins: false, hastens: false, loads: false };
         let text = page(&is, Spot::None).text().join("|");
         for part in ["43 %", "about 6 minutes left", "Play now"] {
             assert!(text.contains(part), "{part}: {text}");
@@ -548,6 +574,9 @@ mod tests {
         let text = page(&Now { begins: true, ..is }, Spot::None).text().join("|");
         assert!(text.contains("is starting") && !text.contains("Play now") && !text.contains('%'), "{text}");
         assert!(page(&Now::default(), Spot::None).text().contains(&"0 %"));
+        // (What is only loaded says so, and that it comes at every start.)
+        let text = page(&Now { loads: true, ..is }, Spot::None).text().join("|");
+        assert!(text.contains("Loading shaders") && text.contains("every start") && !text.contains("first start"), "{text}");
         // Pressed, and something the game cannot do without is missing: how far that is, and no button.
         let text = page(&Now { hastens: true, ..is }, Spot::None).text().join("|");
         assert!(text.contains("43 %") && text.contains("cannot start without") && !text.contains("Play now"), "{text}");
@@ -558,10 +587,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tequila-wait-embed-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        write_embed(&dir, &Now { part: 0.42, left: Some(Duration::from_secs(120)), begins: false, hastens: false }, true);
+        write_embed(&dir, &Now { part: 0.42, left: Some(Duration::from_secs(120)), begins: false, hastens: false, loads: false }, true);
         let raw = std::fs::read_to_string(dir.join("state.json")).unwrap();
         assert!(raw.contains("\"phase\":\"waiting\"") && raw.contains("\"percent\":42") && raw.contains("\"canPlayNow\":true"), "{raw}");
-        write_embed(&dir, &Now { part: 1.0, left: None, begins: true, hastens: false }, true);
+        write_embed(&dir, &Now { part: 1.0, left: None, begins: true, hastens: false, loads: false }, true);
         let raw2 = std::fs::read_to_string(dir.join("state.json")).unwrap();
         assert!(raw2.contains("\"begins\":true") && raw2.contains("\"canPlayNow\":false"), "{raw2}");
         let _ = std::fs::remove_dir_all(&dir);

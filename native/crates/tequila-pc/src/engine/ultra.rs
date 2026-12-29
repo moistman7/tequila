@@ -23,11 +23,15 @@
 //!   live roughness/remap vectors the title copies at every SR reset are covered here.
 //! - With Ray Reconstruction the renderer has the title's own reflection filters off
 //!   (`render::rr`, `filters_off`), and then their numbers are left alone ([`filters_off`]).
+//! - The second reflection tile list gets its own objects back before every setup and before
+//!   `SR_DESTROY` ([`with_own_tiles`], from VK v0.9.2, GPL-3.0-or-later), so global illumination
+//!   that leaves Ultra does not leave both lists on one buffer. `LARP_RT_OWN_TILES=0` turns it off.
 //! - `LARP_RR_DENOISER` is not here: it needs to know picture by picture whether Ray
 //!   Reconstruction made it. The log says so if it is set.
 
+use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::{Acquire, Relaxed}};
 use std::time::{Duration, Instant};
 
 // Retail build ray-tracing quality table (stride 0x100): High (Q2) and Ultra (Q3) rows.
@@ -52,6 +56,9 @@ const GI_ROW: usize = 0x100;
 // 250 ms worker ticks a spacing mismatch must last before it is reported (2 s), so a
 // renderer reset caught between the tier write and the Screen Probes reset never counts.
 const SPACING_STRIKES: u32 = 8;
+// The reflections' two tile lists: buffers and views, one slot for each of the three kinds of
+// surface. B is the first list (tiles by half-size texel), A the second (by pixel). Traced at the
+// screen's size (GI Ultra) one list is enough, and the title puts B's objects into A's slots.
 const TILE_BUF_A: usize = 0x0876_E640;
 const TILE_VIEW_A: usize = 0x0876_E660;
 const TILE_BUF_B: usize = 0x0876_E680;
@@ -380,6 +387,20 @@ unsafe fn filters_off(base: usize) -> bool {
     base == BASE.load(Relaxed) && FILTERS.iter().any(|&(rva, own)| unsafe { read::<u8>(base, rva) } != own)
 }
 
+/// Whether the running tier traces its reflections on half the grid, so that they have to be made larger. Full-detail
+/// reflections take the half grid from the tiers below Ultra: enlarged all the same, they break apart.
+///
+/// # Safety
+/// As [`read`].
+unsafe fn half_grid_traced(base: usize) -> bool {
+    let tier: i32 = unsafe { read(base, GI_TIER) };
+    match usize::try_from(tier) {
+        // SAFETY: a row of the title's own table.
+        Ok(row @ 0..=3) => unsafe { read::<[u8; 12]>(base, GI_ROWS + row * GI_ROW + HALF_GRID) != [0; 12] },
+        _ => true,
+    }
+}
+
 unsafe fn sync_upscale(base: usize) {
     // SAFETY: by contract.
     if unsafe { filters_off(base) } {
@@ -387,8 +408,7 @@ unsafe fn sync_upscale(base: usize) {
     }
     if UPSCALE_OK.load(Relaxed) {
         unsafe {
-            let tier: i32 = read(base, GI_TIER);
-            write(base, SR_UPSCALE, u8::from(tier != 3));
+            write(base, SR_UPSCALE, u8::from(half_grid_traced(base)));
         }
     }
 }
@@ -441,7 +461,11 @@ unsafe fn write_q3_row(base: usize) {
 }
 
 unsafe extern "C" fn on_sr_reset(_regs: *mut larp_loader::callhook::Regs) {
-    let base = BASE.load(Relaxed);
+    // SAFETY: called at the entry of the title's setup, with `BASE` set.
+    unsafe { before_sr_reset(BASE.load(Relaxed)) };
+}
+
+unsafe fn before_sr_reset(base: usize) {
     unsafe {
         guard_q3(base);
         if Q3_READY.load(Relaxed) {
@@ -451,24 +475,93 @@ unsafe extern "C" fn on_sr_reset(_regs: *mut larp_loader::callhook::Regs) {
     }
 }
 
-unsafe extern "C" fn on_sr_destroy(_regs: *mut larp_loader::callhook::Regs) {
-    let base = BASE.load(Relaxed);
-    let mut cleared = 0;
-    unsafe {
-        for (a, b) in [(TILE_BUF_A, TILE_BUF_B), (TILE_VIEW_A, TILE_VIEW_B)] {
-            for k in 0..3 {
-                let x: u64 = read(base, a + k * 8);
-                if x != 0 && x == read::<u64>(base, b + k * 8) {
-                    at::<u64>(base, a + k * 8).write_volatile(0);
-                    cleared += 1;
-                }
-            }
+const TILE_KINDS: usize = 3;
+type TileSlots = [AtomicUsize; TILE_KINDS];
+/// The first list's slots, the second's, and the second's own objects while its slots hold the first's.
+type TileLists<'a> = [(&'a TileSlots, &'a TileSlots, &'a TileSlots); 2];
+
+/// The second list's own buffers and views while the title shares the first list's.
+static OWN_TILES: [TileSlots; 2] = [const { [const { AtomicUsize::new(0) }; TILE_KINDS] }; 2];
+/// The title's setup of its reflections as it was.
+static SR_SETUP: AtomicUsize = AtomicUsize::new(0);
+
+/// # Safety
+/// `base` is the mapped title image.
+unsafe fn tile_lists(base: usize) -> TileLists<'static> {
+    // SAFETY: aligned pointer slots in the title's data, `TILE_KINDS` of each.
+    let slots = |rva: usize| unsafe { &*((base + rva) as *const TileSlots) };
+    [
+        (slots(TILE_BUF_B), slots(TILE_BUF_A), &OWN_TILES[0]),
+        (slots(TILE_VIEW_B), slots(TILE_VIEW_A), &OWN_TILES[1]),
+    ]
+}
+
+fn tiles<'a>(lists: &TileLists<'a>) -> impl Iterator<Item = (&'a AtomicUsize, &'a AtomicUsize, &'a AtomicUsize)> {
+    lists.iter().flat_map(|&(first, second, own)| first.iter().zip(second).zip(own).map(|((a, b), own)| (a, b, own)))
+}
+
+fn shared(first: &AtomicUsize, second: &AtomicUsize) -> bool {
+    let object = second.load(Relaxed);
+    object != 0 && object == first.load(Relaxed)
+}
+
+/// Gives the second list's slots that hold the first's objects their own back, or nothing if
+/// there never were any. How many slots were shared.
+fn separate_tiles(lists: &TileLists) -> usize {
+    let mut n = 0;
+    for (first, second, own) in tiles(lists) {
+        if shared(first, second) {
+            second.store(own.swap(0, Relaxed), Relaxed);
+            n += 1;
         }
     }
+    n
+}
+
+/// Runs the title's `setup` of the reflections with the two lists separated. The title makes
+/// each list from the object its slot holds: a second list that still shared the first's would
+/// be made from it too, and below Ultra, where both are in use, the passes would read each
+/// other's tiles. An object of its own that `setup` replaces by the first list's is kept for the
+/// next time. How many slots were shared. (VK v0.9.2 `apps/larp/src/hooks.rs`, GPL-3.0-or-later.)
+fn with_own_tiles(lists: &TileLists, setup: impl FnOnce()) -> usize {
+    let n = separate_tiles(lists);
+    let mut before = [0; 2 * TILE_KINDS];
+    for (was, (_, second, _)) in before.iter_mut().zip(tiles(lists)) {
+        *was = second.load(Relaxed);
+    }
+    setup();
+    for (was, (first, second, own)) in before.into_iter().zip(tiles(lists)) {
+        if was != 0 && shared(first, second) {
+            own.store(was, Relaxed);
+        }
+    }
+    n
+}
+
+/// In place of the title's setup of the reflections (its frame reset's, and once at its start).
+extern "system" fn sr_setup(reset: *const c_void) {
+    let base = BASE.load(Relaxed);
+    // SAFETY: `larp_loader::detour` stored the function as it was before this could be called.
+    let original: extern "system" fn(*const c_void) = unsafe { std::mem::transmute(SR_SETUP.load(Acquire)) };
+    // SAFETY: the title's image; nothing is drawn while its setup, which writes the slots itself, runs.
+    let n = unsafe {
+        before_sr_reset(base);
+        with_own_tiles(&tile_lists(base), || original(reset))
+    };
+    if n > 0 {
+        tracing::info!(slots = n, "RT Ultra: gave the second reflection tile list its own objects back before the setup");
+    }
+}
+
+unsafe extern "C" fn on_sr_destroy(_regs: *mut larp_loader::callhook::Regs) {
+    // The second list's own objects go back into its slots, so that the title releases each object
+    // once. (With LARP_RT_OWN_TILES=0 none were kept, and the shared slots are only cleared.)
+    // SAFETY: as in `sr_setup`.
+    let cleared = separate_tiles(&unsafe { tile_lists(BASE.load(Relaxed)) });
     if cleared > 0 && DOUBLE_FREES.fetch_add(1, Relaxed) < 4 {
         tracing::info!(
             cleared,
-            "RT Ultra: cleared aliased reflection tile pointers before SR_DESTROY to prevent double-free"
+            "RT Ultra: separated aliased reflection tile pointers before SR_DESTROY to prevent double-free"
         );
     }
 }
@@ -482,10 +575,17 @@ pub(super) fn install(base: usize) {
     if upscale != 1 {
         tracing::warn!(upscale, "RT Ultra: SR_UPSCALE is not retail 1; leaving upscale switch alone");
     }
-    let reset = unsafe { larp_loader::callhook::hook_entry(base + SR_RESET, &SR_RESET_ENTRY, on_sr_reset) };
+    // SAFETY: the title's own code of this build, before it runs; both check the bytes at the entry.
+    let reset = unsafe {
+        if super::enabled("LARP_RT_OWN_TILES") {
+            larp_loader::detour(base + SR_RESET, &SR_RESET_ENTRY, &[], sr_setup as *const () as usize, &SR_SETUP).map_err(|e| e.to_string())
+        } else {
+            larp_loader::callhook::hook_entry(base + SR_RESET, &SR_RESET_ENTRY, on_sr_reset).map_err(|e| e.to_string())
+        }
+    };
     let destroy = unsafe { larp_loader::callhook::hook_entry(base + SR_DESTROY, &SR_DESTROY_ENTRY, on_sr_destroy) };
     if let Err(e) = &reset {
-        tracing::warn!("RT Ultra: SR_RESET hook not placed ({e}); guards apply per-frame only");
+        tracing::warn!("RT Ultra: SR_RESET hook not placed ({e}); guards apply per-frame only, and reflections can break into squares after GI leaves Ultra");
     }
     if let Err(e) = &destroy {
         tracing::warn!("RT Ultra: SR_DESTROY hook not placed ({e}); GI Ultra stays held at High");
@@ -532,6 +632,59 @@ pub(super) fn install(base: usize) {
     if m != 0 {
         TUNING.store(true, Relaxed);
         tracing::info!(preset = NAMES[m as usize], "RT Ultra: live denoiser preset enabled (LARP_RT_ULTRA)");
+    }
+}
+
+/// A level's three switches for the half grid, one for each kind of surface: from VK v0.9.2 (`apps/larp/src/gi_ultra.rs`, GPL-3.0-or-later), found by
+/// Beer. Only the finest quality has none of them.
+const HALF_GRID: usize = 0x20;
+const HALF: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+const WHOLE: [u8; 12] = [0; 12];
+
+/// The places in the table of qualities to write [`WHOLE`] over [`HALF`]: the levels below the finest that have the half grid. None if a level is
+/// neither as it was nor as Max Ray Tracing (`render::raw_title`) leaves it.
+fn half_grids(table: &[u8]) -> Option<Vec<usize>> {
+    let grid = |level: usize| table.get(level * GI_ROW + HALF_GRID..)?.get(..HALF.len());
+    if grid(3)? != WHOLE {
+        return None;
+    }
+    let mut places = Vec::new();
+    for level in 0..3 {
+        match grid(level)? {
+            has if has == HALF => places.push(level * GI_ROW + HALF_GRID),
+            has if has == WHOLE => {}
+            _ => return None,
+        }
+    }
+    Some(places)
+}
+
+/// Reflections are traced on the whole grid at every quality, if the player asks (`full_reflections`, `LARP_FULL_REFLECTIONS`).
+///
+/// # Safety
+/// The program of this build is mapped at `base` and nothing of it runs yet; the settings are loaded.
+pub(super) unsafe fn full_reflections(base: usize) {
+    if crate::settings::wanted(larp_game::settings::Target::FullReflections) == Some(1.0) {
+        // SAFETY: by contract.
+        unsafe { trace_whole_grid(base) };
+    }
+}
+
+/// # Safety
+/// As [`full_reflections`].
+pub(super) unsafe fn trace_whole_grid(base: usize) {
+    let start = base + GI_ROWS;
+    // SAFETY: the engine's own table, which nobody reads or writes yet.
+    let places = half_grids(unsafe { std::slice::from_raw_parts(start as *const u8, 4 * GI_ROW) });
+    let Some(places) = places else {
+        tracing::warn!("reflections: unrecognized quality table, left as it is");
+        return;
+    };
+    // (One level alone may change: each is whole by itself.)
+    // SAFETY: as above; the bytes are compared.
+    match places.iter().try_for_each(|at| unsafe { larp_loader::patch(start + at, &HALF, &WHOLE) }) {
+        Ok(()) => tracing::info!("reflections: full detail at every quality level"),
+        Err(e) => tracing::warn!("reflections: full detail not set at every level: {e}"),
     }
 }
 
@@ -675,6 +828,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reflections_are_enlarged_only_where_the_running_tier_halves_them() {
+        const HALVED: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+        // The part of the title's data from the table to the running tier's number.
+        let mut data = vec![0u8; GI_TIER + 4 - GI_ROWS];
+        let base = (data.as_mut_ptr() as usize).wrapping_sub(GI_ROWS);
+        let traced = |data: &mut Vec<u8>, tier: i32| {
+            data[GI_TIER - GI_ROWS..].copy_from_slice(&tier.to_le_bytes());
+            // SAFETY: the rows and the tier lie in `data`.
+            unsafe { half_grid_traced(base) }
+        };
+        for row in 0..3 {
+            data[row * GI_ROW + HALF_GRID..][..12].copy_from_slice(&HALVED);
+        }
+        // The title's own table: all but Ultra.
+        assert_eq!([0, 1, 2, 3].map(|tier| traced(&mut data, tier)), [true, true, true, false]);
+        // Full-detail reflections: none.
+        (0..3).for_each(|row| data[row * GI_ROW + HALF_GRID..][..12].fill(0));
+        assert_eq!([0, 1, 2, 3].map(|tier| traced(&mut data, tier)), [false; 4]);
+        assert!(traced(&mut data, 4) && traced(&mut data, -1));
+    }
+
+    #[test]
     fn preset_log_name_covers_all_parsed_modes() {
         for raw in ["off", "crisp", "max", "raw", "rr", "auto"] {
             let mode = parse_mode(Some(raw));
@@ -791,6 +966,31 @@ mod tests {
     }
 
     #[test]
+    fn full_detail_changes_only_the_half_grids_below_the_finest() {
+        let mut table = [0xa5; 4 * GI_ROW];
+        assert_eq!(half_grids(&table), None, "not as it was");
+        let at = |level: usize| level * GI_ROW + HALF_GRID;
+        for level in 0..4 {
+            table[at(level)..at(level) + 12].copy_from_slice(if level < 3 { &HALF } else { &WHOLE });
+        }
+        assert_eq!(half_grids(&table), Some(vec![0x20, 0x120, 0x220]));
+        // They are those Max Ray Tracing changes, and none of the numbers of the experimental ray tracing.
+        assert_eq!([GI_ROWS + at(0), GI_ROWS + at(1), GI_ROWS + at(2)], [0x06B4_D780, 0x06B4_D880, 0x06B4_D980]);
+        assert!(Q3_CAPS.iter().all(|&cap| cap >= GI_ROWS + at(3) + HALF.len()));
+        assert_eq!(half_grids(&table[..3 * GI_ROW]), None);
+        for level in 0..4 {
+            let mut other = table;
+            other[at(level) + 4] ^= 1;
+            assert_eq!(half_grids(&other), None, "level {level}");
+        }
+        // Behind Max Ray Tracing there is nothing left to do.
+        table[at(1)..at(1) + 12].copy_from_slice(&WHOLE);
+        assert_eq!(half_grids(&table), Some(vec![0x20, 0x220]));
+        (0..3).for_each(|level| table[at(level)..at(level) + 12].copy_from_slice(&WHOLE));
+        assert_eq!(half_grids(&table), Some(vec![]));
+    }
+
+    #[test]
     fn gi_rows_are_the_gi_ultra_table() {
         assert_eq!(GI_ROWS, 0x06B4_D760);
         assert_eq!(GI_ROWS + 2 * GI_ROW, Q2);
@@ -853,6 +1053,114 @@ mod tests {
             assert_eq!(read::<i32>(base, Q3 + PROBE_ATLAS), 32);
             assert_eq!(read::<i32>(base, PROBE_CLAMP), 16);
         }
+    }
+
+    /// Two lists' slots and what is kept beside them.
+    #[derive(Default)]
+    struct Tiles([[TileSlots; 3]; 2], AtomicUsize);
+
+    impl Tiles {
+        fn lists(&self) -> TileLists<'_> {
+            self.0.each_ref().map(|[first, second, own]| (first, second, own))
+        }
+
+        /// First, second and own of the buffers, then of the views.
+        fn values(&self) -> [[[usize; 3]; 3]; 2] {
+            self.0.each_ref().map(|l| l.each_ref().map(|s| s.each_ref().map(|v| v.load(Relaxed))))
+        }
+
+        /// As the title does: each list from the object in its slot, or a new one; at the
+        /// screen's size the second list's slots get the first's.
+        fn title(&self, ultra: bool) {
+            for (first, second, _) in tiles(&self.lists()) {
+                let make = |slot: &AtomicUsize| {
+                    if slot.load(Relaxed) == 0 {
+                        slot.store(0x1000 + self.1.fetch_add(0x10, Relaxed), Relaxed);
+                    }
+                };
+                make(first);
+                if ultra {
+                    second.store(first.load(Relaxed), Relaxed);
+                } else {
+                    make(second);
+                }
+            }
+        }
+
+        fn setup(&self, ultra: bool) -> usize {
+            with_own_tiles(&self.lists(), || self.title(ultra))
+        }
+
+        fn separate(&self) -> bool {
+            tiles(&self.lists()).all(|(a, b, _)| a.load(Relaxed) != b.load(Relaxed) && b.load(Relaxed) != 0)
+        }
+    }
+
+    #[test]
+    fn without_the_fix_a_lower_level_keeps_the_shared_tiles() {
+        let t = Tiles::default();
+        for ultra in [false, true, false] {
+            t.title(ultra);
+        }
+        assert!(!t.separate());
+    }
+
+    #[test]
+    fn the_second_tile_list_has_its_own_objects_again_after_ultra() {
+        let t = Tiles::default();
+        assert_eq!(t.setup(false), 0);
+        let own = t.values();
+        assert!(t.separate());
+        for _ in 0..3 {
+            assert_eq!(t.setup(true), 0);
+            let ultra = t.values();
+            for (now, was) in ultra.iter().zip(&own) {
+                assert_eq!(*now, [was[0], was[0], was[1]]);
+            }
+            // Another reset at Ultra (a resize) loses nothing.
+            assert_eq!(t.setup(true), 6);
+            assert_eq!(t.values(), ultra);
+            assert_eq!(t.setup(false), 6);
+            assert_eq!(t.values(), own);
+        }
+        assert_eq!(t.1.load(Relaxed), 12 * 0x10, "no object was made twice");
+    }
+
+    #[test]
+    fn a_start_at_ultra_gets_a_second_tile_list_below_it() {
+        let t = Tiles::default();
+        assert_eq!(t.setup(true), 0);
+        assert_eq!(t.setup(false), 6);
+        assert!(t.separate());
+    }
+
+    #[test]
+    fn the_end_of_the_reflections_releases_each_tile_object_once() {
+        let t = Tiles::default();
+        t.setup(false);
+        let own = t.values();
+        t.setup(true);
+        assert_eq!(separate_tiles(&t.lists()), 6);
+        assert_eq!(t.values(), own);
+        assert_eq!(separate_tiles(&t.lists()), 0);
+        // With no object kept (a start at Ultra, or the switch off) the shared slots are cleared.
+        let t = Tiles::default();
+        t.title(true);
+        assert_eq!(separate_tiles(&t.lists()), 6);
+        assert!(t.values().iter().all(|[first, second, own]| !first.contains(&0) && *second == [0; 3] && *own == [0; 3]));
+    }
+
+    #[test]
+    fn the_tile_slots_lie_apart_and_the_first_list_is_b() {
+        let mut sets = [TILE_BUF_A, TILE_VIEW_A, TILE_BUF_B, TILE_VIEW_B];
+        sets.sort_unstable();
+        assert!(sets.iter().all(|at| at % 8 == 0));
+        assert!(sets.windows(2).all(|w| w[1] - w[0] >= TILE_KINDS * 8));
+        let mem = [const { AtomicUsize::new(0) }; 16];
+        let lists = unsafe { tile_lists(mem.as_ptr() as usize - TILE_BUF_A) };
+        mem[0].store(1, Relaxed);
+        mem[(TILE_VIEW_B - TILE_BUF_A) / 8].store(2, Relaxed);
+        assert_eq!((lists[0].1[0].load(Relaxed), lists[1].0[0].load(Relaxed)), (1, 2));
     }
 
     #[test]

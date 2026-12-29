@@ -94,8 +94,12 @@ impl Canvas {
     }
 
     fn words(&mut self, from: [f32; 2], to: [f32; 2], text: &str, height: f32, how: &How) {
-        let font = self.font((height.round() as i32).max(1), how.bold);
         let wide: Vec<u16> = text.encode_utf16().collect();
+        // Windows DrawTextW reads the first UTF-16 unit even when len is 0, and an empty Vec points nowhere.
+        if wide.is_empty() {
+            return;
+        }
+        let font = self.font((height.round() as i32).max(1), how.bold);
         let mut room = RECT { left: from[0].round() as i32, top: from[1].round() as i32, right: to[0].round() as i32, bottom: to[1].round() as i32 };
         let side = match how.side {
             Side::Left => DT_LEFT,
@@ -233,6 +237,19 @@ mod tests {
         assert_eq!(drawn(60..180, 32..48), 0);
         let (left, right) = (drawn(60..80, 50..60), drawn(160..180, 50..60));
         assert!(drawn(80..160, 50..60) > 50 && left == 0 && right == 0, "{left} {right}");
+    }
+
+    #[test]
+    fn a_text_of_no_letters_draws_nothing() {
+        let with = |how: Option<How>| {
+            let mut page = Page::wide(12.0);
+            page.more(4.0);
+            how.into_iter().for_each(|how| page.words([1.0, 1.0], [10.0, 2.0], "", how));
+            paint(&page, 10.0).unwrap().1
+        };
+        for how in [How::of(TEXT), How::of(TEXT).wrap()] {
+            assert_eq!(with(Some(how)), with(None));
+        }
     }
 
     #[test]

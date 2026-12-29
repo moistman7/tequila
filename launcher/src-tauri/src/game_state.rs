@@ -179,7 +179,11 @@ pub fn now_unix_secs() -> u64 {
 
 #[cfg(windows)]
 mod win {
-    use std::{ffi::c_void, sync::Mutex};
+    use std::{
+        ffi::c_void,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
 
     use super::{GameSnapshot, RegionTable, ScreenState, TravelMode};
 
@@ -671,6 +675,12 @@ mod win {
         }
     }
 
+    /// Whether a process that has run for `age` seconds is searched once more, `since` the last time in vain. The title's
+    /// image is loaded early or never.
+    pub(super) fn searched_again(age: u64, since: Duration) -> bool {
+        age < 10 * 60 || since >= Duration::from_secs(60)
+    }
+
     /// Where the title's image is in the game's process: it stays there as
     /// long as the process runs, and finding it lists all its modules.
     fn image_base(pid: u32, started_at: u64) -> Option<u64> {
@@ -681,7 +691,18 @@ mod win {
         {
             return Some(base);
         }
-        let base = find_image_base(pid)?;
+        static MISSED: Mutex<Option<(u32, u64, Instant)>> = Mutex::new(None);
+        let mut missed = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((of, since, at)) = *missed
+            && (of, since) == (pid, started_at)
+            && !searched_again(super::now_unix_secs().saturating_sub(started_at), at.elapsed())
+        {
+            return None;
+        }
+        let Some(base) = find_image_base(pid) else {
+            *missed = Some((pid, started_at, Instant::now()));
+            return None;
+        };
         *found = Some((pid, started_at, base));
         Some(base)
     }
@@ -800,6 +821,15 @@ pub fn sample(preferred_pid: Option<u32>, regions: Option<&RegionTable>) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_game_without_a_known_image_is_searched_seldom() {
+        use std::time::Duration;
+        assert!(win::searched_again(30, Duration::from_secs(5)));
+        assert!(!win::searched_again(3600, Duration::from_secs(5)));
+        assert!(win::searched_again(3600, Duration::from_secs(60)));
+    }
 
     #[test]
     fn region_matching_prefers_smallest_enclosing_zone() {

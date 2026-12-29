@@ -7,7 +7,7 @@ use std::ptr;
 
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET, DeleteDC, DeleteObject, FIXED, FW_BOLD,
-    FW_SEMIBOLD, GGI_MARK_NONEXISTING_GLYPHS, GGO_NATIVE, GGO_UNHINTED, GLYPHMETRICS,
+    GGI_MARK_NONEXISTING_GLYPHS, GGO_NATIVE, GGO_UNHINTED, GLYPHMETRICS,
     GetGlyphIndicesW, GetGlyphOutlineW, GetTextFaceW, HDC, HFONT, MAT2, SelectObject, TT_PRIM_LINE,
     TT_PRIM_QSPLINE,
 };
@@ -22,9 +22,6 @@ enum Face {
     /// Segoe UI in bold, for letters and arrows: heavy, like the letters of
     /// the title's own button pictures.
     Letters,
-    /// Segoe UI Semibold, for PlayStation L1/R1/L2/R2/L3/R3 labels: cleaner
-    /// and lighter than bold key caps.
-    PlayStation,
     /// Segoe UI Symbol, for the signs of Enter and Backspace, which the
     /// first face lacks.
     Signs,
@@ -37,15 +34,7 @@ impl Face {
     fn names(self) -> &'static [&'static str] {
         match self {
             Self::Letters => &["Segoe UI", "Tahoma"],
-            Self::PlayStation => &["Segoe UI Semibold", "Segoe UI", "Tahoma"],
             Self::Signs => &["Segoe UI Symbol", "DejaVu Sans", "MS Gothic"],
-        }
-    }
-
-    fn weight(self) -> u32 {
-        match self {
-            Self::PlayStation => FW_SEMIBOLD,
-            Self::Letters | Self::Signs => FW_BOLD,
         }
     }
 }
@@ -53,7 +42,6 @@ impl Face {
 /// The faces labels are drawn with, each opened when the host has it.
 pub(super) struct Fonts {
     letters: Option<Font>,
-    playstation: Option<Font>,
     signs: Option<Font>,
 }
 
@@ -61,7 +49,6 @@ impl Fonts {
     pub(super) fn open() -> Self {
         Self {
             letters: Font::open(Face::Letters),
-            playstation: Font::open(Face::PlayStation),
             signs: Font::open(Face::Signs),
         }
     }
@@ -70,13 +57,6 @@ impl Fonts {
     pub(super) fn glyph(&self, character: char) -> Option<Glyph> {
         let from = |font: &Option<Font>| font.as_ref()?.glyph(character);
         from(&self.letters).or_else(|| from(&self.signs))
-    }
-
-    /// The character's outline in the lighter PlayStation face, falling back
-    /// to [`Self::glyph`].
-    pub(super) fn playstation_glyph(&self, character: char) -> Option<Glyph> {
-        let from = |font: &Option<Font>| font.as_ref()?.glyph(character);
-        from(&self.playstation).or_else(|| self.glyph(character))
     }
 }
 /// The size outlines are taken at.
@@ -99,7 +79,7 @@ impl Font {
     /// GDI then draws with a face of its own choosing.
     fn open(face: Face) -> Option<Self> {
         let names = face.names();
-        let weight = face.weight();
+        let weight = FW_BOLD;
         names
             .iter()
             .find_map(|name| Self::open_named(name, weight).filter(|font| font.is_named(name)))
@@ -316,25 +296,6 @@ mod tests {
             assert!(!glyph.contours.is_empty(), "{character}");
             // Ems, not the font's design units: the outline stays within
             // the pen's advance and about an em of height.
-            for contour in &glyph.contours {
-                for [x, y] in contour.points() {
-                    assert!((-0.1..=advance + 0.1).contains(&x), "{character} x {x}");
-                    assert!((-0.4..=1.2).contains(&y), "{character} y {y}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_host_font_outlines_playstation_labels_within_their_advance() {
-        let fonts = Fonts::open();
-        for character in "LR123".chars() {
-            let glyph = fonts
-                .playstation_glyph(character)
-                .unwrap_or_else(|| panic!("{character}"));
-            let advance = glyph.advance_ems;
-            assert!(advance > 0.1 && advance < 1.5, "{character} {advance}");
-            assert!(!glyph.contours.is_empty(), "{character}");
             for contour in &glyph.contours {
                 for [x, y] in contour.points() {
                     assert!((-0.1..=advance + 0.1).contains(&x), "{character} x {x}");

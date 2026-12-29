@@ -88,6 +88,9 @@ pub(super) struct Ahead {
     views: Mutex<VecDeque<(u64, Arc<View>)>>,
     /// Only misses compete here. A prefetch hint is expendable, the actual read is not.
     mapping: Mutex<()>,
+    /// At most one speculative Windows call per file. Other readers go
+    /// straight to their requested bytes, even on a hit in the view cache.
+    hint: Mutex<()>,
     section: OnceLock<Option<Section>>,
 }
 
@@ -108,6 +111,12 @@ fn stretches(size: u64, at: u64, bytes: u64) -> impl Iterator<Item = (u64, u64, 
 impl Ahead {
     /// Has Windows read these bytes of the file, which has so many, and does not wait.
     pub(super) fn ask(&self, file: HANDLE, size: u64, at: u64, bytes: u64) {
+        let _hint = if super::reads::dstorage_opt() {
+            let Ok(guard) = self.hint.try_lock() else { return };
+            Some(guard)
+        } else {
+            None
+        };
         let mut there = [None, None];
         let mut ranges = [WIN32_MEMORY_RANGE_ENTRY::default(); 2];
         let mut n = 0;
@@ -196,6 +205,22 @@ mod tests {
         assert_eq!(of(1 << 30, 0, 5 * MOST), [(0, 0, MOST)]);
         assert!(of(100, 50, 51).is_empty() && of(100, 50, 0).is_empty() && of(100, u64::MAX, 2).is_empty());
         assert_eq!(of(u64::MAX, u64::MAX - 1, 1), [(u64::MAX - SPAN + 1, u64::MAX - 1, 1)]);
+    }
+
+    #[test]
+    fn a_busy_hint_does_not_queue_another_mapping() {
+        if !super::super::reads::dstorage_opt() {
+            return;
+        }
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let size = file.metadata().unwrap().len();
+        let ahead = Ahead::default();
+        let busy = ahead.hint.lock().unwrap();
+        ahead.ask(file.as_raw_handle(), size, 0, 4096);
+        assert!(ahead.section.get().is_none());
+        drop(busy);
+        ahead.ask(file.as_raw_handle(), size, 0, 4096);
+        assert!(ahead.known(0).is_some());
     }
 
     #[test]

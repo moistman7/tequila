@@ -1428,6 +1428,35 @@ mod tests {
     }
 
     #[test]
+    fn story_blobs_are_independent_and_survive_a_title_only_update() {
+        let folder = Folder::new();
+        let slot = handle_of(&folder.0, "SARC0000");
+        let read = |key: &str| {
+            let key = c_string(key);
+            let mut out = [0u8; 256];
+            let mut count = 1;
+            let result = read_parts(slot, &key.as_ptr(), &mut count, out.len(), out.as_mut_ptr());
+            if result != S_OK {
+                return Err(result);
+            }
+            assert_eq!(count, 1);
+            // SAFETY: the successful call wrote one record into this buffer.
+            unsafe {
+                let record = out.as_ptr().cast::<PartRead>().read_unaligned();
+                Ok(std::slice::from_raw_parts(record.data as *const u8, record.bytes as usize).to_vec())
+            }
+        };
+        assert_eq!(save(slot, &[("Save Game Data", b"first")]), S_OK);
+        assert_eq!(read("SampleA"), Err(HRESULT(0x8083_0008u32 as i32)));
+        assert_eq!(save(slot, &[("Save Game Data", b"next"), ("SampleA", b"one"), ("SampleB", b"two")]), S_OK);
+        assert_eq!(save(slot, &[("Save Game Data", b"last")]), S_OK);
+        assert_eq!(read("Save Game Data").unwrap(), b"last");
+        assert_eq!(read("SampleA").unwrap(), b"one");
+        assert_eq!(read("SampleB").unwrap(), b"two");
+        close_slot(slot);
+    }
+
+    #[test]
     fn as_the_game_saves_and_loads() {
         let folder = Folder::new();
         let store = give(Store { root: folder.0.clone() }) as *const Store;

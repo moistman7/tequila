@@ -90,7 +90,7 @@ impl Convolver {
     }
 
     /// The echo of all blocks so far for the time of the block `sound`; from the first sample to the last its strength goes from the first of `gains` to
-    /// the second.
+    /// the second. (At a strength of nothing only the sound is kept, for the echoes to come: the sum is nearly all of the work.)
     #[target_feature(enable = "avx2,fma")]
     pub fn block(&mut self, sound: &[f32; BLOCK], gains: [f32; 2]) -> &[f32; BLOCK] {
         let Convolver { response, filled, spectra, heard, newest, pairs, parts } = self;
@@ -116,6 +116,10 @@ impl Convolver {
                     tile.imaginary.copy_from_slice(&parts[1][at * TILE..][..TILE]);
                 }
             }
+        }
+        if gains == [0.0; 2] && crate::choice::optimized() {
+            spare[1].fill(0.0);
+            return spare[1].first_chunk().expect("a block is half the points");
         }
         pairs.clear();
         pairs.extend((*newest..count).chain(0..*newest).enumerate().filter(|&(part, at)| heard[at] && filled[part] != 0).map(|(part, at)| [at, part]));
@@ -393,6 +397,29 @@ mod tests {
         convolver.begin(&parts);
         let wanted: Vec<f32> = sound.iter().enumerate().map(|(at, x)| x * (0.25 + 0.5 * at as f32 / BLOCK as f32)).collect();
         close(&echo(&mut convolver, &sound, [0.25, 0.75]), &wanted, 1e-5);
+    }
+
+    /// The echo turned all the way down, and up again in the middle of a sound.
+    #[test]
+    fn a_mute_block_is_silent_and_is_still_in_the_echoes_after_it() {
+        let mut dice = Dice(12);
+        let parts = spectra(&(0..3 * BLOCK).map(|_| noise(&mut dice)).collect::<Vec<_>>());
+        let sound = sound(&mut dice, 10);
+        let (mut heard, mut muted) = (Convolver::default(), Convolver::default());
+        heard.begin(&parts);
+        muted.begin(&parts);
+        for (at, block) in sound.chunks_exact(BLOCK).enumerate() {
+            let mute = (2..6).contains(&at);
+            let whole = echo(&mut heard, block, [1.0; 2]);
+            let ours = echo(&mut muted, block, if mute { [0.0; 2] } else { [1.0; 2] });
+            if mute {
+                assert!(ours.iter().all(|&x| x == 0.0) && whole.iter().any(|&x| x != 0.0), "block {at}");
+            } else {
+                assert!(ours.iter().zip(&whole).all(|(a, b)| a.to_bits() == b.to_bits()), "block {at}");
+            }
+        }
+        // Coming from nothing or going there it is no mute block.
+        assert!(echo(&mut muted, &sound[..BLOCK], [0.0, 1.0]).iter().any(|&x| x != 0.0));
     }
 
     #[test]

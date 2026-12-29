@@ -96,6 +96,17 @@ impl Measure {
     }
 }
 
+/// The usual "1% low" and "0.1% low": what the slowest hundredth and thousandth of the frames took on average, in milliseconds.
+fn lows(times: &[f32]) -> Option<[f32; 2]> {
+    let mut sorted: Vec<f32> = times.iter().copied().filter(|t| t.is_finite() && *t > 0.0).collect();
+    if sorted.len() < 100 {
+        return None;
+    }
+    sorted.sort_unstable_by(|a, b| b.total_cmp(a));
+    let mean = |n: usize| sorted[..n].iter().sum::<f32>() / n as f32;
+    Some([mean(sorted.len().div_ceil(100)), mean(sorted.len().div_ceil(1000))])
+}
+
 /// A run: what was measured of the first values together, of each other one in the place of its first, and of what was picked.
 pub(super) struct Bench {
     goal: usize,
@@ -152,15 +163,25 @@ impl Bench {
         Step::Go(Stop { name: format!("stop{}", at + 1), x, y, z: Height::Air(Some(20.0)), heading: Some(heading) })
     }
 
+    /// The time of day of every measure. (It goes on, and the light and the streets change with it.)
+    const NOON: Step = Step::Clock(12, 0);
+
+    /// Measures what was set just before, once it has settled. What it asked for while it did is waited for too.
+    fn measure(name: String, ms: u128) -> [Step; 4] {
+        [Step::Ready(30_000), Step::Wait(SETTLES), Step::Ready(30_000), Step::Measure(name, ms)]
+    }
+
     /// The steps up to where it is decided.
     pub(super) fn steps(&self) -> Vec<Step> {
-        let mut steps = vec![Step::Clock(12, 0), Step::Weather("am_sunny".into())];
+        let mut steps = vec![Self::NOON, Step::Weather("am_sunny".into())];
         steps.extend(self.fixed.iter().map(|&(key, value)| Step::Set(key.into(), value.into())));
         for at in 0..STOPS.len() {
-            steps.extend([Self::go(at), Step::Ready(120_000)]);
+            // (The first values are measured first: the place is not to be still coming in then.)
+            steps.extend([Self::go(at), Step::Ready(120_000), Step::Wait(SETTLES)]);
             for (i, &(which, _)) in self.times.iter().enumerate() {
+                steps.push(Self::NOON);
                 steps.extend(self.sets(&self.with(which)));
-                steps.extend([Step::Ready(30_000), Step::Wait(SETTLES), Step::Measure(i.to_string(), MEASURES)]);
+                steps.extend(Self::measure(i.to_string(), MEASURES));
             }
         }
         steps.push(Step::Decide);
@@ -249,29 +270,45 @@ impl Bench {
         let picks = self.choose();
         let mut steps: Vec<_> = self.sets(&picks).collect();
         for at in 0..STOPS.len() {
-            steps.extend([Self::go(at), Step::Ready(60_000), Step::Wait(SETTLES), Step::Measure("check".into(), CHECKS)]);
+            steps.extend([Self::go(at), Step::Ready(60_000), Self::NOON]);
+            steps.extend(Self::measure("check".into(), CHECKS));
         }
         steps.push(Step::Decide);
         self.picks = Some(picks);
         Ok(steps)
     }
 
-    fn write(&self) -> Result<(), String> {
+    /// The lines of `benchmark.txt`. The menu reads those of [`Measure`]s word by word (`f1/bench_run.rs`) and passes over others with a `#`.
+    fn text(&self) -> Result<(String, Measure), String> {
         let picks = self.picks.as_deref().unwrap_or_default();
         let checked = Measure::of(&self.checks).ok_or("the benchmark has too few frames of what it picked")?;
         let reached = if checked.passes(self.goal) { "reached" } else { "not reached" };
         let says = |m: Measure| format!("{:.1} fps, 99 of 100 frames within {:.1} ms, the longest {:.1} ms", m.fps, m.p99, m.worst);
+        let slow = |name: &str, times: &[f32]| {
+            lows(times).map_or(String::new(), |[one, tenth]| {
+                format!("# lows, {name}: 1% {:.1} fps ({one:.1} ms), 0.1% {:.1} fps ({tenth:.1} ms), of {} frames\n", 1000.0 / one, 1000.0 / tenth, times.len())
+            })
+        };
         let mut text = format!("# {}: {reached}\n# picked: {}\n", GOALS[self.goal], says(checked));
-        for &(which, _) in &self.times {
+        text += &slow("picked", &self.checks);
+        for (which, times) in &self.times {
+            let which = *which;
             let name = match which {
                 (0, 0) => "the best picture".into(),
                 (i, v) => self.tuned[i].values[v].iter().map(|(key, value)| format!("{key} = {value}")).collect::<Vec<_>>().join(", "),
             };
             text += &format!("# {name}: {}\n", self.measured(which).map_or("too few frames".into(), says));
+            text += &slow(&name, times);
         }
         for (key, value) in self.values(picks) {
             text += &format!("{key} = {value}\n");
         }
+        Ok((text, checked))
+    }
+
+    fn write(&self) -> Result<(), String> {
+        let (text, checked) = self.text()?;
+        let reached = if checked.passes(self.goal) { "reached" } else { "not reached" };
         text.lines().for_each(|line| tracing::info!("benchmark: {line}"));
         std::fs::write(&self.file, &text).map_err(|e| format!("{}: {e}", self.file.display()))?;
         crate::panels::notice("Benchmark", format!("{} {reached}: {:.0} fps", GOALS[self.goal], checked.fps));
@@ -454,6 +491,49 @@ mod tests {
         assert!(Bench::new(0, PathBuf::new(), |_| true).decide().is_err(), "nothing was measured");
         // What cannot be changed here is left out.
         assert_eq!(Bench::new(0, PathBuf::new(), |key| key == "draw_scale").times.len(), 3);
+    }
+
+    #[test]
+    fn every_measure_is_at_noon_and_begins_with_nothing_left_to_make() {
+        let mut b = bench(0, |_| 30.0);
+        for steps in [b.steps(), b.decide().unwrap()] {
+            let mut from = 0;
+            for at in (0..steps.len()).filter(|&i| matches!(steps[i], Step::Measure(..))) {
+                assert!(steps[from..at].contains(&Step::Clock(12, 0)));
+                assert!(steps[from..at].contains(&Step::Wait(SETTLES)));
+                assert!(matches!(steps[at - 1], Step::Ready(_)));
+                from = at + 1;
+            }
+        }
+    }
+
+    #[test]
+    fn the_lows_are_means_of_the_slowest_frames() {
+        assert_eq!(lows(&[10.0; 99]), None);
+        let mut times = vec![10.0; 2000];
+        times[..20].fill(30.0);
+        times[500] = 100.0;
+        times[7] = 60.0;
+        times[8] = f32::NAN;
+        // (1999 are left: twenty of them, and two.)
+        assert_eq!(lows(&times), Some([(100.0 + 60.0 + 18.0 * 30.0) / 20.0, 80.0]));
+    }
+
+    #[test]
+    fn the_results_keep_their_lines_and_get_the_lows_beside_them() {
+        let mut b = bench(0, |_| 25.0);
+        b.decide().unwrap();
+        b.takes("check", vec![20.0; 200]);
+        let text = b.text().unwrap().0;
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines[..3], [
+            "# Stable 30: reached",
+            "# picked: 50.0 fps, 99 of 100 frames within 20.0 ms, the longest 20.0 ms",
+            "# lows, picked: 1% 50.0 fps (20.0 ms), 0.1% 50.0 fps (20.0 ms), of 200 frames",
+        ]);
+        assert!(lines.contains(&"# the best picture: 40.0 fps, 99 of 100 frames within 25.0 ms, the longest 25.0 ms"));
+        assert!(lines.contains(&"# lows, draw_scale = 80%: 1% 40.0 fps (25.0 ms), 0.1% 40.0 fps (25.0 ms), of 200 frames"));
+        assert!(lines.iter().filter(|line| !line.starts_with('#')).all(|line| line.contains(" = ")));
     }
 
     #[test]

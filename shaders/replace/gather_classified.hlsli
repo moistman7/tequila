@@ -878,7 +878,18 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
             }
             float3 cs = float3(S[33].w + row3(S[33].xyz, pc), S[34].w + row3(S[34].xyz, pc), S[35].w + row3(S[35].xyz, pc));
             float csEdge = max(abs(mad(cs.x, 2.0f, -1.0f)), abs(mad(cs.y, 2.0f, -1.0f)));
-            float3 cover = cloudShadow.SampleLevel(sLinear, cs.xy, 1.0f).xyz;
+            // Guard the sample as the title's shader does: skips out-of-bounds fetches and avoids
+            // NVIDIA Blackwell miscompiling the unconditional fetch + select into direct = M[68].y.
+            float3 cover = 0.0f.xxx;
+            [branch] if (csEdge <= 1.0f)
+            {
+                cover = cloudShadow.SampleLevel(sLinear, cs.xy, 1.0f).xyz;
+                csEdge = saturate(10.0f * (csEdge - 0.9f));
+            }
+            else
+            {
+                csEdge = 1.0f;
+            }
 #if !GATHER_CLOUDS
             float fromCam = sqrt(dot3(pc, pc));
 #endif
@@ -904,8 +915,6 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
             }
 
             // ---- the light at the point
-            cover = csEdge <= 1.0f ? cover : 0.0f.xxx;
-            csEdge = csEdge <= 1.0f ? saturate(10.0f * (csEdge - 0.9f)) : 1.0f;
             float shade = M[68].y + exp2(-1.442695f * min(cover.z, max(0.0f, mad(cover.y, cs.z, -cover.x))));
             float open = saturate(shade);
             float direct = mad(M[68].z - open, csEdge, open);

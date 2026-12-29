@@ -19,9 +19,10 @@
 //! * `LARP_NATIVE_STREAMLINE=0`: there is nothing of this.
 //! * `LARP_SL_ON_DEMAND=1`: the window's buffers are Streamline's only while DLSS's pictures are asked for ([`takes_window`]).
 //! * `LARP_SL_VALID_UNTIL_PRESENT=0`: have Streamline copy the textures when tagged.
-//! * `LARP_SL_BUFFERS`: how many those are, 2 (without it) to 8.
+//! * `LARP_SL_BUFFERS`: how many those are, 2 to 8 (without it 2 on an RTX 50 and 3 on all others: [`buffers_for`]).
 //! * `LARP_SL_REFLEX_MARKERS_OPT=1`: the driver goes by the markers too while nothing is generated.
 //! * `LARP_PC_FG_SAFE_RESUME=0`: use the old delay after an interruption. Failed constants or tags always disable generation.
+//! * `LARP_PC_SL_PRESENT_OPT=0`: a single long frame turns DLSS's pictures off for three presents, as any other interruption does.
 //! * `LARP_FG_ONLY_GENERATED=1`: the engine's own pictures are not shown, to look at the others.
 //! Dynamic Streamline lookup (LARP_PC_STREAMLINE_IAT=0 for direct lookup) adapted from Ememas07/tequila (GPL-3.0-or-later).
 use std::collections::VecDeque;
@@ -31,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COMMON, ID3D12Device, ID3D12GraphicsCommandList7, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COMMON, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList7, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
 use windows::core::Interface;
 
@@ -65,6 +66,8 @@ const fn dlssg_result_ok(result: i32) -> bool {
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
+/// Streamline 2.14.16, sl::kBufferTypeUIAlpha.
+const BUFFER_UI_ALPHA: u32 = 69;
 /// `kBufferTypeBidirectionalDistortionField`.
 const BUFFER_DISTORTION: u32 = 50;
 /// The window's own: only which part of it the picture has.
@@ -455,6 +458,12 @@ pub(super) fn safe_resume() -> bool {
     *ON.get_or_init(|| says("LARP_PC_FG_SAFE_RESUME"))
 }
 
+/// A single long frame of a world that goes on leaves DLSS's pictures on: it is only told that nothing comes before it.
+pub(super) fn rides_stalls() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_SL_PRESENT_OPT"))
+}
+
 /// The first complete frames, once per process even if the swap chain is recreated.
 pub(super) fn settled(front: bool) -> bool {
     static START: Mutex<Calm> = Mutex::new(Calm { first: None, last: None, since: None, over: false });
@@ -477,9 +486,11 @@ pub(super) fn settled(front: bool) -> bool {
     true
 }
 
-/// Only the thread presenting the window counts these. No disk or lock access after the two milestones. It is left behind such a present if it
+/// Only the thread presenting the window counts these. It is left behind such a present if it
 /// [stands still](stands_still) too often.
 pub(super) fn presented(generated: bool) {
+    GIVEN.lock().unwrap_or_else(PoisonError::into_inner).sent = false;
+    INPUTS.lock().unwrap_or_else(PoisonError::into_inner).presented();
     static PRESENTS: AtomicU32 = AtomicU32::new(0);
     static WITH: AtomicU32 = AtomicU32::new(0);
     let enough = |count: &AtomicU32| count.load(Relaxed) < ENOUGH && count.fetch_add(1, Relaxed) + 1 == ENOUGH;
@@ -615,13 +626,30 @@ pub(super) fn has_window() -> bool {
 
 /// Said by the screen when they are made, or go.
 pub(super) fn window_is(its: bool) {
+    if !its {
+        *GIVEN.lock().unwrap_or_else(PoisonError::into_inner) = Options::default();
+        // The presenting queue has been settled before the proxy is dropped.
+        *INPUTS.lock().unwrap_or_else(PoisonError::into_inner) = Tagged::default();
+    }
     WINDOW.store(its, Relaxed);
 }
 
-/// How many buffers a window of its own has. With two an RTX 50's flip metering engages.
+/// How many buffers a window of its own has.
 pub(super) fn buffers() -> u32 {
     static COUNT: OnceLock<u32> = OnceLock::new();
-    *COUNT.get_or_init(|| std::env::var("LARP_SL_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(2).clamp(2, 8))
+    *COUNT.get_or_init(|| buffers_for(std::env::var("LARP_SL_BUFFERS").ok().as_deref(), super::figures::card_name().as_deref()))
+}
+
+/// With two an RTX 50's flip metering engages. Every other card has three: with two Streamline still reads the one it has got from us two frames ago, to
+/// make pictures of it, when it gives it to us again, and no queue waits for that. Rare with one picture to a frame; with three, as an unlocker makes
+/// them, the debug layer hears of it several times a second (`screen_menu_tests.rs`). What is drawn into a texture that is read, from a layout it does not
+/// have, is nobody's to foretell, up to a card that hangs.
+fn buffers_for(said: Option<&str>, card: Option<&str>) -> u32 {
+    let meters = card.is_some_and(|name| {
+        let name = name.to_ascii_uppercase();
+        name.contains("GEFORCE RTX 50") || name.contains("BLACKWELL")
+    });
+    said.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(if meters { 2 } else { 3 }).clamp(2, 8)
 }
 
 /// See [`SHOW_ONLY_GENERATED`].
@@ -682,6 +710,8 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     match kind {
         2 => tracing::error!("Streamline: {text}"),
         1 => tracing::warn!("Streamline: {text}"),
+        // (Whether the driver spaces the pictures itself. That it does not is a warning already.)
+        _ if text.contains("flipMetering.cpp") => tracing::info!("Streamline: {text}"),
         _ => tracing::debug!("Streamline: {text}"),
     }
 }
@@ -1150,6 +1180,7 @@ pub(super) struct Tags<'a> {
     pub(super) vectors: Tag<'a>,
     /// The picture as the window shows it, but without what lies over it.
     pub(super) hudless: Option<Tag<'a>>,
+    pub(super) ui_alpha: Option<Tag<'a>>,
     /// How the picture was turned after it was drawn ([`super::warp`]).
     pub(super) distortion: Option<Tag<'a>>,
     /// The picture's extent, including when it fills the back buffer.
@@ -1158,28 +1189,70 @@ pub(super) struct Tags<'a> {
 
 impl Tags<'_> {
     fn fit(&self) -> bool {
-        self.depth.fits() && self.vectors.fits() && self.hudless.as_ref().is_none_or(Tag::fits) && self.distortion.as_ref().is_none_or(Tag::fits)
+        self.depth.fits()
+            && self.vectors.fits()
+            && self.hudless.as_ref().is_none_or(Tag::fits)
+            && self.ui_alpha.as_ref().is_none_or(|t| t.fits() && self.hudless.is_some_and(|s| t.extent == s.extent))
+            && self.distortion.as_ref().is_none_or(Tag::fits)
+            && self.window.is_none_or(|window| {
+                extent_fits(u32::MAX.into(), u32::MAX, window) && self.hudless.is_none_or(|tag| tag.extent == window)
+            })
+    }
+}
+
+// Air signals its list fence *before* Present. The default D3D12 queue mode
+// orders subsequent GPU writes, but the CPU can retire a flight and release
+// its last references while the plugin is still reading those inputs.
+type Textures = [Option<ID3D12Resource>; 5];
+
+#[derive(Default)]
+struct Tagged {
+    current: Option<Textures>,
+    pending: VecDeque<(ID3D12Fence, u64, Textures)>,
+}
+
+static INPUTS: Mutex<Tagged> = Mutex::new(Tagged { current: None, pending: VecDeque::new() });
+
+impl Tagged {
+    fn consumed_at(&mut self, fence: &ID3D12Fence, value: u64) {
+        if let Some(textures) = self.current.take() {
+            self.pending.push_back((fence.clone(), value, textures));
+        }
+    }
+
+    fn presented(&mut self) {
+        // Untaken tags belong to an off/warmup present. Never carry them to
+        // the next state query. Poll only, never stall the presenting thread.
+        self.current = None;
+        while self.pending.front().is_some_and(|(fence, value, _)| {
+            // SAFETY: the flight retains its own reference to the SDK fence.
+            unsafe { fence.GetCompletedValue() >= *value }
+        }) {
+            self.pending.pop_front();
+        }
     }
 }
 
 /// Tells it what frame `frame`'s pictures are made of. Never send a partial set of the requested tags.
+/// Returns None on failure, or whether UI coverage was included for this frame.
 ///
 /// # Safety
 /// `list` is open and submitted on the presenting queue. The textures stay alive, unmodified and in COMMON through the present.
-pub(super) unsafe fn tag(frame: u64, list: &ID3D12GraphicsCommandList7, of: &Tags) -> bool {
-    let Some((api, token)) = api().and_then(|api| Some((api, token(api, frame)?))) else { return false };
+pub(super) unsafe fn tag(frame: u64, list: &ID3D12GraphicsCommandList7, of: &Tags) -> Option<bool> {
+    let (api, token) = api().and_then(|api| Some((api, token(api, frame)?)))?;
     if !of.fit() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("Streamline: a tag does not fit its texture (depth {:?}, motion {:?}, HUD-less {:?}, distortion {:?})",
                 of.depth.extent, of.vectors.extent, of.hudless.map(|t| t.extent), of.distortion.map(|t| t.extent));
         }
-        return false;
+        return None;
     }
     let mut resources: Vec<(Resource, u32, Extent)> = [
         (Some(of.depth), BUFFER_DEPTH),
         (Some(of.vectors), BUFFER_MOTION_VECTORS),
         (of.hudless, BUFFER_HUDLESS),
+        (of.ui_alpha, BUFFER_UI_ALPHA),
         (of.distortion, BUFFER_DISTORTION),
     ]
     .into_iter()
@@ -1199,18 +1272,71 @@ pub(super) unsafe fn tag(frame: u64, list: &ID3D12GraphicsCommandList7, of: &Tag
     let viewport = viewport();
     // SAFETY: filled structures that live for the call; the caller's list.
     let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list.as_raw()) };
+    if result == RESULT_OK && lifecycle == VALID_UNTIL_PRESENT {
+        let keep = [Some(of.depth), Some(of.vectors), of.hudless, of.ui_alpha, of.distortion].map(|tag| tag.map(|t| t.texture.clone()));
+        INPUTS.lock().unwrap_or_else(PoisonError::into_inner).current = Some(keep);
+    }
     said("slSetTagForFrame", result);
-    result == RESULT_OK
+    if result != RESULT_OK && of.ui_alpha.is_some() {
+        skip_coverage("slSetTagForFrame failed with a UI mask");
+    }
+    (result == RESULT_OK).then_some(of.ui_alpha.is_some())
 }
 
 // ---- DLSS's pictures ------------------------------------------------------------------------------------------------------------------------
 
-/// What it was told last ([`options_key`]; 0: nothing that still counts).
-static GIVEN: AtomicU32 = AtomicU32::new(0);
+// UI recomposition is opt-in on Native Streamline. A runtime that rejects it can still use ordinary DLSS-G.
+static UI_REJECTED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn wants_coverage() -> bool {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| super::screen::on("LARP_FG_UI_ALPHA")) && !UI_REJECTED.load(Relaxed)
+}
+
+pub(super) fn skip_coverage(why: &str) {
+    if !UI_REJECTED.swap(true, Relaxed) {
+        tracing::warn!("Streamline: disabling UI recomposition for this session: {why}");
+    }
+}
+
+/// A refused call also consumes the SDK's one options update for this present.
+/// The fallback off call, resize and recovery all share this gate.
+#[derive(Default)]
+struct Options {
+    accepted: u32,
+    sent: bool,
+    retry: Option<u32>,
+}
+
+static GIVEN: Mutex<Options> = Mutex::new(Options { accepted: 0, sent: false, retry: None });
+
+impl Options {
+    fn apply(&mut self, on: bool, requested: u32, recompose: bool, send: impl FnOnce(u32, bool) -> bool) -> Option<u32> {
+        let count = if on { requested.min(self.retry.unwrap_or(MOST)) } else { requested };
+        let key = options_key(on, count, recompose);
+        if self.accepted != key {
+            if self.sent {
+                return None;
+            }
+            self.sent = true;
+            if !send(count, recompose) {
+                if on && !recompose {
+                    self.retry = (count > 1).then_some(count - 1);
+                }
+                return None;
+            }
+            self.accepted = key;
+        }
+        if on {
+            self.retry = None;
+        }
+        Some(count)
+    }
+}
 
 /// (Off is off, for however many it would be.)
-const fn options_key(on: bool, count: u32) -> u32 {
-    if on { 1 + count } else { 1 }
+const fn options_key(on: bool, count: u32, recompose: bool) -> u32 {
+    if on { (count << 1) | recompose as u32 } else { 1 }
 }
 
 /// It refused more than so many pictures to a frame (0: it did not).
@@ -1247,17 +1373,16 @@ fn most_of(offered: u32, said: u32, refused_above: Option<u32>) -> u32 {
 /// comes back without a halt. It is told only what is new. How many it makes: fewer if it refuses so many. None: it refuses them all.
 ///
 /// Only the thread that presents may call this.
-pub(super) fn dlssg(on: bool, count: u32) -> Option<u32> {
-    options(api()?, on, count)
+pub(super) fn dlssg(on: bool, count: u32, recompose: bool) -> Option<u32> {
+    options(api()?, on, count, recompose)
 }
 
-fn options(api: &Api, on: bool, count: u32) -> Option<u32> {
+fn options(api: &Api, on: bool, count: u32, recompose: bool) -> Option<u32> {
     let first = if on { count.max(1).min(stepped_down_max().unwrap_or(MOST)) } else { count.clamp(1, MOST) };
-    if GIVEN.load(Relaxed) == options_key(on, first) {
-        return Some(first);
-    }
+    let apart = on && recompose && wants_coverage();
     let viewport = viewport();
-    for count in (1..=first).rev() {
+    let mut given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let count = given.apply(on, first, apart, |count, apart| {
         let options = DlssgOptions {
             base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
             mode: on.into(),
@@ -1277,36 +1402,42 @@ fn options(api: &Api, on: bool, count: u32) -> Option<u32> {
             ui_buffer_format: 0,
             on_error_callback: std::ptr::null(),
             reserved15: 2,
-            queue_parallelism_mode: 0,
-            enable_user_interface_recomposition: 0,
+            queue_parallelism_mode: 0, // eBlockPresentingClientQueue orders the next frame's writes
+            enable_user_interface_recomposition: u8::from(apart),
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: filled structures that live for the call.
         let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
         if dlssg_result_ok(result) {
-            if count < first {
-                STEPPED_DOWN_MAX.store(count, Relaxed);
-                tracing::info!("Streamline: DLSS makes {count} pictures to a frame here at the most; {first} were asked for");
+            if apart {
+                static REPORTED: AtomicBool = AtomicBool::new(false);
+                if !REPORTED.swap(true, Relaxed) {
+                    tracing::info!("Streamline: UI recomposition enabled with an R8 mask at {}x", count + 1);
+                }
             }
-            GIVEN.store(options_key(on, count), Relaxed);
             tracing::debug!("Streamline: DLSS's pictures {}, {count} to a frame ({result})", if on { "on" } else { "off" });
-            return Some(count);
-        }
-        if !on || count == 1 {
+            true
+        } else {
+            if apart {
+                // UI quality is optional. Disable it so the next present retries the same multiplier without it.
+                skip_coverage(&format!("slDLSSGSetOptions returned {result}"));
+            }
             said("slDLSSGSetOptions", result);
-            break;
+            false
         }
+    })?;
+    if count < first {
+        STEPPED_DOWN_MAX.store(count, Relaxed);
+        tracing::info!("Streamline: DLSS makes {count} pictures to a frame here at the most; {first} were asked for");
     }
-    None
+    Some(count)
 }
 
 /// Turns DLSS's pictures off with the next present whatever it was told before, for [`dlssg`] to turn them on again with the one after that: they come
 /// back after the window was behind another, or when they do not come any more. (Twice for one present it is not to be told.) How many there will be;
 /// none: it refuses.
 pub(super) fn dlssg_rearm(count: u32) -> Option<u32> {
-    // (If it refuses, the next present tells it anew.)
-    GIVEN.store(0, Relaxed);
-    dlssg(false, 1)?;
+    dlssg(false, 1, false)?;
     Some(count.max(1).min(stepped_down_max().unwrap_or(MOST)))
 }
 
@@ -1314,7 +1445,7 @@ pub(super) fn dlssg_rearm(count: u32) -> Option<u32> {
 /// and nothing else: what it hears twice for one it warns of.
 pub(super) fn resizing() {
     if let Some(api) = set_up() {
-        options(api, false, 1);
+        options(api, false, 1, false);
     }
 }
 
@@ -1324,7 +1455,7 @@ pub(super) fn free() {
     let viewport = viewport();
     // SAFETY: a filled structure that lives for the call; the card is through with all of it, says the caller.
     let result = unsafe { (api.free_resources)(FEATURE_DLSS_G, &viewport) };
-    GIVEN.store(0, Relaxed);
+    // Freeing allocations does not advance Present or change the off mode.
     // (Where it has nothing it says that something is wrong with what it was asked.)
     tracing::debug!("Streamline: what DLSS's pictures needed is given back ({result})");
 }
@@ -1368,6 +1499,11 @@ pub(super) fn dlssg_state() -> Option<(u32, u32, u32)> {
         if !SAID.swap(true, Relaxed) {
             tracing::info!("Streamline: the card has little memory left (slDLSSGGetState: {result}); DLSS's pictures go on");
         }
+    }
+    // SAFETY: a successful D3D12 state query lends us an ID3D12Fence.
+    // Take our reference here, on the Present thread, before the next call.
+    if let Some(fence) = unsafe { ID3D12Fence::from_raw_borrowed(&state.inputs_processing_completion_fence) } {
+        INPUTS.lock().unwrap_or_else(PoisonError::into_inner).consumed_at(fence, state.last_present_inputs_processing_completion_fence_value);
     }
     let vsync = if state.is_vsync_support_available != 0 { 2 } else { 1 };
     if VSYNC.swap(vsync, Relaxed) != vsync {
@@ -1697,14 +1833,18 @@ mod tests {
         let resource = texture(&gpu.device, &plain([64, 32], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE)).unwrap();
         let good = Tag { texture: &resource, extent: Extent { left: 0, top: 0, width: 64, height: 32 } };
         let bad = Tag { extent: Extent { left: 1, ..good.extent }, ..good };
-        let tags = Tags { depth: good, vectors: good, hudless: None, distortion: None, window: None };
+        let tags = Tags { depth: good, vectors: good, hudless: None, ui_alpha: None, distortion: None, window: None };
         assert!(tags.fit());
-        let full = Tags { hudless: Some(good), distortion: Some(good), ..tags };
+        let full = Tags { hudless: Some(good), ui_alpha: Some(good), distortion: Some(good), ..tags };
         assert!(full.fit());
         assert!(!Tags { depth: bad, ..full }.fit());
         assert!(!Tags { vectors: bad, ..full }.fit());
         assert!(!Tags { hudless: Some(bad), ..full }.fit());
+        assert!(!Tags { ui_alpha: Some(bad), ..full }.fit());
         assert!(!Tags { distortion: Some(bad), ..full }.fit());
+        assert!(Tags { window: Some(good.extent), ..full }.fit());
+        assert!(!Tags { window: Some(Extent::default()), ..full }.fit());
+        assert!(!Tags { window: Some(bad.extent), ..full }.fit());
     }
 
     #[test]
@@ -1719,11 +1859,64 @@ mod tests {
     }
 
     #[test]
+    fn only_a_card_that_meters_its_flips_has_two_buffers() {
+        for card in ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 3060 Laptop GPU", "NVIDIA RTX 5000 Ada Generation"] {
+            assert_eq!(buffers_for(None, Some(card)), 3, "{card}");
+        }
+        for card in ["NVIDIA GeForce RTX 5070 Ti", "NVIDIA GeForce RTX 5090 Laptop GPU", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"] {
+            assert_eq!(buffers_for(None, Some(card)), 2, "{card}");
+        }
+        // The player's word goes before that.
+        assert_eq!([Some("2"), Some("5"), Some("1"), Some("9"), Some("x")].map(|said| buffers_for(said, Some("NVIDIA GeForce RTX 4090"))), [2, 5, 2, 8, 3]);
+        assert_eq!(buffers_for(None, None), 3);
+    }
+
+    #[test]
+    fn off_presents_discard_only_unconsumed_tags_and_cannot_retire_a_pending_flight() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE;
+        let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
+        // SAFETY: an independent test fence signalled by the CPU.
+        let fence: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut tags = Tagged { current: Some(Default::default()), ..Tagged::default() };
+        tags.consumed_at(&fence, 2);
+        tags.current = Some(Default::default());
+        tags.presented();
+        assert!(tags.current.is_none() && tags.pending.len() == 1);
+        // SAFETY: this test owns the fence and advances its value.
+        unsafe { fence.Signal(2) }.unwrap();
+        tags.presented();
+        assert!(tags.pending.is_empty());
+    }
+
+    #[test]
+    fn a_refusal_defers_lower_counts_and_never_sets_options_twice_per_present() {
+        let mut options = Options::default();
+        assert_eq!(options.apply(false, 1, false, |_, _| true), Some(1));
+        assert_eq!(options.apply(false, 3, false, |_, _| panic!("already off")), Some(3));
+        assert_eq!(options.apply(true, 3, false, |_, _| panic!("resize consumed the frame")), None);
+        options.sent = false;
+        assert_eq!(options.apply(true, 3, false, |n, _| { assert_eq!(n, 3); false }), None);
+        assert_eq!(options.apply(false, 1, false, |_, _| panic!("same-frame fallback")), Some(1));
+        assert_eq!(options.apply(true, 3, false, |_, _| panic!("same-frame retry")), None);
+        options.sent = false;
+        assert_eq!(options.apply(true, 3, false, |n, _| n == 2), Some(2));
+        options.sent = false;
+        assert_eq!(options.apply(true, 2, false, |_, _| panic!("already accepted")), Some(2));
+        assert_eq!(options.apply(false, 1, false, |_, _| true), Some(1));
+        assert_eq!(options.apply(false, 1, false, |_, _| panic!("already rearmed")), Some(1));
+    }
+
+    #[test]
     fn it_hears_of_each_change_of_what_is_asked_for() {
-        let off = options_key(false, 1);
+        let off = options_key(false, 1, false);
         let mut keys = std::collections::HashSet::from([0, off]);
         assert_eq!(keys.len(), 2);
-        assert!((1..=MOST).all(|count| keys.insert(options_key(true, count)) && options_key(false, count) == off));
+        for count in 1..=MOST {
+            for ui in [false, true] {
+                assert!(keys.insert(options_key(true, count, ui)));
+                assert_eq!(options_key(false, count, ui), off);
+            }
+        }
     }
 
     #[test]
@@ -1736,7 +1929,7 @@ mod tests {
     #[test]
     fn without_it_nothing_is_asked_of_it() {
         assert!(!active() && !takes_window(true) && !has_window());
-        assert_eq!((dlssg(true, 2), dlssg_rearm(2), dlssg_state(), dlssg_vsync_supported()), (None, None, None, None));
+        assert_eq!((dlssg(true, 2, false), dlssg_rearm(2), dlssg_state(), dlssg_vsync_supported()), (None, None, None, None));
         assert!(!reflex_sleep(1) && !marker(0, 1) && !reflex_mode_with_limit(1, 0, false) && !set_constants(1, &Constants::default()));
         assert_eq!((most(1), offers(Ok(2)), offers(Err("none".into()))), (1, Ok(2), Err("none".into())));
         resizing();

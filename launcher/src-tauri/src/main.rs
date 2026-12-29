@@ -6,6 +6,8 @@ mod bindings;
 mod budget;
 mod config;
 mod cpu_profile;
+mod debug_vars;
+mod devmode;
 mod discord_rpc;
 mod foreground;
 mod game_state;
@@ -21,6 +23,7 @@ mod platform {
     pub(crate) mod windows;
     pub(crate) use windows::dll_search;
 }
+mod players;
 
 #[cfg(not(test))]
 mod process;
@@ -35,10 +38,12 @@ mod runtimes;
 mod saves;
 mod sessions;
 mod settings;
+mod shader_cache;
 mod share;
 mod support;
 mod trophies;
 mod updater;
+mod xemfg;
 
 use std::{
     fs,
@@ -116,6 +121,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
 #[tauri::command(async)]
 fn hardware_info(state: State<'_, Launcher>) -> hardware::Hardware {
     let mut hw = hardware::detect();
+    hw.developer_mode_tip = devmode::tip(hw.vendor_id);
     let _lock = state.settings_io.lock().unwrap();
     // Read a snapshot without running config migrations during hardware detection.
     let config = match fs::read(state.base.join("launcher-config.json")) {
@@ -133,6 +139,12 @@ fn hardware_info(state: State<'_, Launcher>) -> hardware::Hardware {
 #[tauri::command]
 fn check_path(key: String, path: PathBuf) -> Reply<()> {
     reply(validate_path(&key, &path))
+}
+
+/// What the Debug tab's text comes to: the variables a start sets, and the lines it cannot take.
+#[tauri::command]
+fn read_debug_vars(text: String) -> debug_vars::Read {
+    process::debug_vars(&text)
 }
 
 #[tauri::command(async)]
@@ -308,6 +320,9 @@ fn runtime_operation(
     ensure!(!native::running(), native::RUNNING);
     let root = process::runtime_dir(exe)?;
     action(&root)?;
+    if let Ok(config) = Config::load(&state.base) {
+        process::renew_xemfg_pair(&root, &config);
+    }
     Ok(runtimes::list(Some(&root)))
 }
 
@@ -346,9 +361,42 @@ async fn import_runtime(
     .map_err(|error| error.to_string())?
 }
 
+/// "Allow dev updates" as it is saved now.
+fn allow_dev_updates(state: &Launcher) -> bool {
+    let _lock = state.settings_io.lock().unwrap();
+    saved_allow_dev_updates(&state.base)
+}
+
+/// Nothing saved yet: the default. A file that does not read allows nothing, as it may say off.
+fn saved_allow_dev_updates(base: &Path) -> bool {
+    match fs::read(base.join("launcher-config.json")) {
+        Ok(bytes) => Config::parse_saved(&bytes).is_ok_and(|config| config.launch.allow_dev_updates),
+        Err(error) => {
+            error.kind() == std::io::ErrorKind::NotFound && LaunchOptions::default().allow_dev_updates
+        }
+    }
+}
+
+#[test]
+fn dev_updates_are_allowed_unless_switched_off_or_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(saved_allow_dev_updates(tmp.path()));
+    for (saved, allowed) in [
+        (r#"{}"#, true),
+        (r#"{"launch":{"vsync":true}}"#, true),
+        (r#"{"launch":{"allowDevUpdates":true}}"#, true),
+        (r#"{"launch":{"allowDevUpdates":false}}"#, false),
+        (r#"{"launch":{"allowDevUpdates":fal"#, false),
+    ] {
+        fs::write(tmp.path().join("launcher-config.json"), saved).unwrap();
+        assert_eq!(saved_allow_dev_updates(tmp.path()), allowed, "{saved}");
+    }
+}
+
 #[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
-    async_runtime::spawn_blocking(|| reply(updater::check()))
+async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || reply(updater::check(allow_dev_updates(&state))))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -374,7 +422,7 @@ async fn install_update(
             if let Some(folder) = native::folder(&larp_exe) {
                 native::stop_later(&folder)?;
             }
-            updater::install_and_restart(&app, &state.base, &larp_exe)
+            updater::install_and_restart(&app, &state.base, &larp_exe, allow_dev_updates(&state))
         })())
     })
     .await
@@ -473,6 +521,24 @@ async fn clean_native(state: State<'_, Launcher>, config: Config) -> Reply<u64> 
                 .map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
             ensure!(!state.runner.busy(), "Stop TEQUILA before deleting its files");
             native::clean(&config)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Deletes the shaders and pipelines both versions of the game keep. Saves, settings and mods stay.
+#[tauri::command]
+async fn clear_shader_cache(state: State<'_, Launcher>, config: Config) -> Reply<shader_cache::Cleared> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
+            ensure!(!state.runner.busy(), "Stop TEQUILA before clearing the shader cache");
+            shader_cache::clear(&config)
         })())
     })
     .await
@@ -980,6 +1046,7 @@ fn main() {
             hardware_info,
             audio::audio_outputs,
             check_path,
+            read_debug_vars,
             save_config,
             load_settings,
             save_settings,
@@ -1009,11 +1076,14 @@ fn main() {
             open_link,
             discord_rpc_status,
             open_discord_regions,
+            devmode::developer_mode,
+            devmode::open_developer_settings,
             pc_checks,
             check_game_folder,
             pc_fix,
             native_state,
             clean_native,
+            clear_shader_cache,
             game_running,
             mfg_status,
             find_saves,
@@ -1028,6 +1098,8 @@ fn main() {
             inspect_vk_profile,
             import_from_vk,
             mods::list_mods,
+            mods::set_mod_profile,
+            mods::manage_library,
             mods::set_mod_enabled,
             mods::install_mods,
             mods::remove_mod,

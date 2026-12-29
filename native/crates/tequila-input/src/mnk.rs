@@ -1,5 +1,6 @@
 //! Mouse and keyboard as a pad, from `bindings.ini` (`LARP_MNK_BINDINGS`,
-//! the file's path; unset or a file that does not read: off). Ported from
+//! the file's path); a line that does not read is left out, the others count.
+//! Ported from
 //! Darner's `mnk.rs` (v2026.12.04.01): keys and mouse buttons press the
 //! pad's buttons, triggers and left stick as the file binds them; the
 //! mouse's motion is the right stick (the cursor kept at the window's
@@ -124,6 +125,10 @@ const AXES: [&str; 12] = [
     "LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp", "LookLeft", "LookRight", "LookDown", "LookUp",
     "AircraftPitchForward", "AircraftPitchBack",
 ];
+
+/// The two roll keys of an aircraft. A file only has them if the player set them.
+const ROLL: [&str; 2] = ["AircraftRollLeft", "AircraftRollRight"];
+const ROLL_ALIASES: [&[&str]; 2] = [&["aircraft_roll_left", "RollLeft"], &["aircraft_roll_right", "RollRight"]];
 
 /// The wheel as two pseudo virtual keys (0x0E and 0x0F are unassigned).
 const WHEEL_UP: u8 = 0x0E;
@@ -288,11 +293,14 @@ impl PromptMode {
 pub(crate) struct VehicleSettings {
     pub keyboard_driving: bool,
     pub auto_center: AutoCenterMode,
+    /// `GasRiseMs` and `GasFallMs`: how long the gas key takes to press the
+    /// trigger all the way and to let it go. 0: at once.
+    pub gas_ms: [f32; 2],
 }
 
 impl Default for VehicleSettings {
     fn default() -> Self {
-        Self { keyboard_driving: true, auto_center: AutoCenterMode::Auto }
+        Self { keyboard_driving: true, auto_center: AutoCenterMode::Auto, gas_ms: [0.0; 2] }
     }
 }
 
@@ -367,6 +375,8 @@ pub const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "AircraftYawRight", aliases: &["aircraft_yaw_right", "YawRight"], label: "Aircraft Yaw Right (B)", about: "Yaw right in aircraft when KeyboardDriving=1 (default E; Delete disables).", default_text: "E" },
     ControlMeta { key: "AircraftPitchForward", aliases: &[], label: "Aircraft Pitch Forward", about: "Lower the nose. Bind both pitch directions to use forward/back for throttle.", default_text: "Shift" },
     ControlMeta { key: "AircraftPitchBack", aliases: &[], label: "Aircraft Pitch Back", about: "Raise the nose. Clear either pitch direction to restore forward/back for pitch.", default_text: "Ctrl" },
+    ControlMeta { key: "AircraftRollLeft", aliases: ROLL_ALIASES[0], label: "Aircraft Roll Left", about: "Roll left in aircraft, besides Strafe / Steer Left. With both roll keys set, a steering key that is also a yaw key only yaws.", default_text: "none" },
+    ControlMeta { key: "AircraftRollRight", aliases: ROLL_ALIASES[1], label: "Aircraft Roll Right", about: "Roll right in aircraft, besides Strafe / Steer Right.", default_text: "none" },
     ControlMeta { key: "AircraftGear", aliases: &["aircraft_gear", "LandingGear"], label: "Aircraft Landing Gear (LS)", about: "Toggle landing gear while piloting. This key takes priority over Quick Throw.", default_text: "G" },
     ControlMeta { key: "Headlights", aliases: &["headlights"], label: "Vehicle Headlights (Native)", about: "Native PC headlights toggle in cars without ducking (requires NativeActions=1).", default_text: "H" },
     ControlMeta { key: "QuickThrow", aliases: &["quick_throw"], label: "Quick Throw / Detonate", about: "Native PC quick-throw while aiming and detonate explosives (requires NativeActions=1).", default_text: "G" },
@@ -515,6 +525,8 @@ struct Bindings {
     aircraft_yaw_left: u8,
     aircraft_yaw_right: u8,
     aircraft_gear: u8,
+    /// Roll left / right keys, besides the steering ones.
+    aircraft_roll: [Vec<u8>; 2],
     flight: FlightControls,
     /// Modifier held under `NativeAim = 1` to steer the analog Right Stick with the mouse
     /// (carjacking / lockpicking / fishing; default Alt).
@@ -529,6 +541,7 @@ struct Bindings {
 #[derive(Default)]
 struct FlightControls {
     pitch: [Vec<u8>; 2],
+    roll: [Vec<u8>; 2],
     gear: u8,
     consumed: Vec<u8>,
     fire_fallback: u8,
@@ -549,10 +562,18 @@ impl FlightControls {
                 .chain(b.focus.iter().copied())
                 .any(|other| overlaps(vk, other))
         };
+        // Buttons a flight key may take over while piloting: the D-pad, and
+        // B and X, which are the yaw that has keys of its own. Refusing these
+        // would drop the pitch pair, and with it the throttle on forward/back.
+        let spare = |bit| {
+            bit & (UP | DOWN | LEFT | RIGHT) != 0
+                || (bit == B && b.aircraft_yaw_right != 0)
+                || (bit == X && b.aircraft_yaw_left != 0)
+        };
         // Don't take a custom exit, camera or other button for landing gear.
         let mut flight = Self::default();
         if !occupied(b.aircraft_gear)
-            && !b.buttons.iter().any(|&(key, bit)| bit != LEFT_STICK && overlaps(key, b.aircraft_gear))
+            && !b.buttons.iter().any(|&(key, bit)| bit != LEFT_STICK && !spare(bit) && overlaps(key, b.aircraft_gear))
         {
             flight.gear = b.aircraft_gear;
         }
@@ -560,7 +581,7 @@ impl FlightControls {
             for &vk in &b.axes[10 + direction] {
                 // Stock Shift/A and Ctrl/LS yield only the side used for pitch.
                 let conflicts = b.buttons.iter().any(|&(key, bit)| {
-                    overlaps(vk, key) && !(bit == A && overlaps(vk, 0x10))
+                    overlaps(vk, key) && !spare(bit) && !(bit == A && overlaps(vk, 0x10))
                         && !(bit == LEFT_STICK && overlaps(vk, 0x11) && flight.gear != 0)
                 });
                 if !conflicts && !occupied(vk) && !overlaps(vk, flight.gear)
@@ -576,6 +597,18 @@ impl FlightControls {
         } else {
             for &vk in b.axes[4..6].iter().chain(&flight.pitch).flatten() {
                 flight.consumed.extend(key_sides(vk));
+            }
+        }
+        for (direction, keys) in b.aircraft_roll.iter().enumerate() {
+            for &vk in keys {
+                // (A steering key rolls as it is.)
+                let taken = b.buttons.iter().any(|&(key, bit)| !spare(bit) && overlaps(vk, key))
+                    || flight.pitch.iter().flatten().any(|&key| overlaps(vk, key))
+                    || b.aircraft_roll[1 - direction].iter().any(|&key| overlaps(vk, key));
+                if !taken && !occupied(vk) && !overlaps(vk, flight.gear) {
+                    flight.roll[direction].push(vk);
+                    flight.consumed.extend(key_sides(vk));
+                }
             }
         }
         if flight.gear != 0 {
@@ -806,13 +839,62 @@ pub(crate) fn upsert_ini_key(text: &str, key_name: &str, aliases: &[&str], value
 
 /// Puts `text` in the file's place. After a power cut there is what was there before, or this, and nothing in between.
 pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    save_by(path, text, |tmp| std::fs::rename(tmp, path))
+}
+
+/// Writes `text` beside the file and has `replace` put it in its place. If that fails, nothing is left beside it.
+fn save_by(path: &Path, text: &str, replace: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
     folder_of(path)?;
     let tmp = path.with_extension("ini.new");
     let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
+    let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
     drop(file);
-    std::fs::rename(&tmp, path)
+    let done = written.and_then(|()| replace(&tmp));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// How often a save is tried again while another program holds the file, and the pause before each.
+const SAVE_RETRIES: u32 = 5;
+const SAVE_PAUSE: Duration = Duration::from_millis(10);
+
+/// `LARP_BINDINGS_SAVE_RETRY` (default on; `0`: a save is tried once, and does not look whether the file changed meanwhile).
+fn save_retry_enabled() -> bool {
+    std::env::var("LARP_BINDINGS_SAVE_RETRY").ok().and_then(|v| flag(&v)) != Some(false)
+}
+
+// Adapted from VK v0.9.1 (`save_ini`, `retry_persist`), GPL-3.0-or-later.
+/// [`save_atomic`], but a virus scanner or an editor that holds the file for a moment does not fail it, and what another program saved since `before` was
+/// read (`None`: there was no file) is not written over.
+fn save_over(path: &Path, before: Option<&str>, text: &str, mut pause: impl FnMut()) -> std::io::Result<()> {
+    let once = |tmp: &Path| {
+        let now = match text_of(path) {
+            Ok(now) => Some(now),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if now.as_deref() != before {
+            return Err(std::io::Error::other("bindings.ini was changed by another program meanwhile"));
+        }
+        std::fs::rename(tmp, path)
+    };
+    save_by(path, text, |tmp| {
+        for _ in 0..SAVE_RETRIES {
+            match once(tmp) {
+                Err(e) if held(&e) => pause(),
+                done => return done,
+            }
+        }
+        once(tmp)
+    })
+}
+
+/// Whether another program has the file open so that it cannot be read or replaced now.
+fn held(e: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    e.raw_os_error().is_some_and(|code| [ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION].contains(&(code as u32)))
 }
 
 /// The first file. One that is there after all (it could not be seen for a moment) stays as it is, and that is an error.
@@ -964,6 +1046,7 @@ fn decode_bindings(file: &str) -> Decoded {
         aircraft_yaw_left: b'Q',
         aircraft_yaw_right: b'E',
         aircraft_gear: b'G',
+        aircraft_roll: Default::default(),
         flight: FlightControls::default(),
         right_stick_mouse: 0x12,
         light_triggers: [0; 2],
@@ -1034,6 +1117,17 @@ fn decode_bindings(file: &str) -> Decoded {
             if out.eq_ignore_ascii_case("KeyboardDriving") || out.eq_ignore_ascii_case("keyboard_driving") {
                 b.vehicle.keyboard_driving = flag(input).ok_or_else(err)?;
                 return Ok(());
+            }
+            // Two driving options of VODKA's, which the launcher's import brings along.
+            if let Some(i) = ["GasRiseMs", "GasFallMs"].iter().position(|name| name.eq_ignore_ascii_case(out)) {
+                b.vehicle.gas_ms[i] = input.trim().parse::<f32>().ok().filter(|ms| (0.0..=10_000.0).contains(ms)).ok_or_else(err)?;
+                return Ok(());
+            }
+            // (Not counted as an action: a file with no other key still gets the usual ones.)
+            if let Some(i) = (0..2).find(|&i| std::iter::once(&ROLL[i]).chain(ROLL_ALIASES[i]).any(|name| name.eq_ignore_ascii_case(out))) {
+                let (keys, all) = keys_of(input);
+                b.aircraft_roll[i].extend(keys);
+                return if all { Ok(()) } else { Err(err()) };
             }
             if out.eq_ignore_ascii_case("VehicleAutoCenter") || out.eq_ignore_ascii_case("vehicle_auto_center") {
                 b.vehicle.auto_center = AutoCenterMode::parse(input).ok_or_else(err)?;
@@ -1294,6 +1388,7 @@ pub(crate) fn refused() -> bool {
 }
 
 fn store() -> Option<&'static LiveStore> {
+    if crate::truekeys() { return None; }
     static STORE: OnceLock<Option<LiveStore>> = OnceLock::new();
     STORE
         .get_or_init(|| {
@@ -1524,14 +1619,19 @@ fn allowed(new: (Bindings, Vec<String>), known: &[String]) -> Result<(Bindings, 
 fn change(make: impl FnOnce(&LiveStore, &str, &str) -> Result<String, String>) -> Result<PathBuf, String> {
     let live = store().ok_or("bindings.ini not active")?;
     let mut raw = live.raw_text.lock().unwrap_or_else(|e| e.into_inner());
-    let disk = match text_of(&live.path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => raw.clone(),
+    let before = match text_of(&live.path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.to_string()),
     };
-    let text = make(live, &raw, &disk)?;
+    let text = make(live, &raw, before.as_deref().unwrap_or(&raw))?;
     let (bindings, wrong) = understood(&text, true)?;
-    save_atomic(&live.path, &text).map_err(|e| e.to_string())?;
+    let saved = if save_retry_enabled() {
+        save_over(&live.path, before.as_deref(), &text, || std::thread::sleep(SAVE_PAUSE))
+    } else {
+        save_atomic(&live.path, &text)
+    };
+    saved.map_err(|e| e.to_string())?;
     live.publish(&mut raw, text, bindings, &wrong);
     Ok(live.path.clone())
 }
@@ -1866,6 +1966,9 @@ pub fn format_binding(control_key: &str) -> String {
     if control_key.eq_ignore_ascii_case("AircraftYawRight") {
         return fmt_one(b.aircraft_yaw_right);
     }
+    if let Some(i) = ROLL.iter().position(|name| name.eq_ignore_ascii_case(control_key)) {
+        return fmt_list(&b.aircraft_roll[i]);
+    }
     if control_key.eq_ignore_ascii_case("AircraftGear") {
         return fmt_one(b.aircraft_gear);
     }
@@ -1932,7 +2035,7 @@ pub fn set_binding_text(control_key: &str, keys: &str) -> Result<PathBuf, String
 pub(crate) fn with_lines<'a>(text: &str, lines: impl IntoIterator<Item = (&'a str, String)>) -> String {
     lines.into_iter().fold(text.to_owned(), |text, (name, value)| {
         // (Tequila's file has no line for it, and its launcher knows none: it is written only for a key.)
-        if name == "Walk" && value == "none" && !has_line(&text, name) {
+        if (name == "Walk" || ROLL.contains(&name)) && value == "none" && !has_line(&text, name) {
             return text;
         }
         let aliases = CONTROLS.iter().find(|m| m.key == name).map_or(&[][..], |m| m.aliases);
@@ -1953,7 +2056,10 @@ pub(crate) fn rewrite(edit: impl FnOnce(&str) -> String) -> Result<PathBuf, Stri
 
 /// Whether the keys in use are those of `text`, a whole `bindings.ini`.
 pub(crate) fn has_the_keys_of(text: &str) -> bool {
-    load_bindings().is_some_and(|b| b.same_keys(&decode_bindings(text).b))
+    load_bindings().is_some_and(|b| {
+        let other = decode_bindings(text).b;
+        b.same_keys(&other) && b.aircraft_roll == other.aircraft_roll
+    })
 }
 
 /// Everything as in the beginning. What the file said before stays beside it.
@@ -2161,10 +2267,31 @@ impl HeldLayout {
     }
 }
 
+/// The gas trigger as the keys have it, on its way to where they want it.
+#[derive(Default)]
+struct GasRamp {
+    level: f32,
+    last: Option<Instant>,
+}
+
+impl GasRamp {
+    fn step(&mut self, now: Instant, target: f32, [rise, fall]: [f32; 2]) -> f32 {
+        let since = self.last.replace(now).map_or(0.0, |last| now.duration_since(last).as_secs_f32() * 1000.0);
+        let way = |ms: f32| if ms > 0.0 { since / ms } else { 1.0 };
+        self.level = if target > self.level {
+            (self.level + way(rise)).min(target)
+        } else {
+            (self.level - way(fall)).max(target)
+        };
+        self.level
+    }
+}
+
 #[derive(Default)]
 struct Mouse {
     window: usize,
     routing: HeldLayout,
+    gas: GasRamp,
     triggers: AnalogTriggers,
     velocity: [f32; 2],
     stick: [f32; 2],
@@ -2255,6 +2382,19 @@ impl Mouse {
             // Small movements past the controller's dead zone, direction kept.
             let gain = (0.24 + 0.76 * length.min(1.0)) / length;
             self.stick = self.velocity.map(|v| v * gain);
+        }
+    }
+
+    /// The right stick in a scene whose camera a script turns with it: as the mouse moves, and let go when it stops.
+    /// `take` reads the counts since it was last asked.
+    fn update_scene(&mut self, take: impl FnOnce() -> [i32; 2], now: Instant, sensitivity: f32) {
+        self.pos_stick = [0.0; 2];
+        self.pos_mode = 0;
+        self.centered = false;
+        let elapsed = self.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
+        if elapsed >= Duration::from_millis(8) {
+            self.update_look(take(), now, elapsed, sensitivity);
+            self.last = Some(now);
         }
     }
 
@@ -2443,8 +2583,11 @@ fn eval_pad(
     };
     let lt_base = trigger(0);
     let rt_base = trigger(1);
-    let move_left = axis_any(&b.axes[2], &[]);
-    let move_right = axis_any(&b.axes[3], &[]);
+    // With roll keys of its own, a plane may have its yaw on the steering keys.
+    let rolls = flying && b.flight.roll.iter().all(|keys| !keys.is_empty());
+    let steer_skip = if rolls { [b.aircraft_yaw_left, b.aircraft_yaw_right] } else { [0; 2] };
+    let mut move_left = axis_any(&b.axes[2], &steer_skip);
+    let mut move_right = axis_any(&b.axes[3], &steer_skip);
     let axis = |vks: &[u8]| f32::from(u8::from(vks.iter().copied().any(&held)));
     let move_down = axis(&b.axes[4]);
     let move_up = axis(&b.axes[5]);
@@ -2472,6 +2615,8 @@ fn eval_pad(
             left_trigger = left_trigger.max(move_down);
             left_y = axis(&b.flight.pitch[0]) - axis(&b.flight.pitch[1]);
         }
+        move_left = move_left.max(axis(&b.flight.roll[0]));
+        move_right = move_right.max(axis(&b.flight.roll[1]));
         if b.flight.gear != 0 && held(b.flight.gear) {
             buttons |= LEFT_STICK;
         }
@@ -2595,6 +2740,12 @@ fn positional_mode(wheel: bool, manual: bool, locked: bool, radio: bool) -> u8 {
     }
 }
 
+/// Whether the mouse is the right stick of a scripted scene that left the gameplay camera's look on. That look then turns a camera nobody sees.
+/// `eligible`: it would be the look's. `positional`: something steadier has it already.
+fn scene_has_mouse(eligible: bool, positional: bool, seat: Seat, reads_stick: bool, scripted_camera: impl FnOnce() -> bool) -> bool {
+    eligible && !positional && seat == Seat::None && reads_stick && scripted_camera()
+}
+
 fn manual_stick_held(b: &Bindings, unlocked: bool, held: impl Fn(u8) -> bool) -> bool {
     !unlocked && b.right_stick_mouse != 0 && held(b.right_stick_mouse) && !held(0x0D) && !held(0x09)
 }
@@ -2622,6 +2773,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let b = b.as_ref();
     let mut m = mouse();
     let Some(hwnd) = window else {
+        LAST_UI_MODE.store(0, Relaxed);
         crate::mouselook::set_captured(std::ptr::null_mut(), false);
         crate::mouselook::set_right_stick_override(false);
         crate::mouselook::set_stick_routed(false);
@@ -2638,6 +2790,14 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     // buttons and wheel are not the bindings'. Back in the world, a button
     // still held from a menu's click does nothing until let go.
     let ui = crate::mouselook::ui_mode();
+    let cur_ui = match ui {
+        UiMode::None => 0,
+        UiMode::Menu => 1,
+        UiMode::Map => 2,
+    };
+    if LAST_UI_MODE.swap(cur_ui, Relaxed) != cur_ui {
+        refresh_cursor();
+    }
     let was_ui = UI_WAS_ON.swap(ui != UiMode::None, Relaxed);
     if ui != UiMode::None && !was_ui {
         keys::forget(keys::MOUSE);
@@ -2711,8 +2871,14 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         context == StickContext::Radio,
     );
     let positional_stick = !external_look && pos_mode != 0;
-    crate::mouselook::set_stick_routed(native_eligible && positional_stick);
-    let native = native_eligible && !positional_stick;
+    // A scripted scene may turn its own camera with the right stick (hooking the safe in a heist) and leave the gameplay camera's look on:
+    // nothing above tells it from normal play, and the mouse would only turn the camera behind it.
+    let scene = scene_has_mouse(
+        native_eligible, positional_stick, actual_seat, crate::native_actions::scene_reads_right_stick(),
+        crate::vehicle::is_scripted_camera_active,
+    );
+    crate::mouselook::set_stick_routed(native_eligible && (positional_stick || scene));
+    let native = native_eligible && !positional_stick && !scene;
     let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
     // No fallback recentering or simulated stick while a mod controls the look.
     if native || external_look {
@@ -2722,6 +2888,8 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         m.pos_mode = 0;
         m.centered = false;
         m.last = Some(now);
+    } else if scene {
+        m.update_scene(crate::mouselook::take_stick_delta, now, b.sensitivity);
     } else if positional_stick {
         if m.pos_mode != pos_mode {
             m.pos_stick = [0.0; 2];
@@ -2747,7 +2915,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         m.update_positional_stick(delta, of_wheels.unwrap_or(b.sensitivity));
     } else if unlocked || (crate::mouselook::installed() && !crate::mouselook::captured()) {
         // A menu or F6 unlock: the cursor is the title's and the player's, not the look's.
-        *m = Mouse { window: hwnd as usize, routing: std::mem::take(&mut m.routing), ..Default::default() };
+        *m = Mouse { window: hwnd as usize, routing: std::mem::take(&mut m.routing), gas: std::mem::take(&mut m.gas), ..Default::default() };
     } else if elapsed >= Duration::from_millis(8) {
         m.pos_stick = [0.0; 2];
         m.pos_mode = 0;
@@ -2770,7 +2938,11 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let (sprint_buttons, sprint_tap_release) =
         lock_sprint().sample(b, held, ui == UiMode::None && !driving && seat != Seat::AircraftPilot, now);
 
-    let quick_nav = b.buttons.iter().any(|&(vk, bit)| bit == DOWN && vk != 0 && held(vk));
+    let quick_nav = b.buttons.iter().any(|&(vk, bit)| {
+        // (A key that pitches or rolls does not open it for a pilot.)
+        let vk = if seat == Seat::AircraftPilot { b.flight.remaining(vk) } else { vk };
+        bit == DOWN && vk != 0 && held(vk)
+    });
     let gameplay = in_world && !radial_wheel && !quick_nav
         && (actual_seat == Seat::None || rs_mouse_held) && crate::vehicle::in_world();
     let foot_gameplay = gameplay && actual_seat == Seat::None;
@@ -2825,6 +2997,15 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         if drags_left { [0.0; 2] } else { m.stick },
         gameplay_controls,
     );
+    // In a cinematic camera a mouse button on RT answers a prompt, at once.
+    let prompted = cinematic && b.axes[1].iter().any(|&vk| is_mouse_button(vk) && held(vk));
+    if driving && !prompted {
+        // The gas is where the vehicle's layout put it.
+        let gas = if route_bits(gameplay_controls.layout, RT) == LT { &mut pad.left_trigger } else { &mut pad.right_trigger };
+        *gas = m.gas.step(now, *gas, b.vehicle.gas_ms);
+    } else {
+        m.gas = GasRamp::default();
+    }
     if drags_left {
         [pad.left_x, pad.left_y] = m.stick;
     }
@@ -3007,9 +3188,17 @@ fn focus_click(message: u32, wparam: usize, lparam: isize) -> bool {
 }
 
 static PAD_CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static LAST_UI_MODE: AtomicU8 = AtomicU8::new(0);
 
 fn pad_cursor_hidden(was_hidden: bool, pad: bool, keyboard: bool, free: bool) -> bool {
     !free && !keyboard && (pad || was_hidden)
+}
+
+/// On the map, hide the Windows arrow while the game's own map cursor is hooked
+/// so only one cursor shows, unless a panel holds input, F6 unlocked the cursor,
+/// or another window is in front.
+fn map_cursor_hidden(ui: UiMode, map_cursor_hooked: bool, held_out: bool, unlocked: bool, foreground: bool) -> bool {
+    ui == UiMode::Map && map_cursor_hooked && !held_out && !unlocked && foreground
 }
 
 /// With `LARP_MNK=0` the mouse does nothing in the game: no arrow over it, except for a panel of ours (`free`) and while another program
@@ -3139,6 +3328,7 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
         && wparam == 0x75 /* VK_F6 */
         && (lparam & (1 << 30)) == 0
         && !crate::held_out()
+        && !crate::mod_key(0x75)
         && should_handle_f6(enabled(), crate::external_input_mod(), crate::gameinput_shim::external_gameinput_hooked())
         && crate::mouselook::ui_mode() == UiMode::None
     {
@@ -3197,13 +3387,26 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
     {
         crate::pad::note_input(crate::pad::LastInput::KeyboardMouse);
     }
-    // The title's menus and map: the cursor shows and is theirs.
+    // The title's menus and map: the cursor shows on menus; on the map, hide the Windows arrow when the game's map cursor is hooked.
     let ui = crate::mouselook::ui_mode();
     if ui != UiMode::None {
         match message {
             wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
-                // SAFETY: plain Win32 calls on the window's thread; a system cursor.
-                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                // SAFETY: plain Win32 calls on the window's thread; hide or show the system arrow.
+                let foreground = unsafe { wm::GetForegroundWindow() } == hwnd;
+                let hide = map_cursor_hidden(
+                    ui,
+                    crate::mouselook::map_cursor_hooked(),
+                    crate::held_out(),
+                    user_unlocked(),
+                    foreground,
+                );
+                let cursor = if hide {
+                    std::ptr::null_mut()
+                } else {
+                    unsafe { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) }
+                };
+                unsafe { wm::SetCursor(cursor) };
                 return Some(1);
             }
             _ => {
@@ -3217,12 +3420,12 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
             let is_repeat = (lparam & (1 << 30)) != 0;
             if !is_repeat && !crate::held_out() {
                 match wparam {
-                    0x74 /* VK_F5 */ => {
+                    0x74 /* VK_F5 */ if !crate::mod_key(0x74) => {
                         let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
                         tracing::info!(active = next, "mouse and keyboard: force on-foot mode toggled (F5)");
                         crate::tell(if next { "Keyboard driving off: keys act as on foot" } else { "Keyboard driving on" });
                     }
-                    0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
+                    0x77 /* VK_F8 */ if !crate::mod_key(0x77) && !crate::fastermp_keys() && crate::vehicle::auto_center_hook_active() => {
                         let next = crate::vehicle::cycle_auto_center();
                         let _ = set_vehicle_auto_center_mode(next);
                         crate::tell(&format!("Vehicle camera auto-center: {}", next.as_str()));
@@ -3339,6 +3542,50 @@ mod tests {
         assert_eq!(of(&format!("# mine\n{file}")), Ok(4));
         assert_eq!(of(&file.replace("Horn = Qx", "Horn = Q")), Ok(3));
         assert_eq!(of(&file.replace("LS = C ", "LS = Cc ")), Err("line 6: LS = Cc".into()));
+    }
+
+    #[test]
+    fn a_file_held_for_a_moment_is_saved_and_another_programs_save_is_kept() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let folder = std::env::temp_dir().join(format!("tequila-held-{}", std::process::id()));
+        let path = folder.join("bindings.ini");
+        let new = path.with_extension("ini.new");
+        let says = || text_of(&path).unwrap();
+        // 0: nobody else can even read it; 1: they can, but not replace it.
+        let hold = |share| std::fs::File::options().read(true).share_mode(share).open(&path).unwrap();
+        // No file yet.
+        save_over(&path, None, "MoveUp = W\n", || panic!("nobody holds it")).unwrap();
+        for share in [0, 1] {
+            save_atomic(&path, "MoveUp = W\n").unwrap();
+            // Held for two tries.
+            let (mut other, mut pauses) = (Some(hold(share)), 0);
+            save_over(&path, Some("MoveUp = W\n"), "MoveUp = Z\n", || {
+                pauses += 1;
+                if pauses == 2 {
+                    other = None;
+                }
+            })
+            .unwrap();
+            assert_eq!((pauses, says().as_str(), new.exists()), (2, "MoveUp = Z\n", false));
+
+            // Held for good: an error, after so many tries, and nothing changes.
+            let (other, mut pauses) = (hold(share), 0);
+            let error = save_over(&path, Some("MoveUp = Z\n"), "MoveUp = S\n", || pauses += 1).unwrap_err();
+            drop(other);
+            assert!(held(&error), "{error}");
+            assert_eq!((pauses, says().as_str(), new.exists()), (SAVE_RETRIES, "MoveUp = Z\n", false));
+
+            // Whoever held it was saving it: theirs stays.
+            let mut other = Some(hold(share));
+            let error = save_over(&path, Some("MoveUp = Z\n"), "MoveUp = S\n", || {
+                other = None;
+                std::fs::write(&path, "MoveUp = E\n").unwrap();
+            })
+            .unwrap_err();
+            assert!(!held(&error), "{error}");
+            assert_eq!((says().as_str(), new.exists()), ("MoveUp = E\n", false));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -3645,6 +3892,50 @@ mod tests {
         }
         assert_eq!(positional_mode(true, false, false, false), 1);
         assert_eq!(positional_mode(false, false, true, false), 3);
+    }
+
+    #[test]
+    fn the_mouse_is_a_scripted_scenes_stick_only_while_its_camera_shows() {
+        let has = |eligible, positional, seat, reads, camera| scene_has_mouse(eligible, positional, seat, reads, || camera);
+        assert!(has(true, false, Seat::None, true, true));
+        assert!(!has(true, false, Seat::None, true, false), "the gameplay camera shows: its look keeps the mouse");
+        assert!(!has(true, false, Seat::None, false, true), "a cutscene");
+        assert!(!has(true, true, Seat::None, true, true), "the wheel, Alt or a lock have it");
+        assert!(!has(false, false, Seat::None, true, true), "a menu, F6 or a mod");
+        for seat in [Seat::Driver, Seat::BoatDriver, Seat::AircraftPilot, Seat::Passenger] {
+            assert!(!has(true, false, seat, true, true), "{seat:?}");
+        }
+        assert!(!scene_has_mouse(true, false, Seat::None, false, || unreachable!()));
+    }
+
+    #[test]
+    fn a_scene_takes_mouse_and_keys_together_and_its_stick_rests_with_the_mouse() {
+        let b = stock_bindings();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // What a lock before it left behind does not carry over.
+        let mut m = Mouse { pos_stick: [0.0, 1.0], stick: [0.0, 1.0], pos_mode: 3, ..Default::default() };
+        m.update_scene(|| [0, 0], at(0), b.sensitivity);
+        assert_eq!((m.stick, m.pos_stick, m.pos_mode), ([0.0; 2], [0.0; 2], 0));
+        for n in 1..=4 {
+            m.update_scene(|| [12, -6], at(n * 16), b.sensitivity);
+        }
+        let [x, y] = m.stick;
+        assert!(x > 0.24 && y > 0.0 && x > y && x.hypot(y) <= 1.0 + 1e-5, "right and up: {x} {y}");
+        // Counts between two samples wait, and the stick stays.
+        m.update_scene(|| unreachable!(), at(67), b.sensitivity);
+        assert_eq!(m.stick, [x, y]);
+
+        // Aiming with the mouse, moving with W, hooking (LMB, RT) and leaving (R, B) go together, as the prompts say.
+        let pad = eval_pad(
+            &b, |vk| [1, b'W', b'R'].contains(&vk), Keys::default(), Seat::None, false, false, UiMode::None,
+            PadState::default(), 0, m.stick, GameplayControls::default(),
+        );
+        assert_eq!((pad.right_x, pad.right_y, pad.left_y), (x, y, 1.0));
+        assert_eq!((pad.right_trigger, pad.left_trigger, pad.buttons), (1.0, 0.0, B));
+
+        m.update_scene(|| [0, 0], at(120), b.sensitivity);
+        assert_eq!(m.stick, [0.0; 2], "let go once the mouse rests");
     }
 
     #[test]
@@ -5136,6 +5427,78 @@ mod tests {
     }
 
     #[test]
+    fn roll_keys_and_gas_times_are_understood() {
+        let (b, wrong) = understood(
+            "MoveUp = W\nMoveLeft = A\nAircraftRollLeft = Num4\naircraft_roll_right = Num6\nGasRiseMs = 150\ngasfallms = 0\n", true,
+        ).unwrap();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        assert_eq!(b.aircraft_roll, [vec![0x64], vec![0x66]]);
+        assert_eq!(b.vehicle.gas_ms, [150.0, 0.0]);
+        for bad in ["GasRiseMs = -1", "GasFallMs = soon", "GasRiseMs = NaN", "AircraftRollLeft = Nonsense"] {
+            assert!(parse(&format!("MoveUp = W\n{bad}")).is_err(), "{bad}");
+        }
+        let only = parse("AircraftRollLeft = Num4\nGasRiseMs = 100").unwrap();
+        assert_eq!((only.axes[5].as_slice(), only.aircraft_roll[0].as_slice()), (&b"W"[..], &[0x64][..]));
+        assert!(only.auto_pad_layout, "neither has to do with the layout on foot");
+    }
+
+    #[test]
+    fn roll_keys_roll_and_leave_yaw_to_the_steering_keys() {
+        let usual = "MoveUp = W\nMoveDown = S\nMoveLeft = A\nMoveRight = D\nA = Shift\nLS = Ctrl\nDpadLeft = Left\nDpadRight = Right\nDpadDown = Down\nY = F\n";
+        let b = parse(&format!("{usual}AircraftYawLeft = A\nAircraftYawRight = D\nAircraftRollLeft = Left, F\nAircraftRollRight = Right")).unwrap();
+        let fly = |vks: &[u8]| flight_pad(&b, vks, Seat::AircraftPilot, UiMode::None);
+        assert_eq!((fly(&[37]).left_x, fly(&[37]).buttons), (-1.0, 0));
+        assert_eq!((fly(&[39]).left_x, fly(&[39]).buttons), (1.0, 0));
+        assert_eq!((fly(b"A").left_x, fly(b"A").buttons), (0.0, X));
+        assert_eq!((fly(b"D").left_x, fly(b"D").buttons), (0.0, B));
+        assert_eq!((fly(b"F").left_x, fly(b"F").buttons), (0.0, Y), "the way out stays");
+        assert_eq!(fly(&[37, 39]), PadState::default());
+        for seat in [Seat::None, Seat::Driver, Seat::Passenger] {
+            let pad = flight_pad(&b, &[37], seat, UiMode::None);
+            assert_eq!((pad.left_x, pad.buttons), (0.0, LEFT));
+        }
+        // Without a whole pair A and D go on rolling.
+        let b = parse(&format!("{usual}AircraftYawLeft = A\nAircraftRollLeft = Num4")).unwrap();
+        assert_eq!(flight_pad(&b, b"A", Seat::AircraftPilot, UiMode::None).left_x, -1.0);
+        assert_eq!(flight_pad(&b, &[0x64], Seat::AircraftPilot, UiMode::None).left_x, -1.0);
+    }
+
+    #[test]
+    fn redundant_buttons_do_not_take_the_throttle_from_a_pilot() {
+        let usual = "MoveUp = W\nMoveDown = S\nMoveLeft = A\nMoveRight = D\nA = Shift, Enter\nDpadUp = Up\nDpadDown = Down\nY = F\n";
+        for (lines, back) in [
+            ("B = Ctrl, R\nLS = C", 0xA2),
+            ("X = Ctrl, Space\nLS = C", 0xA2),
+            ("LS = Ctrl\nDpadRight = G, Right", 0xA2),
+            ("LS = Ctrl\nAircraftPitchForward = Up\nAircraftPitchBack = Down", 40),
+        ] {
+            let b = parse(&format!("{usual}{lines}")).unwrap();
+            let pad = flight_pad(&b, &[b'W', back], Seat::AircraftPilot, UiMode::None);
+            assert_eq!((pad.right_trigger, pad.left_y, pad.buttons), (1.0, -1.0, 0), "{lines}");
+            assert_eq!(flight_pad(&b, b"S", Seat::AircraftPilot, UiMode::None).left_trigger, 1.0, "{lines}");
+        }
+        // Without a key for yaw, B is the only one there is.
+        let b = parse(&format!("{usual}B = Ctrl\nAircraftYawRight = none")).unwrap();
+        assert_eq!(flight_pad(&b, &[0xA2], Seat::AircraftPilot, UiMode::None).buttons, B);
+    }
+
+    #[test]
+    fn the_gas_rises_and_falls_in_its_times() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut gas = GasRamp::default();
+        assert_eq!([gas.step(at(0), 1.0, [0.0; 2]), gas.step(at(1), 0.0, [0.0; 2])], [1.0, 0.0], "at once without the lines");
+        let mut gas = GasRamp::default();
+        let times = [200.0, 100.0];
+        let close = |is: f32, to: f32| assert!((is - to).abs() < 0.001, "{is}, not {to}");
+        close(gas.step(at(0), 1.0, times), 0.0);
+        close(gas.step(at(100), 1.0, times), 0.5);
+        close(gas.step(at(5000), 1.0, times), 1.0);
+        close(gas.step(at(5050), 0.0, times), 0.5);
+        close(gas.step(at(5200), 0.0, times), 0.0);
+    }
+
+    #[test]
     fn aircraft_first_live_edit_preserves_the_other_pitch_direction() {
         let legacy = "MoveUp = W\r\nMoveDown = S\r\n# AircraftPitchBack = P\r\nLandingGear = P\r\n";
         let edited = upsert_ini_key(legacy, "AircraftPitchForward", &[], "Num8");
@@ -5511,6 +5874,17 @@ mod tests {
         assert!(!pad_cursor_hidden(true, false, true, false));
         assert!(!pad_cursor_hidden(true, true, false, true));
         assert!(!pad_cursor_hidden(false, false, false, false));
+    }
+
+    #[test]
+    fn map_cursor_hides_windows_arrow_only_when_hooked_and_active() {
+        assert!(map_cursor_hidden(UiMode::Map, true, false, false, true));
+        assert!(!map_cursor_hidden(UiMode::Menu, true, false, false, true));
+        assert!(!map_cursor_hidden(UiMode::None, true, false, false, true));
+        assert!(!map_cursor_hidden(UiMode::Map, false, false, false, true));
+        assert!(!map_cursor_hidden(UiMode::Map, true, true, false, true));
+        assert!(!map_cursor_hidden(UiMode::Map, true, false, true, true));
+        assert!(!map_cursor_hidden(UiMode::Map, true, false, false, false));
     }
 
     #[test]

@@ -134,6 +134,21 @@ fn the_field_says_where_everything_went() {
     gpu.run(|l| drop(warp.said(&gpu.device, l, [65, 37], &view, &view).unwrap()));
     let rows = read();
     assert!(rows.chunks(PITCH as usize).all(|row| row[..33 * 8].iter().all(|&b| b == 0)), "nothing turned");
+    let field_rows = |rows: &[u8]| rows.chunks(PITCH as usize).flat_map(|row| row[..33 * 8].to_vec()).collect::<Vec<_>>();
+    // After some of them no pass is recorded for another: what a test puts there stays.
+    for _ in 0..4 {
+        gpu.run(|l| drop(warp.said(&gpu.device, l, [65, 37], &view, &view).unwrap()));
+    }
+    let marked = vec![0x11; (PITCH * 19) as usize];
+    gpu.write_buffer(&buffer, 0, &marked);
+    gpu.copy_rows(&field.texture, &buffer, DXGI_FORMAT_R16G16B16A16_FLOAT, field.size, PITCH, true);
+    gpu.run(|l| drop(warp.said(&gpu.device, l, [65, 37], &view, &view).unwrap()));
+    assert_eq!(field_rows(&read()), field_rows(&marked), "no pass for nothing");
+    // A turn is said again, and so is that it is over.
+    gpu.run(|l| drop(warp.said(&gpu.device, l, [65, 37], &view, &to).unwrap()));
+    assert_eq!(field_rows(&read()), field_rows(&bytes));
+    gpu.run(|l| drop(warp.said(&gpu.device, l, [65, 37], &view, &view).unwrap()));
+    assert!(field_rows(&read()).iter().all(|&b| b == 0), "nothing turned any more");
 }
 
 /// The library turns a picture as far as it was told, and the strip that comes into view is not black. Only with `TEQUILA_LATEWARP=1` and

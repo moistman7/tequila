@@ -109,6 +109,11 @@ mod system {
     }
 }
 
+/// The version of Wine or Proton the launcher runs under, if it does.
+pub(crate) fn wine() -> Option<String> {
+    system::wine()
+}
+
 pub fn look(hardware: &Hardware, cache: &Path) -> Pc {
     let facts = pcsetup::facts();
     let mib = |bytes: u64| bytes >> 20;
@@ -132,7 +137,7 @@ pub fn look(hardware: &Hardware, cache: &Path) -> Pc {
         commit_free_mib: commit.map(|c| c.1),
         disk_free_mib: native::free(cache).map(mib),
         wine: system::wine(),
-        developer_mode: pcsetup::reg_value(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock", "AllowDevelopmentWithoutDevLicense")
+        developer_mode: pcsetup::reg_value(crate::devmode::KEY, crate::devmode::VALUE)
             .and_then(|value| pcsetup::dword(&value))
             .map(|value| value == 1),
     }

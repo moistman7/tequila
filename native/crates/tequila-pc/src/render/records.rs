@@ -320,6 +320,21 @@ pub(crate) fn structure_of(w: &Words) -> Option<u64> {
     shows.then(|| u64::from(w[5]) | u64::from(w[6]) << 32)
 }
 
+/// Fast pre-filter for [`super::views::Views::raw_bytes_of`]: true only if `w` could decode to a raw or untyped shader buffer view.
+/// Adapted from Invis1ble-2 (hustler-by-cointoss 24f0cb42, GPL-3.0-or-later).
+#[inline]
+pub(crate) fn may_be_raw_shader(w: &Words) -> bool {
+    if w[0] != TAG {
+        return false;
+    }
+    let raw_or_untyped_buf = (w[1] >> 4 & 15 == BUFFER) && (w[1] & RAW != 0 || w[4] & 0xff == 0);
+    match w[1] & 7 {
+        SHADER => w[1] & DESCRIBED == 0 || raw_or_untyped_buf,
+        PLACED_SHADER => raw_or_untyped_buf,
+        _ => false,
+    }
+}
+
 fn named(at: u64, w: &Words) -> Name {
     Name { object: at as usize, turn: (w[3] >> 16) as u16 }
 }
@@ -505,5 +520,46 @@ mod tests {
             assert!(shapes.number(&shape(n)).is_some());
         }
         assert_eq!((shapes.number(&shape(1 << 20)), shapes.number(&shape(7)).is_some()), (None, true));
+    }
+
+    #[test]
+    fn may_be_raw_shader_filters_non_raw_and_non_shader_records() {
+        let shapes = Shapes::new(SHAPES);
+        let object = Name { object: 0x1234_5678, turn: 1 };
+        let tex_shape = [3, 0, 0, 0, 640, 0, 480, 1, 28, 1, 0, 0, 0, 0];
+        let placed_of = |unordered: bool, shape: &Shape, d: &[u32; 10]| {
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(d);
+            (desc[10], desc[11]) = (0x1000, 0);
+            placed(&shapes, unordered, shape, &desc, 0).unwrap()
+        };
+
+        // Raw buffer SRV (R32_TYPELESS + RAW) and untyped/structured buffer SRV (format == 0).
+        let raw_buf = [39, BUFFER, ORDER, 0, 0, 0, 16, 0, 1, 0];
+        let untyped_buf = [0, BUFFER, ORDER, 0, 0, 0, 16, 16, 0, 0];
+        for d in [raw_buf, untyped_buf] {
+            assert!(may_be_raw_shader(&of_object(false, object, Some(&d), 0).unwrap()));
+            assert!(may_be_raw_shader(&placed_of(false, &BUFFER_SHAPE, &d)));
+            // Unordered views are never shader resource views.
+            assert!(!may_be_raw_shader(&of_object(true, object, Some(&d), 0).unwrap()));
+            assert!(!may_be_raw_shader(&placed_of(true, &BUFFER_SHAPE, &d)));
+        }
+
+        // Undescribed object SRV falls back to whole_buffer and may be raw.
+        assert!(may_be_raw_shader(&of_object(false, object, None, 0).unwrap()));
+        assert!(!may_be_raw_shader(&of_object(true, object, None, 0).unwrap()));
+
+        // Typed non-raw buffer SRV, texture SRV, acceleration structure SRV, constants, and foreign records.
+        let typed_buf = [41, BUFFER, ORDER, 0, 0, 0, 16, 0, 0, 0];
+        let tex_srv = [28, 4, ORDER, 0, 0, 1, 0, 0, 0, 0];
+        let rt_srv = [0, STRUCTURE, ORDER, 0, 0x1000, 0, 0, 0, 0, 0];
+        assert!(!may_be_raw_shader(&of_object(false, object, Some(&typed_buf), 0).unwrap()));
+        assert!(!may_be_raw_shader(&placed_of(false, &BUFFER_SHAPE, &typed_buf)));
+        assert!(!may_be_raw_shader(&of_object(false, object, Some(&tex_srv), 0).unwrap()));
+        assert!(!may_be_raw_shader(&placed_of(false, &tex_shape, &tex_srv)));
+        assert!(!may_be_raw_shader(&of_object(false, object, Some(&rt_srv), 0).unwrap()));
+        assert!(!may_be_raw_shader(&constants(0x1000, 256, 0)));
+        assert!(!may_be_raw_shader(&[0; 8]));
+        assert!(!may_be_raw_shader(&[u32::from_le_bytes(*b"vVIE"), SHADER, 0, 0, 0, 0, 0, 0]));
     }
 }

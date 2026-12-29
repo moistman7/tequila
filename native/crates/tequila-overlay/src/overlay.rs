@@ -908,9 +908,26 @@ fn paint(place: Place, panel: &Panel, [width, height]: [u32; 2], room: Room) -> 
     }
 }
 
+/// Something of [`PAINTED`] may be there.
+static KEEPS: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_OVERLAY_HIDDEN_SKIP=0`: every place is looked at although no panel shows.
+fn hidden_skip() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| crate::optimization("LARP_OVERLAY_HIDDEN_SKIP"))
+}
+
 /// The panels that show now, painted for a picture of this size. What has not changed is not painted again. (Not for the thread that shows pictures:
 /// the menu takes tens of milliseconds at 3840x2160.)
 pub fn lay(size: [u32; 2]) -> Vec<Laid> {
+    if hidden_skip() && !shown() {
+        // (What was painted last goes, once.)
+        if KEEPS.swap(false, Ordering::AcqRel) {
+            PAINTED.iter().for_each(|painted| *painted.lock().unwrap_or_else(|e| e.into_inner()) = None);
+        }
+        return Vec::new();
+    }
+    KEEPS.store(true, Ordering::Release);
     let [width, height] = size;
     let shown = |place: Place| SLOTS[place as usize].shown.load(Ordering::Acquire);
     // (The menu says what limits the frames itself: no alert over the game while it is open.)

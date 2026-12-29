@@ -37,11 +37,24 @@ pub(crate) fn settings_are(which: larp_game::settings::Target, value: Option<f64
         Target::PanelScale => overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::PanelOpacity => overlay::ask_panel_opacity((value.unwrap_or(0.8) * 100.0).round() as u32),
         Target::PerfAlerts => advisor::set_mode(advisor::Mode::from_setting(value)),
+        // (The imported menu has figures and a row for them of its own.)
+        Target::OverlayMode if others() => {}
+        Target::OverlayMode => match value.and_then(size_of) {
+            Some(size) => perf::set_size(size),
+            None => perf::reset_size(),
+        },
+        Target::OverlayKey => super::OVERLAY_KEY.store(value.map_or(super::USUAL_OVERLAY_KEY, |vk| vk as u8), Relaxed),
+        Target::FirstPersonKey => super::FIRST_PERSON_KEY.store(value != Some(0.0), Relaxed),
         _ => {}
     }
 }
 
-// F9 can arrive on another thread. Publish fresh facts before the sampler sees the new mode.
+fn size_of(value: f64) -> Option<perf::Size> {
+    use perf::Size::*;
+    [Off, Mini, Simple, Full].into_iter().find(|&size| f64::from(size as u32) == value)
+}
+
+// The overlay's key can arrive on another thread. Publish fresh facts before the sampler sees the new mode.
 static TOGGLES: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn more_figures() {
@@ -171,6 +184,13 @@ impl Tequila {
             tequila_overlay::tell(stands);
             for _ in 0..toggles {
                 perf::toggle();
+            }
+            if toggles != 0 {
+                // The next start begins with it.
+                crate::settings::keep_overlay_mode(perf::size() as u32);
+                if self.menu.open {
+                    self.menu.show();
+                }
             }
         }
         // (Lists have no clock while nobody sees what it says. Asked for, the first answer takes a second.)

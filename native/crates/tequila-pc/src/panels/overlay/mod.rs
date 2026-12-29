@@ -224,6 +224,10 @@ impl Facts {
                 let full = own[1] > 0 && own[0] as f64 > own[1] as f64 * 0.85;
                 rows.push(metric("VRAM", of(own), if full { theme::CORAL } else { theme::TEXT }));
                 rows.push(small("SHARED", of(beside), theme::MUTED));
+                let strayed = crate::render::strayed::bytes();
+                if strayed >= crate::render::strayed::WORTH_A_WORD {
+                    rows.push(small("MOVED OUT", format!("{:.1} GB", gigabytes(strayed)), theme::CORAL));
+                }
             }
             parts.push(rows);
         }

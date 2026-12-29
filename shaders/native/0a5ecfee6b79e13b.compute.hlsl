@@ -194,10 +194,9 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
     precise float v219 = select(inBounds, centerX, asfloat(lightRange));
 
     uint v227 = ((dispatchWords.w & 3u) << 2u);
-    float2 v229 = params0.Load<float2>((76u + v227));
     uint4 v232 = constants0[8u];
-    precise float v234 = mad((-(centerY + centerY)), v229.y, 1.0f);
-    precise float v235 = mad((centerX + centerX), v229.x, -1.0f);
+    precise float v234 = mad((-(centerY + centerY)), viewport.w, 1.0f);
+    precise float v235 = mad((centerX + centerX), viewport.z, -1.0f);
     float4 v237 = params0.Load<float4>((8u + v227));
     float4 v241 = params0.Load<float4>((24u + v227));
     float3 v247 = params0.Load<float3>((40u + v227));

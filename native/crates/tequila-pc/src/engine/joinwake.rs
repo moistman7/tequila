@@ -307,6 +307,13 @@ fn title_wake(pool: usize, ask: u32) {
     }
 }
 
+/// The frame watcher also runs when the join hooks are off. Check the
+/// retail event protocol independently of BASE and POOLS_OK in that case.
+pub(super) fn unmodified_events(base: usize) -> bool {
+    super::image::matches(base, WAKE_WORKERS, &WAKE_BYTES)
+        && super::image::matches(base, WAIT_THUNK, &WAIT_THUNK_BYTES)
+}
+
 unsafe extern "C" fn wait_entered(regs: *mut Regs) {
     if !ACTIVE.load(Relaxed) {
         return;

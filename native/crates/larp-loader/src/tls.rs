@@ -131,19 +131,40 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
     count
 }
 
+fn tls_thunk(reg: u8, index: u32) -> Vec<u8> {
+    let disp = (index * 8).to_le_bytes();
+    let (r, low) = (reg >> 3, reg & 7);
+    let mut code = vec![0x65, 0x48 | r << 2, 0x8B, low << 3 | 4, 0x25, 0x58, 0, 0, 0];
+    code.extend([0x48 | r << 2 | r, 0x8D, 0x80 | low << 3 | low]);
+    if low == 4 {
+        code.push(0x24); // SIB: [r12 + disp32]
+    }
+    code.extend(disp);
+    code.push(0xC3);
+    code
+}
+
+/// Win64 getter for the address of the title's slot in the calling thread's
+/// static TLS array. Native owns slot zero. Reuse the loader's calling convention
+/// in the PC program's own code section without redirecting the game's loads.
+pub fn native_tls_slot_getter() -> Vec<u8> {
+    let mut code = vec![0x48, 0x83, 0xec, 0x28]; // Win64 call frame
+    let read = code.len();
+    let thunk = tls_thunk(0, 0);
+    code.extend_from_slice(&thunk[..LOAD_LEN]);
+    code.extend([0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    let target = code.len();
+    let count = patch(&mut code[read..read + LOAD_LEN], read, target);
+    assert_eq!(count, 1);
+    code.extend(thunk);
+    code
+}
+
 /// Fills `block` with one thunk per register: `mov r, gs:[0x58];
 /// lea r, [r + index * 8]; ret` (flags untouched, like the load it replaces).
 fn thunks(block: *mut u8, index: u32) -> Result<usize> {
-    let disp = (index * 8).to_le_bytes();
     for reg in 0..16u8 {
-        let (r, low) = (reg >> 3, reg & 7);
-        let mut code = vec![0x65, 0x48 | r << 2, 0x8B, low << 3 | 4, 0x25, 0x58, 0, 0, 0];
-        code.extend([0x48 | r << 2 | r, 0x8D, 0x80 | low << 3 | low]);
-        if low == 4 {
-            code.push(0x24); // SIB: [r12 + disp32]
-        }
-        code.extend(disp);
-        code.push(0xC3);
+        let code = tls_thunk(reg, index);
         // SAFETY: `block` holds 16 thunks and is still writable.
         unsafe {
             std::ptr::copy_nonoverlapping(

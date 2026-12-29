@@ -2,7 +2,7 @@
 //! GPL-3.0-or-later.)
 //!
 //! The grips' strength counts for every pad's motors and a DualSense's haptics, the triggers' for the motors an Xbox pad has in them
-//! ([`crate::impulse`]). The switches: the game's own rumble with a DualSense's haptics, and one for each case of the vehicle's feedback. All on and
+//! ([`crate::impulse`]). With the first at zero the vehicle's feedback rests too: who turns the vibration off means all of it. The switches: the game's own rumble with a DualSense's haptics, and one for each case of the vehicle's feedback. All on and
 //! at full without a setting. Read from Darner's `controls.ini` at the start; who changes one writes it down.
 
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
@@ -162,9 +162,9 @@ pub(crate) fn haptics_scale() -> f32 {
 }
 
 /// A trigger level of the vehicle's feedback (0 to 1) as the trigger motor
-/// gets it.
+/// gets it. (The feedback alone, without the grips: Game rumble off.)
 pub(crate) fn vehicle_trigger(level: f32) -> f32 {
-    scaled(level, trigger_strength())
+    if strength() <= 0.0 { 0.0 } else { scaled(level, trigger_strength()) }
 }
 
 #[cfg(test)]
@@ -272,6 +272,10 @@ mod tests {
         assert!((vehicle_trigger(0.5) - 0.3).abs() < 1e-6, "vehicle feedback is not the game's");
         set_on(Source::Game, true);
         assert!(on(Source::Game));
+        set_strength(STRENGTH_KEY, 0.0);
+        assert_eq!(vehicle_trigger(1.0), 0.0, "no vibration at all");
+        set_strength(STRENGTH_KEY, 10.0);
+        assert!((vehicle_trigger(0.5) - 0.3).abs() < 1e-6, "weak grips leave the triggers alone");
         reset_for_test();
     }
 }

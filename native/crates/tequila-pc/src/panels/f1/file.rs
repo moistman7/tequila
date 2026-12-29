@@ -11,6 +11,8 @@ pub(super) struct File {
 /// One `key = value` line: its number (from 1), the key and the value,
 /// trimmed, without an inline comment.
 pub(super) struct Entry<'a> {
+    // (Darner's warnings name it; here `crate::settings` reads the file and warns.)
+    #[allow(dead_code)]
     pub(super) line: usize,
     pub(super) key: &'a str,
     pub(super) value: &'a str,
@@ -57,6 +59,8 @@ impl File {
     }
 
     /// Lines that are not entries, comments, blank or a section header.
+    // (As [`Entry::line`].)
+    #[allow(dead_code)]
     pub(super) fn strays(&self) -> impl Iterator<Item = usize> + '_ {
         self.lines.iter().enumerate().filter_map(|(i, l)| {
             let t = l.trim();

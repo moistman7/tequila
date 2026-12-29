@@ -29,6 +29,7 @@ use super::passes::{self, Pass};
 
 mod foretell;
 mod own;
+mod still;
 
 pub(super) use foretell::ConsumedInput;
 use foretell::{CameraTuning, now_ns, orbit_view, pose};
@@ -568,6 +569,7 @@ pub(super) struct Warp {
     made: Option<Arc<Made>>,
     own: Own,
     field: Option<Field>,
+    still: still::Still,
     /// The picture that is shown instead of the engine's.
     shown: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
     /// With mirrored edges it failed; it goes on without.
@@ -735,8 +737,13 @@ impl Warp {
         }
         if self.field.as_ref().is_none_or(|f| f.size != half) {
             self.field = Some(Field { texture: passes::texture(device, half, FORMAT)?, size: half });
+            self.still.anew();
         }
         let (Some(pass), Some(field)) = (&mut self.fields, &self.field) else { return Err("no field".into()) };
+        // (The last word: nothing is turned.)
+        if self.still.holds(words[FIELD_WORDS - 1] != 0) {
+            return Ok(field.clone());
+        }
         // SAFETY: an open list of ours; the caller keeps the field until it has run.
         unsafe {
             turn(list, &[&field.texture], Lie::Home, Lie::Written);

@@ -7,7 +7,7 @@ improved. Nothing of it was built or run. "Checked" below means tests here, on o
 | --- | --- | --- | --- |
 | Pipelines a drive needs, compiled ahead | 8f9599c, `often.bin` | taken as an idea, with a list of our own | `src/often.bin` comes from the caches of our own runs (3,808 names); all compute programs go first, and "Play now" waits for them |
 | Fading things drawn solid while their pipeline is missing | 8f9599c | not wanted | it changes the picture; the forms that fade are compiled ahead instead |
-| The driver's compile threads on the last core | 4395539 | taken | `LARP_DRIVER_THREADS=0` leaves them alone |
+| The driver's compile threads on the last core | 4395539 | opt-in | `LARP_DRIVER_THREADS=1` restores pinning. By default they stay on the E-cores of an Intel hybrid, and Windows schedules them elsewhere; `0`: always Windows. |
 | Compiling on half of the processor before play | d4fa0a1 | already better here | all threads but one while the player waits, few beside play |
 | Even steps between generated pictures | 78d455d, 7294279, `later.rs` | taken and changed | `generate.rs`, `Pace`; `LARP_FRAME_GENERATION_EVEN=0` for the way before |
 | Holding ticks for less input lag | `hold.rs` | already better here | `tickhold.rs` |

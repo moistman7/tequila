@@ -5,6 +5,10 @@ use std::time::Instant;
 
 use crate::title::get;
 
+#[cfg(test)]
+#[path = "present_tests.rs"]
+mod tests;
+
 /// The graphics context, in the engine's thread-local data.
 const CONTEXT: usize = 0x12a8;
 

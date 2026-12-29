@@ -21,8 +21,8 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, SystemTime},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -82,7 +82,9 @@ fn browse(sources: &Sources, query: &BrowseQuery) -> Result<BrowseResult> {
                 .collect::<Vec<_>>()
                 .join(" ");
             if words.iter().all(|word| text.contains(word.as_str())) {
-                found.push(item.clone());
+                let mut item = item.clone();
+                item.picture_on_page = picture_on_page(own);
+                found.push(item);
             }
         }
     }
@@ -457,13 +459,44 @@ fn keep(cache: &Cache, path: &Path, file: &ModFile) -> Result<PathBuf> {
 
 // ------------------------------------------------------------------ pictures --
 
+/// A list without pictures: the mod's own page may have one.
+fn picture_on_page(own: &StoredMod) -> bool {
+    own.thumbnail.is_none() && own.has_page && own.page_read_at.is_none() && !own.item.adult
+}
+
+/// A mod whose list gave no picture, with what its own page tells. The cards that
+/// can be seen ask for it, one after the other, so that a click on a mod never
+/// waits behind all of them. A page that failed is left alone for a time.
+fn page_for_picture(sources: &Sources, http: &dyn Fn(&str) -> Result<Http>, key: &ModKey) -> Option<StoredMod> {
+    static FAILED: Mutex<Option<HashMap<ModKey, Instant>>> = Mutex::new(None);
+    const REST: Duration = Duration::from_secs(600);
+    let mut failed = FAILED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let failed = failed.get_or_insert_default();
+    if failed.get(key).is_some_and(|at| at.elapsed() < REST) {
+        return None;
+    }
+    // (Its page may have been read while this waited, or its source removed.)
+    let read = || -> Result<StoredMod> {
+        let source = sources.get(&key.source)?;
+        read_mod(sources, &http(&source.url)?, key, false)
+    };
+    let own = read().ok();
+    if own.is_none() {
+        failed.insert(key.clone(), Instant::now());
+    }
+    own
+}
+
 /// The picture at `/<source>-<mod>-<number>` ("t": the small one), from the
 /// cache or from its source. The page can ask for no other address.
 fn picture(sources: &Sources, http: &dyn Fn(&str) -> Result<Http>, path: &str) -> Option<(Vec<u8>, &'static str)> {
     let (key, number) = path.trim_start_matches('/').rsplit_once('-')?;
     let key: ModKey = key.parse().ok()?;
     let index = sources.cache.index(&key.source);
-    let own = find(&index, &key.id).filter(|own| !own.item.adult)?;
+    let mut own = find(&index, &key.id).filter(|own| !own.item.adult)?.clone();
+    if number == "t" && picture_on_page(&own) {
+        own = page_for_picture(sources, http, &key)?;
+    }
     let url = match number {
         "t" => own.thumbnail.as_ref()?,
         number => own.screenshots.get(number.parse::<usize>().ok()?)?,

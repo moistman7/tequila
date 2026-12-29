@@ -66,9 +66,6 @@ slow-zones = ["larp-tracy/slow"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
-# VODKA v0.7.7 1e913fe (GPL-3.0-or-later). Training only, link with
-# -Cprofile-generate. Leave off for -Cprofile-use and normal builds.
-pgo-flush = []
 
 [lints]
 workspace = true

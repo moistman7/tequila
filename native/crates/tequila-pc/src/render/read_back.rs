@@ -55,6 +55,14 @@ const ORDER: usize = 8;
 const FLAGS: usize = 0xC;
 const NEVER_BY_ROWS: u8 = 0x10;
 
+/// The rows of an item's own begin on this.
+const ROWS_ON: usize = 512;
+
+/// Where the rows begin in memory of an item's own. The engine's memory begins on 16 bytes, so that is seldom where the memory itself does.
+pub(crate) fn rows_in(own: usize) -> Option<usize> {
+    (own != 0).then(|| own.checked_next_multiple_of(ROWS_ON)).flatten()
+}
+
 /// The engine's functions in use.
 struct Calls {
     /// The format of what a depth format is read as.
@@ -92,8 +100,6 @@ impl Calls {
     /// # Safety
     /// `item` is one of the engine's, with its texture, and this call's.
     unsafe fn place(&self, item: usize) {
-        /// The rows of an item's own begin on this.
-        const ROWS: usize = 512;
         // SAFETY (all of it): the caller's, at the places the engine has these.
         unsafe {
             let mut format = get::<u8>(item + at::FORMAT);
@@ -133,12 +139,12 @@ impl Calls {
 
             let (rows, bytes) = if drawn {
                 let size = if layout == 0 { 0 } else { method::<extern "system" fn(usize) -> u64>(layout, 7)(layout) as u32 };
-                let room = size.max(bytes) as usize + ROWS;
+                let room = size.max(bytes) as usize + ROWS_ON;
                 let own = (self.allocate)(room as u64);
                 // (Black, for whoever reads before the card has written.)
                 (own as *mut u8).write_bytes(0, room);
                 put(item + at::OWN, own);
-                (own.next_multiple_of(ROWS), size)
+                (rows_in(own).unwrap_or(0), size)
             } else {
                 let memory = match get::<usize>(texture + at::MEMORY) {
                     0 => method::<extern "system" fn(usize) -> usize>(object, 11)(object),

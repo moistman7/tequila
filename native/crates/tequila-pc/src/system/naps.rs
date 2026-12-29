@@ -41,6 +41,7 @@ struct Settings {
     mixer: bool,
     /// What the timer is set to in the loops of a load.
     load_us: u32,
+    fast_poll: bool,
     hand_over: Option<[OwnedHandle; 2]>,
 }
 
@@ -54,6 +55,7 @@ fn settings() -> &'static Settings {
             short: short(said("LARP_SHORT_SLEEP_HIRES").as_deref()),
             mixer: not_off("LARP_AUDIO_PACER_HIRES"),
             load_us: load_us(said("LARP_LOAD_POLL_US").as_deref()),
+            fast_poll: said("LARP_LOAD_POLL_US").is_none(),
             hand_over: not_off("LARP_LOAD_HAND_OVER").then(two_events).flatten(),
         }
     })
@@ -189,6 +191,14 @@ extern "system" fn sleep(_ms: u32) {
 
 extern "system" fn sleep_from(ms: u32, caller: usize) {
     let (all, place) = (settings(), caller.wrapping_sub(super::base()));
+    if all.short && all.fast_poll && crate::engine::fast_startup::active() && crate::engine::fast_startup::polling(place, ms) {
+        let began = std::time::Instant::now();
+        while began.elapsed().as_micros() < 25 {
+            std::hint::spin_loop();
+        }
+        std::thread::yield_now();
+        return;
+    }
     let ours = if is_the_mixers(place, ms) { all.mixer } else { all.short && is_short(ms) };
     let us = if is_a_loads(place, ms) { all.load_us } else { ms.saturating_mul(1000) };
     let slept = ours

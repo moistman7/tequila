@@ -176,6 +176,16 @@ pub fn set_sun_stats_enabled(on: bool) {
     SUN_STATS.cell().store(on, Release);
 }
 
+/// Records the tracing passes without redundant copies, clears and barrier calls. The picture is the same. `LARP_PC_PT_GPU_OPT=0`: as before.
+pub(super) fn gpu_opt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| gpu_opt_asked(std::env::var("LARP_PC_PT_GPU_OPT").ok().as_deref()))
+}
+
+pub(super) fn gpu_opt_asked(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
 pub fn gi_spp_env_override() -> Option<u32> {
     static SPP: OnceLock<Option<u32>> = OnceLock::new();
     *SPP.get_or_init(|| {

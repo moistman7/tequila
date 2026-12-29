@@ -42,9 +42,21 @@ pub const GAME_EXE: &str = "game_scarlett_master.exe";
 /// The game folder that `dir` is or is inside of, if any.
 pub fn game_folder_of(dir: &Path) -> Option<PathBuf> {
     let dir = std::path::absolute(dir).ok()?;
-    dir.ancestors()
-        .find(|folder| folder.join(GAME_EXE).is_file())
-        .map(Path::to_owned)
+    // A standalone game EXE in a downloads directory must not lock every
+    // independent portable installation beneath it. Never exempt the game
+    // directory itself or an ancestor containing game archives.
+    let mut portable = false;
+    for folder in dir.ancestors() {
+        if folder.join(GAME_EXE).is_file() {
+            if !portable || folder.join("shaders.rpf").is_file() || folder.join("common.rpf").is_file()
+                || folder.join("update.rpf").is_file() {
+                return Some(folder.to_owned());
+            }
+        }
+        portable |= ["tequila-portable.txt", "tequila-launcher.exe", "tequila.exe"]
+            .iter().all(|name| folder.join(name).is_file());
+    }
+    None
 }
 
 /// Refuses a change to a mods folder inside the game folder: by its path, or
@@ -500,3 +512,6 @@ fn move_to_removed(dir: &Path, file: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+pub mod compat;
+pub mod catalog;

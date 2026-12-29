@@ -13,19 +13,23 @@ pub mod budget;
 mod buffer_deadline;
 mod bvh_pool;
 pub mod color_filter;
+mod command_pages;
 mod crashguard;
 pub mod crowds;
 mod csm_tuning;
 pub mod cutscene_bars;
 pub mod draw_distance;
 pub mod effects;
+mod exit_game;
 mod far_objects;
+pub(crate) mod fast_startup;
 pub(crate) mod finer;
 pub mod first_person;
 mod futex;
 mod guards;
 mod hair;
 mod hotspots;
+pub mod hud_width;
 mod image;
 mod jobpool;
 mod joinwake;
@@ -33,6 +37,7 @@ mod lock_retry;
 mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
+pub(crate) mod object_room;
 pub(crate) mod order;
 mod patch_pair;
 mod phone_exposure;
@@ -54,9 +59,12 @@ pub mod shapes;
 mod small;
 mod spins;
 mod split;
+mod steady_areas;
+mod steady_reflections;
 mod tables;
 mod textures;
 pub mod threads;
+mod tree_fade;
 mod tree_keys;
 mod tree_quality;
 pub(crate) mod ultra;
@@ -147,6 +155,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         bvh_pool::install(crate::title::BUILD, base, crate::render::card_memory());
         ray_scene::install(crate::title::BUILD, base);
         far_objects::install(crate::title::BUILD, base);
+        steady_reflections::install(crate::title::BUILD, base);
         phone_exposure::install(crate::title::BUILD, base)?;
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;
@@ -155,6 +164,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         // (It compares the places the next one changes.)
         joinwake::install(crate::title::BUILD, base);
         jobs::install(base)?;
+        object_room::install(base)?;
         draw_distance::install(base, hooks)?;
         view_watch::install(base);
         order::install(base, hooks)?;
@@ -163,16 +173,22 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
+        steady_areas::install(crate::title::BUILD, base);
         color_filter::install(crate::title::BUILD, base);
         rain_range::install(base, hooks)?;
-        weathers::install(base)?;
     }
     cutscene_bars::install(base);
+    // SAFETY: by contract.
+    unsafe { exit_game::install(base) };
     csm_tuning::install(crate::title::BUILD, base);
     ultra::install(base);
+    // SAFETY: by contract.
+    unsafe { ultra::full_reflections(base) };
     hair::install(base, image::BYTES);
     // SAFETY: by contract.
     unsafe { tree_quality::install(crate::title::BUILD, base) }?;
+    // SAFETY: by contract.
+    unsafe { tree_fade::install(crate::title::BUILD, base) };
     // (Two ends of the game Darner's players met, kept from happening.)
     record_guard::install(crate::title::BUILD, base);
     record_room::install(crate::title::BUILD, base);
@@ -197,9 +213,64 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (Foam and ripples of small waters, on unless `LARP_WATER_DISTURBER_ORDER=0`. It compares the lock `spins` replaces in `finish`.)
     // SAFETY: by contract.
     unsafe { water_order::install(crate::title::BUILD, base) };
+    Ok(())
+}
+
+// Check registered images after classic clients have loaded. A file on disk,
+// a disabled library entry or a failed LoadLibrary is not a weather provider.
+fn external_weather(mods_off: bool) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    // SAFETY: static, terminated basename. We neither own nor dereference the handle.
+    !mods_off && !unsafe { GetModuleHandleW(windows_sys::w!("DynamicWeatherSeasons.asi")) }.is_null()
+}
+
+/// Decide once before game entry. The standalone rain path also hooks the
+/// dynamic weather update when the normal weather fix is off.
+///
+/// # Safety
+/// Same preconditions as install.
+pub(super) unsafe fn install_weather(base: usize) -> Result<(), String> {
+    if external_weather(larp_modman::env_off()) {
+        tracing::info!("weather: DynamicWeatherSeasons.asi loaded, leaving schedule and rain updates to the plugin");
+        return Ok(());
+    }
+    // SAFETY: by contract.
+    unsafe { weathers::install(base)? };
     // (On unless `LARP_WEATHER_FIX=0`, `LARP_RAIN_FIX=0`.)
     weather::install(base);
     rain::install(base, image::BYTES, weather::installed());
-    tracing::info!("the engine: every change is in place");
     Ok(())
+}
+
+#[cfg(test)]
+mod weather_owner_tests {
+    use super::external_weather;
+
+    #[test]
+    fn native_when_no_provider_is_loaded() {
+        assert!(!external_weather(true));
+        assert!(!external_weather(false));
+    }
+
+    #[test]
+    #[ignore = "set TQ_TEST_WEATHER_MODULE to DynamicWeatherSeasons.asi and run with --test-threads=1"]
+    fn only_a_loaded_provider_with_mods_enabled_takes_weather() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
+
+        let path = std::env::var_os("TQ_TEST_WEATHER_MODULE").expect("weather test image");
+        let wide: Vec<u16> = path.encode_wide().chain([0]).collect();
+        assert!(!external_weather(false));
+        // SAFETY: map the test image without running its code or resolving dependencies.
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), DONT_RESOLVE_DLL_REFERENCES) };
+        assert!(!module.is_null());
+        let enabled = external_weather(false);
+        let disabled = external_weather(true);
+        // SAFETY: release exactly the reference obtained above.
+        unsafe { FreeLibrary(module) };
+        assert!(enabled);
+        assert!(!disabled);
+        assert!(!external_weather(false));
+    }
 }

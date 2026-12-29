@@ -68,6 +68,21 @@ fn filtering(var: impl Fn(&str) -> Option<String>) -> (u32, bool) {
     (texels, var("LARP_ANISO_ALL").is_none_or(|v| v.trim() != "0"))
 }
 
+/// Whether the anisotropic samplers programs have of their own take 16 texels too ([`super::sampler_places::texels`]): where [`finer`] says 16, as only
+/// such ones have a place that lasts. Rollback: `LARP_PC_STATIC_ANISO=0`.
+pub(super) fn programs_finer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = in_programs(finer().0, super::dlss_inputs::says("LARP_PC_STATIC_ANISO"));
+        tracing::info!(on, "PC renderer: 16 texels for the anisotropic samplers in programs (LARP_PC_STATIC_ANISO)");
+        on
+    })
+}
+
+fn in_programs(texels: u32, wanted: bool) -> bool {
+    wanted && texels == 16
+}
+
 /// What the player wants added to the level of every sampler of surfaces, the bits of it ([`larp_game::settings::Target::MipBias`]).
 static BIAS: AtomicU32 = AtomicU32::new((MIP_STABLE as f32).to_bits());
 
@@ -193,6 +208,8 @@ mod tests {
         assert_eq!(filtering(|k| (k == "LARP_ANISO_16").then(|| "off".into())), (0, true));
         assert_eq!(filtering(|k| (k == "LARP_ANISO").then(|| "0".into())), (0, true));
         assert_eq!(of([3, 3, 2], 0, 0, (16, false)), (D3D12_FILTER_ANISOTROPIC, 16));
+        assert!(in_programs(defaults.0, true) && !in_programs(defaults.0, false));
+        assert!([0, 8].iter().all(|&texels| !in_programs(texels, true)), "the engine's own, or no lasting place");
         assert_eq!(of([3, 3, 2], 0, 0, (0, false)), (D3D12_FILTER_ANISOTROPIC, 1));
         assert_eq!(of([1, 1, 2], 0, 0, (16, false)), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1));
         assert_eq!(of([1, 1, 2], 0, 0, (8, true)), (D3D12_FILTER_ANISOTROPIC, 8));

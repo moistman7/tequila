@@ -13,8 +13,12 @@ before the title starts. Tequila's job-system CPU hooks clash with most ASI
 mods, so they are off while mods are loaded, which is a little slower.
 `LARP_MODS_KEEP_JOB_HOOKS=1` keeps them on if your mods run well with them;
 `LARP_MODS_DISABLE_JOB_HOOKS=<list>` (for example `LARP_TTAS_SPINFIX`) turns off only the ones
-you name. Changes made with any of the tools below apply at
-the next start.
+you name. The native version loads mods before its own hooks and turns these off only for a mod
+that touches the same code, that cannot be looked through (packed), that loads plugins of its
+own (ViceHook, VISE, a proxy DLL beside `tequila.exe`), or that waits for ViceHook; the log says
+which and why. A mod for the controls in `mods` usually leaves them on. If a mod misbehaves
+there, try `LARP_MODS_KEEP_JOB_HOOKS=0`, which turns them off with any mod. Changes made with any
+of the tools below apply at the next start.
 
 ## The mods folder
 
@@ -41,6 +45,14 @@ that leads into the game folder, and Tequila never writes a file through a link.
 when a change starts; a link created while it runs is not seen. Mod file names that Windows
 reserves for devices (`CON`, `NUL`, `COM1`, `LPT1` and so on) or that end in a dot or a space
 are refused.
+
+## VISE
+
+The VISE runner appears under **Mods > Installed** in the launcher as a switch that is **off** by
+default. Until you turn it on, nothing of it is downloaded, installed, or loaded, and it costs nothing.
+Turning it on downloads the pinned, SHA-256-verified VISE release archive and installs its files
+automatically beside `tequila.exe` and in `native`; the same switch takes its loader and plugins out
+again. While it is on, the job-system CPU hooks are off, as described above.
 
 ## Turning mods off
 
@@ -93,6 +105,15 @@ Another, with the native PC renderer: Homestead (`homestead.dll` with its `Homes
 loads first, whatever the order says, and the other mods wait until its log says that it has
 found the game, 3 seconds at most. `load-order.txt` is not changed. `TEQUILA_HOMESTEAD_START=0`
 turns this off. Without Homestead, or with only part of VISE installed, nothing changes.
+
+And, also with the native PC renderer: FasterMP's `sixm_host.dll` and `sixm.dll` load before all
+others, Homestead too, when both lie in the same active mods folder and no earlier folder holds
+either of them. The other mods wait until the host has found the game, 12 seconds at most. While
+they are loaded, F8 and F9 are FasterMP's during play. With the stock host and client of
+build 198, Tequila starts the client through an adapter of its own, once the world is on screen.
+The adapter lies in `native\tequila-fmp-v7\`; FasterMP's own files are not changed.
+`TEQUILA_FMP_ADAPTER=0` starts without the adapter. Any other host or client, a `sixm-mods` folder
+or a `larp_freemode.dll` beside the pair does the same.
 
 ## Command line
 

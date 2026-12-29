@@ -337,6 +337,67 @@ fn a_free_pad_that_is_pressed_is_found() {
     assert_eq!(look(2), 0);
 }
 
+/// What an input mod puts in the place of `GameInputCreate`: a pad with the buttons of [`mods::DOWN`].
+mod mods {
+    use super::*;
+
+    pub(super) static DOWN: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn reading(this: usize, _: u32, _: usize, out: *mut usize) -> i32 {
+        // SAFETY: the caller's room.
+        unsafe { out.write(this) };
+        0
+    }
+    extern "system" fn release(_: usize) -> u32 {
+        1
+    }
+    unsafe extern "system" fn state(_: usize, out: *mut GameInputGamepadState) -> bool {
+        // SAFETY: the caller's room.
+        unsafe { out.write(GameInputGamepadState { buttons: DOWN.load(Relaxed), ..Default::default() }) };
+        true
+    }
+
+    /// (One object stands for the library and for what it reads.)
+    pub(super) unsafe extern "system" fn create(out: *mut usize) -> i32 {
+        static OBJECT: LazyLock<usize> = LazyLock::new(|| {
+            let mut functions = [0usize; 25];
+            functions[0x10 / 8] = release as *const () as usize;
+            functions[0x20 / 8] = reading as *const () as usize;
+            functions[0xB0 / 8] = state as *const () as usize;
+            Box::leak(Box::new(Box::leak(Box::new(functions)).as_ptr() as usize)) as *const usize as usize
+        });
+        // SAFETY: the caller's room.
+        unsafe { out.write(*OBJECT) };
+        0
+    }
+}
+
+#[test]
+fn a_press_on_an_input_mods_pad_is_found_without_another_pad() {
+    let program = program();
+    type Pressed = unsafe extern "system" fn(Object, *mut Entry, u32, *const Entry) -> *mut Entry;
+    // SAFETY: as the engine calls it.
+    let pressed: Pressed = unsafe { std::mem::transmute(program.base + 0x6A_ECE0) };
+    let look = || {
+        let mut found = entry(9);
+        // SAFETY: as above.
+        unsafe { pressed(program.at(BOOK), &mut found, 1, &entry(7)) };
+        found.name[0]
+    };
+    // Nobody touches a pad of ours.
+    [0.5, 0.75].into_iter().for_each(|left_x| frame::show(PadState { left_x, ..PadState::REST }));
+    let slot = AtomicUsize::new(mods::create as *const () as usize);
+    let prev = GAME_INPUT_SLOT.swap(&slot as *const AtomicUsize as usize, std::sync::atomic::Ordering::AcqRel);
+    let mut seen = Vec::new();
+    for (any, down) in [(1, 0), (1, pad::A), (0, pad::A), (0, 0), (0, 0)] {
+        program.put(BOOK + 0x661, &[any]);
+        mods::DOWN.store(down, Relaxed);
+        seen.push(look());
+    }
+    GAME_INPUT_SLOT.store(prev, std::sync::atomic::Ordering::Release);
+    assert_eq!(seen, [0, 7, 0, 7, 7]);
+}
+
 #[test]
 fn a_player_without_a_pad_reads_nothing() {
     let program = program();

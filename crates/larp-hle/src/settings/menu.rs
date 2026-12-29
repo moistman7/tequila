@@ -812,9 +812,9 @@ fn neural_key_free(raw_vks: &[u8], bound: &[(larp_core::pad::PadControl, Vec<u8>
 /// F3: neural rendering on or off at once, saved like the menu's row.
 fn toggle_neural_rendering(s: &mut State) {
     let Some(o) = s.opts.iter().position(|o| o.def.target == Target::NeuralRendering) else { return };
-    let on = s.opts[o].written() != Some(1.0);
+    let on = s.opts[o].written().is_none_or(|v| v == 0.0);
     change(s, o, Some(usize::from(on)));
-    if (s.opts[o].written() == Some(1.0)) == on {
+    if (s.opts[o].written().is_some_and(|v| v != 0.0)) == on {
         tracing::info!(on, "settings: neural rendering toggled (F3)");
         let body = if on { dlss::nr::status() } else { "Press F3 to turn it on again.".to_owned() };
         neural_toast(if on { "ON" } else { "OFF" }, body);
@@ -1486,7 +1486,8 @@ fn change(s: &mut State, o: usize, to: Pick) {
     }
     opt.wanted = to;
     let saved = format!("written to {}", s.path.display());
-    let when = match (dof, opt.menu_when(s.live)) {
+    let when_kind = opt.menu_when(s.live);
+    let when = match (dof, when_kind) {
         _ if vignette => {
             opt.running = to;
             Vignette::apply(opt.written());
@@ -1513,11 +1514,18 @@ fn change(s: &mut State, o: usize, to: Pick) {
         }
         (None, When::Start(why)) => format!("at the next start ({why})"),
     };
+    let now_text = opt.text(to);
+    if def.target == Target::Upscaler && matches!(when_kind, When::Now | When::Reset) {
+        if let Some(lf) = s.opts.iter_mut().find(|o| o.def.key == "lens_flares_screen_res_div_exponent") {
+            lf.queued.get_or_insert(lf.running);
+            QUEUED.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
         was,
-        opt.text(to)
+        now_text
     );
 }
 
@@ -3232,6 +3240,13 @@ mod tests {
         toggle_neural_rendering(&mut s);
         assert!(nr::asked());
         assert!(std::fs::read_to_string(&s.path).unwrap().contains("neural_rendering = on"));
+        change(&mut s, on, Some(2));
+        assert!(nr::asked() && nr::force_asked());
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("neural_rendering = force on"));
+        // F3 from force on turns it off cleanly.
+        toggle_neural_rendering(&mut s);
+        assert!(!nr::asked() && !nr::force_asked());
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("neural_rendering = off"));
         change(&mut s, on, None);
         change(&mut s, scale, None);
         assert!(!nr::asked());
@@ -3272,5 +3287,30 @@ mod tests {
             assert!(def.about.starts_with("Experimental"), "{key}");
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
+    }
+
+    #[test]
+    fn changing_upscaler_live_queues_lens_flares_reclamp() {
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-upscaler-lf-{}.ini", std::process::id()));
+        let contents = "[picture]\nupscaler = off\n";
+        std::fs::write(&s.path, contents).unwrap();
+        s.file = file::File::parse(contents);
+        s.opts = crate::settings::options(&s.path, &s.file);
+        let up = s.opts.iter().position(|o| o.def.target == Target::Upscaler).unwrap();
+        let lf = s.opts.iter().position(|o| o.def.key == "lens_flares_screen_res_div_exponent").unwrap();
+        s.opts[up].env = None;
+        let dlss = s.opts[up].def.choices.iter().position(|c| c.text == "dlss").unwrap();
+        let mut request = 0_u8;
+        larp_gpu::dlss::reset_hooked(&raw mut request as usize);
+        larp_gpu::dlss::render_thread_hooked();
+        s.live = true;
+        if matches!(s.opts[up].menu_when(s.live), When::Now | When::Reset) {
+            QUEUED.store(false, std::sync::atomic::Ordering::Release);
+            change(&mut s, up, Some(dlss));
+            assert!(s.opts[lf].queued.is_some());
+            assert!(QUEUED.swap(false, std::sync::atomic::Ordering::AcqRel));
+        }
+        let _ = std::fs::remove_file(&s.path);
     }
 }

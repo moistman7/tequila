@@ -87,7 +87,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 84b | Cold trimming when Windows lowers the budget | there | Own way: `render/files.rs` `trim`, `system/pool_size.rs` `next`, both with the fresh DXGI budget. |
 | 91a | Parallel heap pass, repeated copies skipped | not needed | Both serve classic's comparison of emulated memory; the card reads the game's memory in place natively. |
 | 91b | Streaming work spread evenly | there | `system/reads.rs` `Lanes`, `system/shield.rs` (`LARP_DSTORAGE_SHIELD`), `system/ahead.rs` (`LARP_DSTORAGE_PREFETCH`). |
-| 92 | Black phone photos | there | `player/photos.rs` `begin_reader`, `as_they_lie`, `distances`; `LARP_PHOTO_LAYOUT=0` turns it off. |
+| 92 | Black phone photos | there | `player/photos.rs` `begin_reader`, `as_they_lie`, `distances`; `LARP_PHOTO_LAYOUT=0` turns it off. The rows begin on 512 bytes in memory that begins on 16 (`render/read_back.rs` `rows_in`). |
 | 93 | PS5 Pro preset turned HDR off | same code | `launcher/src-tauri/src/settings.rs` `apply_ps5_pro_preset_for`: resets only graphics quality keys. |
 | 94 | "Unsupported shader pack entry" on update | same code | `launcher/src-tauri/src/updater.rs`. The raw programs lie in the pack: `larp-pack/src/ours.rs` `raw`. |
 | 95 | Console presets rebalanced | same code | `settings.rs` `console_values`. What only native has among the options a preset leaves alone. |
@@ -151,7 +151,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 161d | RenoDX HDR hook | not needed | Has no effect in v0.6.0: `larp-shader/src/emit/hdr_join.rs` has `HOST_WIRED = false`, nothing calls `hdr_join::set`, and no shader reads what it would give. See "Switches without an effect". |
 | 161e | Offline achievements | there | `achievements.rs`, `LARP_ACHIEVEMENTS=1` (header read). |
 | 164 | Known issue: cloud/sky rectangles | same code | Same shaders, so I expect the same. I found no native-only fix by name. |
-| 165 | ASI mods turn off job-system hooks | there | `mods.rs` `JOB_HOOKS`, `quiet_job_hooks`, same switches. `LARP_PHASE_AWARE_SPIN` does not exist natively. |
+| 165 | ASI mods turn off job-system hooks | there | `mods.rs` `JOB_HOOKS`, `quiet_job_hooks`, same switches, but only for a mod that has to do with that code (`mods/job_code.rs`). `LARP_PHASE_AWARE_SPIN` does not exist natively. |
 
 ## v0.4.0 to v0.4.3
 
@@ -161,7 +161,7 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 178 | DLSS 5 beside FG and the MFG unlocker | there | `render/neural.rs` `beside_unlocked`, `render/generate.rs` `unlocked`, `render/unlock.rs` `at_work`. `LARP_NR_DIRECT_LEGACY=0` brings the pause back. |
 | 179 | DLSS 5 off every other launch | own way | Classic leaves the model out once after any run that did not end properly. Native: when the card was lost with it on, or the run crashed in its library (`render/neural.rs` `lost`, `crashed`), the option goes off, and a notice says so; F10 turns it on again. A run ended with the Task Manager does not count. |
 | 180 | Black squares: inputs cleaned | there | `render/dlss_inputs.rs` `clean`. `shaders/clean.hlsli` is classic's `CLEAN_HLSL` (diffed). Used for DLSS, RR, FSR and XeSS. |
-| 181 | ASI mods: job hooks off | now there | `mods.rs` `quiet_job_hooks`, now with the look at the job queues (`LARP_PC_JOB_LOOK`). |
+| 181 | ASI mods: job hooks off | now there | `mods.rs` `quiet_job_hooks`, now with the look at the job queues (`LARP_PC_JOB_LOOK`), and only for a mod that has to do with that code. |
 | 184, 213 | Support bundle | same code | `launcher/src-tauri/src/support.rs`, with a part for native. |
 | 185 | Launcher picks the matching engine | same code | `launcher/src-tauri/src/config.rs` `follow_matching_engine`. |
 | 186, 212 | CPU profile, Auto on large Intel | there | `cpu_profile.rs` (same code); native reads the workers (`engine/threads.rs`) and the queue for compute (`render/submit.rs` `dispatch_type`). |

@@ -343,6 +343,8 @@ pub(crate) mod achievements {
         true
     }
 
+    // (Darner's place for it; so far only `start` asks for it, by its own path.)
+    #[allow(unused_imports)]
     pub(crate) use crate::achievements::pause;
 }
 

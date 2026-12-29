@@ -76,6 +76,31 @@ fn explicit_env(name: &str) -> Option<String> {
     (!from_profile).then(|| std::env::var(name).ok()).flatten()
 }
 
+/// What `LARP_PT_LITE` makes of the choice in settings.ini. It knows `1` and the words for off.
+/// Anything else leaves the choice alone: it once meant off, whatever the player chose.
+pub fn boot_override() -> Option<ProfileMode> {
+    overrides(&std::env::var_os("LARP_PT_LITE")?).then(boot_profile_mode)
+}
+
+pub(super) fn overrides(value: &OsStr) -> bool {
+    opted_in(Some(value)) || value.to_str().and_then(|v| switch(v.trim())) == Some(false)
+}
+
+/// The flag of the indirect passes that has successive frames trace one sequence of rays, so that
+/// what adds them up settles sooner. `LARP_PT_STEADY_SAMPLES=0` seeds each frame anew, as before.
+pub(super) fn steady_samples() -> u32 {
+    static FLAG: OnceLock<u32> = OnceLock::new();
+    *FLAG.get_or_init(|| steady_flag(std::env::var("LARP_PT_STEADY_SAMPLES").ok().as_deref()))
+}
+
+pub(super) fn steady_flag(value: Option<&str>) -> u32 {
+    if value.and_then(|v| switch(v.trim())) == Some(false) {
+        0
+    } else {
+        super::camera::STEADY_SAMPLES
+    }
+}
+
 pub fn boot_profile_mode() -> ProfileMode {
     if !enabled() {
         return ProfileMode::Off;

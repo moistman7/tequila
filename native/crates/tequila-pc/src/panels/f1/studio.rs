@@ -397,7 +397,7 @@ fn resolutions(s: &State) -> Option<(usize, Vec<&'static str>)> {
 fn choices_now(s: &State) -> (bool, bool, Option<usize>, bool) {
     let rr = extra::start("ray_reconstruction").is_some_and(|i| extra::current(s, i) != 0);
     let res = resolutions(s).and_then(|(i, _)| s.opts[i].wanted);
-    let nr = super::super::neural::row("enabled").at == 1;
+    let nr = super::super::neural::row("enabled").at != 0;
     (rays_now(s), rr, res, nr)
 }
 /// Whether the player has Ray Reconstruction on "force on".

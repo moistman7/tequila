@@ -11,8 +11,8 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::dlss::{GONE, held};
-use super::passes::{Batch, Is, Pass, plain, texture, turn, turn_pair};
+use super::dlss::{GONE, held, retired};
+use super::passes::{Batch, Is, Pass, plain, texture, turn, turn_batch, turn_pair};
 use super::textures::Tex;
 
 /// An option that is on unless its variable says otherwise.
@@ -20,8 +20,26 @@ pub(super) fn unless_off(value: Option<&str>) -> bool {
     !value.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off)))
 }
 
+pub(super) fn nr_force_env() -> bool {
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    *FORCE.get_or_init(|| nr_force(std::env::var("LARP_NR_FORCE").ok().as_deref()))
+}
+
 pub(super) fn says(name: &str) -> bool {
-    unless_off(std::env::var(name).ok().as_deref())
+    let enabled = unless_off(std::env::var(name).ok().as_deref());
+    // Force keeps the selected model through low-headroom warnings and
+    // over-budget pauses. This never requests NR on behalf of the player.
+    enabled && !(name == "LARP_PC_NR_PRESSURE" && nr_force_env())
+}
+
+fn nr_force(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)))
+}
+
+/// LARP_PC_RR_GPU_OPT=0 restores separate preparation barriers and overlap snapshots.
+pub(super) fn rr_gpu_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_RR_GPU_OPT"))
 }
 
 /// Common rollback for the renderer's idle VRAM and streaming changes.
@@ -66,7 +84,8 @@ impl Numbers {
             jitter: self.jitter.map(|j| if j.is_finite() { j } else { 0.0 }),
             vectors_scale: self.vectors_scale.map(|s| if s.is_finite() && s != 0.0 { s } else { 1.0 }),
             milliseconds: if self.milliseconds.is_finite() && self.milliseconds >= 0.0 { self.milliseconds } else { 16.667 },
-            before_exposure: if self.before_exposure.is_finite() && self.before_exposure > 0.0 { self.before_exposure } else { 1.0 },
+            // Subnormal divisors can flush to zero on the GPU.
+            before_exposure: if self.before_exposure.is_normal() && self.before_exposure > 0.0 { self.before_exposure } else { 1.0 },
         }
     }
 }
@@ -113,9 +132,22 @@ impl Masks {
     }
 }
 
+/// The passes bind one 2D view. Clipping just the sanitize dispatch would
+/// still leave NGX and the copy/tag paths using the original, larger extent.
+pub(super) fn fits(tex: &Tex, size: [u32; 2]) -> bool {
+    let t = tex.title;
+    !size.contains(&0) && t.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 && t.slices() == 1 && t.samples == 1
+        && t.width >= u64::from(size[0]) && t.height >= size[1]
+}
+
+pub(super) fn exposure(tex: &Tex) -> bool {
+    fits(tex, [1, 1]) && tex.title.width == 1 && tex.title.height == 1
+        && matches!(plain(DXGI_FORMAT(tex.format as i32)), DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R32_FLOAT)
+}
+
 /// The format a mask of the engine's is read in, if it is one.
 pub(super) fn mask_format(tex: &Tex, render: [u32; 2]) -> Option<DXGI_FORMAT> {
-    let large = tex.title.width >= u64::from(render[0]) && tex.title.height >= render[1] && !tex.title.volume();
+    let large = fits(tex, render);
     let format = plain(DXGI_FORMAT(tex.format as i32));
     (large && matches!(format, DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_R16_UNORM | DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R32_FLOAT)).then_some(format)
 }
@@ -172,9 +204,9 @@ const PROGRAMS: [&[u8]; 4] = [
 
 impl Made {
     fn prune(&mut self) {
-        self.left.retain(|(since, _)| since.elapsed() < GONE);
+        self.left.retain(|(since, _)| !retired(*since));
         for slot in &mut self.textures {
-            slot.take_if(|(_, _, used)| used.elapsed() >= GONE);
+            slot.take_if(|(_, _, used)| retired(*used));
         }
     }
 
@@ -182,7 +214,7 @@ impl Made {
     fn texture(&mut self, device: &ID3D12Device, which: usize, kind: Kind) -> Result<ID3D12Resource, String> {
         let trim = vram_trim();
         if !trim {
-            self.left.retain(|(since, _)| since.elapsed() < GONE);
+            self.left.retain(|(since, _)| !retired(*since));
         }
         if let Some((_, there, used)) = self.textures[which].as_mut().filter(|(of, ..)| *of == kind) {
             if trim {
@@ -258,12 +290,21 @@ pub(super) fn clean(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32;
     sanitize(device, batch, of, fill)
 }
 
+fn batch_inputs() -> bool {
+    static BATCH: OnceLock<bool> = OnceLock::new();
+    *BATCH.get_or_init(|| says("LARP_PC_DLSS_SANITIZE_BATCH"))
+}
+
+/// The resting state of private sanitize copies (`Is::Input` when batched, else `Is::Home`).
+pub(super) fn input_home() -> Is {
+    if batch_inputs() { Is::Input } else { Is::Home }
+}
+
 /// Only our private copies have this access pattern. Leave the SDK boundary in COMMON, including
 /// when evaluation is deferred to a different list or an upscaler uses legacy barriers.
 fn input_barriers(list: &ID3D12GraphicsCommandList7, inputs: [Option<&ID3D12Resource>; 2], writing: bool) {
-    static BATCH: OnceLock<bool> = OnceLock::new();
-    let batch = *BATCH.get_or_init(|| says("LARP_PC_DLSS_SANITIZE_BATCH"));
-    let home = if batch { Is::Input } else { Is::Home };
+    let home = input_home();
+    let batch = home == Is::Input;
     let (from, to) = if writing { (home, Is::Written) } else { (Is::Written, home) };
     if batch {
         turn_pair(list, inputs, from, to);
@@ -272,12 +313,50 @@ fn input_barriers(list: &ID3D12GraphicsCommandList7, inputs: [Option<&ID3D12Reso
     }
 }
 
+pub(super) type Clean = [Option<ID3D12Resource>; 2];
+
+/// Sanitization and guide conversion read the originals and write disjoint private UAVs.
+/// No dispatch consumes the clean copies until NGX. Keep the normal-to-distance dependency
+/// inside this pair of barriers and return every resource to COMMON before any SDK call.
+pub(super) fn guide_barriers(list: &ID3D12GraphicsCommandList7, guides: &[ID3D12Resource; 5], clean: [Option<&ID3D12Resource>; 2], writing: bool, raw: bool) {
+    let mut changes = [(&guides[0], Is::Home, Is::Written); 7];
+    for (i, guide) in guides.iter().enumerate() {
+        changes[i] = (guide, Is::Home, if raw && i == 2 { Is::Read } else { Is::Written });
+    }
+    let mut count = guides.len();
+    for input in clean.into_iter().flatten() {
+        changes[count] = (input, Is::Input, Is::Written);
+        count += 1;
+    }
+    if !writing {
+        for (_, from, to) in &mut changes[..count] {
+            std::mem::swap(from, to);
+        }
+    }
+    turn_batch(list, &changes[..count]);
+}
+
+/// Start a joint batch only when at least one copy was made. Otherwise the caller
+/// uses the usual guide-only barriers, including on allocation or pipeline failure.
+pub(super) fn clean_for_guides(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32; 2]); 2], guides: &[ID3D12Resource; 5]) -> Clean {
+    let (on, fill) = cleans();
+    if on { sanitize_in(device, batch, of, fill, Some(guides)) } else { [None, None] }
+}
+
+pub(super) fn joint_guides() -> bool {
+    rr_gpu_opt() && batch_inputs()
+}
+
 #[cfg(test)]
 fn clean_with(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: [(&Arc<Tex>, [u32; 2]); 2], fill: bool) -> [Option<ID3D12Resource>; 2] {
     sanitize(device, &Batch::new(list), of, fill)
 }
 
 fn sanitize(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32; 2]); 2], fill: bool) -> [Option<ID3D12Resource>; 2] {
+    sanitize_in(device, batch, of, fill, None)
+}
+
+fn sanitize_in(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32; 2]); 2], fill: bool, guides: Option<&[ID3D12Resource; 5]>) -> Clean {
     static PAIR: OnceLock<bool> = OnceLock::new();
     let list = batch.list;
     ahead(device);
@@ -300,7 +379,14 @@ fn sanitize(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32; 2]); 2]
     }
     let flags = 1 | if fill { 2 } else { 0 };
     let inputs = copies.each_ref().map(|c| c.as_ref().map(|(t, _)| t));
-    input_barriers(list, inputs, true);
+    if let Some(guides) = guides {
+        if inputs == [None, None] {
+            return [None, None];
+        }
+        guide_barriers(list, guides, inputs, true, false);
+    } else {
+        input_barriers(list, inputs, true);
+    }
     if let Some((pass, (color, cf), (vectors, vf))) = pair {
         let area = areas[0];
         let reads = [Some((&of[0].0.resource, *cf)), Some((&of[1].0.resource, *vf))];
@@ -313,12 +399,15 @@ fn sanitize(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32; 2]); 2]
             pass.run_with(device, batch, &words, &[Some((&of[i].0.resource, *format))], &[(copy, *format)], &[], area.map(|s| s.div_ceil(8)));
         }
     }
-    input_barriers(list, inputs, false);
+    if guides.is_none() {
+        input_barriers(list, inputs, false);
+    }
     copies.map(|c| c.map(|c| c.0))
 }
 
 /// Records the engine's two masks as the one of nought and one that DLSS takes. The textures are at home, and so is the mask.
-pub(super) fn mask(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, light: Option<&Arc<Tex>>, through: &Arc<Tex>, render: [u32; 2]) -> Option<ID3D12Resource> {
+pub(super) fn mask(device: &ID3D12Device, batch: &Batch, light: Option<&Arc<Tex>>, through: &Arc<Tex>, render: [u32; 2]) -> Option<ID3D12Resource> {
+    let list = batch.list;
     ahead(device);
     let seen = |tex: &'_ Arc<Tex>| mask_format(tex, render);
     let through_as = seen(through)?;
@@ -334,18 +423,17 @@ pub(super) fn mask(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, lig
     let words = [render[0], render[1], last[0], last[1], last[0], last[1], if light.is_none() { 2 } else { 0 }];
     input_barriers(list, [Some(&one), None], true);
     let reads = [light.map(|(tex, format)| (&tex.resource, format)), Some((&through.resource, through_as))];
-    pass.run(device, list, &words, &reads, &[(&one, DXGI_FORMAT_R8_UNORM)], render.map(|s| s.div_ceil(8)));
+    pass.run_with(device, batch, &words, &reads, &[(&one, DXGI_FORMAT_R8_UNORM)], &[], render.map(|s| s.div_ceil(8)));
     input_barriers(list, [Some(&one), None], false);
     Some(one)
 }
 
 /// Records the picture, as large as it is wanted, into `out`, which is being written. `false`: it cannot be.
-pub(super) fn large(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: &Arc<Tex>, out: (&ID3D12Resource, DXGI_FORMAT), render: [u32; 2], output: [u32; 2]) -> bool {
+pub(super) fn large(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: super::passes::Seen, out: super::passes::Seen, render: [u32; 2], output: [u32; 2]) -> bool {
     ahead(device);
     let mut made = held(&MADE);
     let Some(pass) = made.as_mut().and_then(|m| m.large.as_mut()) else { return false };
-    let seen = (&color.resource, plain(DXGI_FORMAT(color.format as i32)));
-    pass.run(device, list, &[output[0], output[1], render[0], render[1]], &[Some(seen)], &[out], output.map(|s| s.div_ceil(8)));
+    pass.run(device, list, &[output[0], output[1], render[0], render[1]], &[Some(color)], &[out], output.map(|s| s.div_ceil(8)));
     true
 }
 

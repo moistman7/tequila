@@ -204,6 +204,11 @@ impl Part {
     }
 }
 
+/// Both ordinary and raw local-light traces consume the card's culled tile list.
+pub(super) fn lamp_trace(hash: u64) -> bool {
+    matches!(Part::of(hash), Some((Group::Lamps, Part::Trace | Part::Packed)))
+}
+
 /// What a group's programs did in this run.
 struct Run {
     /// How its last chain went ([`AS_BEFORE`], [`RAW`] or [`RAW_PACKED`]); nought before the first.

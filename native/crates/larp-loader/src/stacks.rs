@@ -1,4 +1,4 @@
-//! Where every thread is: `LARP_STACKS=<seconds>[,<seconds>...]` prints
+//! Where every thread is: `LARP_STACKS=<seconds>[,<seconds>...]` logs
 //! each thread's unwound stack as `module+rva` that many seconds after
 //! [`dump_stacks_on_schedule`], to find what a title waits on.
 
@@ -8,7 +8,9 @@ use std::io::Write;
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree, NTSTATUS, STATUS_NO_MORE_ENTRIES, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry,
 };
@@ -16,15 +18,16 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
-    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, GetThreadId,
+    OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
+    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE, WaitForSingleObject,
 };
 
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
 use crate::crash::{MAX_FRAMES, locate, unwind_into, within_limits};
 
-/// Reads `LARP_STACKS` and, if set, starts a thread that prints every
+/// Reads `LARP_STACKS` and, if set, starts a thread that logs every
 /// thread's stack at each listed time (seconds from now).
 pub fn dump_stacks_on_schedule() {
     let Ok(list) = std::env::var("LARP_STACKS") else {
@@ -169,7 +172,59 @@ impl Drop for Thread {
     }
 }
 
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// Opens the thread behind `thread` in the list of `process` (null: its first).
+    fn NtGetNextThread(
+        process: HANDLE,
+        thread: HANDLE,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        next: *mut HANDLE,
+    ) -> NTSTATUS;
+}
+
+/// The numbers of this process's other threads.
+///
+/// The process itself is asked, not a snapshot. That one has the threads of every process on the PC, and each step through it maps and unmaps a view
+/// in this one, for which everybody who needs memory waits. The renderer looks twice every five seconds (`driver::look`, `driver::aside`): with 5100
+/// threads on a PC that took 140 to 340 ms in play, with frames of 50 to 200 ms in it. This takes a fifth of a millisecond for 150 threads.
 fn ids_of_others() -> Vec<u32> {
+    const TRIES: usize = 20;
+    (0..TRIES).find_map(|_| ids_from_process()).unwrap_or_else(ids_from_snapshot)
+}
+
+/// Nothing: Windows does not say, or the list was cut short. (It ends where the thread it goes on from has ended in the meantime.)
+fn ids_from_process() -> Option<Vec<u32>> {
+    const ACCESS: u32 = THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE;
+    // SAFETY: a plain query.
+    let me = unsafe { GetCurrentThreadId() };
+    let (mut ids, mut last) = (Vec::with_capacity(256), std::ptr::null_mut());
+    loop {
+        let mut next = std::ptr::null_mut();
+        // SAFETY: goes from a thread that is open to the next one, which is open then; the former is closed behind that, once.
+        let (status, ended) = unsafe {
+            let status = NtGetNextThread(GetCurrentProcess(), last, ACCESS, 0, 0, &mut next);
+            let ended = status != 0 && !last.is_null() && WaitForSingleObject(last, 0) != WAIT_TIMEOUT;
+            if !last.is_null() {
+                CloseHandle(last);
+            }
+            (status, ended)
+        };
+        if status != 0 {
+            return (status == STATUS_NO_MORE_ENTRIES && !ended).then_some(ids);
+        }
+        // SAFETY: it is open.
+        let id = unsafe { GetThreadId(next) };
+        if id != 0 && id != me {
+            ids.push(id);
+        }
+        last = next;
+    }
+}
+
+fn ids_from_snapshot() -> Vec<u32> {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (
@@ -199,26 +254,44 @@ fn ids_of_others() -> Vec<u32> {
     ids
 }
 
-/// Prints every other thread's stack to stderr.
+/// Says where every other thread is, as warnings: those are in the log's file at once, and what the program writes to stderr by itself is in no
+/// player's report. (Where no log takes warnings, stderr has it.)
 pub fn dump_stacks() {
+    if tracing::enabled!(tracing::Level::WARN) {
+        tell_stacks(|text| tracing::warn!("{text}"));
+    } else {
+        let mut stderr = std::io::stderr();
+        tell_stacks(|text| {
+            let _ = writeln!(stderr, "{text}");
+        });
+    }
+}
+
+/// How many threads there are, and then each of them at once: the program may end before the last one.
+fn tell_stacks(mut say: impl FnMut(&str)) {
     let threads = Thread::others();
-    let mut stderr = std::io::stderr();
-    let _ = writeln!(stderr, "larp: stacks of {} threads", threads.len());
+    say(&format!("larp: stacks of {} threads", threads.len()));
     let mut frames = Vec::new();
     for thread in threads {
+        // (It runs again when this comes back. Whoever writes the log may wait for it.)
         thread.stack(&mut frames);
         let (priority, base) = thread.basic().map_or((0, 0), |b| (b.priority, b.base_priority));
-        let _ = writeln!(
-            stderr,
+        let head = format!(
             "  thread {} \"{}\" start {} priority {priority} (base {base})",
             thread.id,
             thread.name(),
             locate(start_of(thread.handle))
         );
-        for (i, &pc) in frames.iter().enumerate() {
-            let _ = writeln!(stderr, "    #{i:<2} {}", locate(pc as usize));
-        }
+        say(&with_frames(head, frames.iter().map(|&pc| locate(pc as usize))));
     }
+}
+
+/// A line for the thread, and one for each of its frames.
+fn with_frames(mut text: String, frames: impl Iterator<Item = String>) -> String {
+    for (i, frame) in frames.enumerate() {
+        text += &format!("\n    #{i:<2} {frame}");
+    }
+    text
 }
 
 fn start_of(thread: HANDLE) -> usize {
@@ -295,5 +368,99 @@ mod tests {
         thread.stack(&mut frames);
         assert!(frames.is_empty());
         assert_eq!(Thread::function(0x10), 0x10);
+    }
+
+    /// Keeps what is said, as the log's file does.
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl tracing::Subscriber for Log {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0.lock().unwrap().push((*event.metadata().level(), message.0));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn the_stacks_of_a_game_that_hangs_are_in_the_log() {
+        let (go_on, waits) = std::sync::mpsc::channel::<()>();
+        let (here, there) = std::sync::mpsc::channel();
+        let one = std::thread::Builder::new().name("the one that hangs".into()).spawn(move || {
+            here.send(()).unwrap();
+            waits.recv().unwrap();
+        });
+        there.recv().unwrap();
+        let said = std::sync::Arc::default();
+        tracing::subscriber::with_default(Log(std::sync::Arc::clone(&said)), dump_stacks);
+        go_on.send(()).unwrap();
+        one.unwrap().join().unwrap();
+        let said = said.lock().unwrap();
+        // Warnings: those don't wait for the thread that writes the log.
+        assert!(said.iter().all(|(level, _)| *level == tracing::Level::WARN));
+        let (first, threads) = said.split_first().expect("how many there are");
+        assert_eq!(first.1, format!("larp: stacks of {} threads", threads.len()));
+        let hangs = threads.iter().find(|(_, text)| text.contains("\"the one that hangs\" start ")).expect("it is among them");
+        let frames: Vec<&str> = hangs.1.lines().skip(1).collect();
+        assert!(frames.len() > 2, "{}", hangs.1);
+        assert!(frames.iter().enumerate().all(|(i, line)| line.starts_with(&format!("    #{i:<2} "))), "{}", hangs.1);
+    }
+
+    #[test]
+    fn a_thread_and_its_frames_are_a_line_each() {
+        let frames = ["ntdll.dll+0x1", "tequila.exe+0x2"].map(str::to_owned);
+        assert_eq!(with_frames("  thread 7".into(), frames.into_iter()), "  thread 7\n    #0  ntdll.dll+0x1\n    #1  tequila.exe+0x2");
+        assert_eq!(with_frames("  thread 8".into(), std::iter::empty()), "  thread 8");
+    }
+
+    #[test]
+    fn the_process_knows_all_of_its_threads() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        const STAY: usize = 40;
+        static HERE: AtomicUsize = AtomicUsize::new(0);
+        let (over, stop) = (&AtomicBool::new(false), &std::sync::Barrier::new(STAY + 1));
+        let mine = &std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..STAY {
+                s.spawn(move || {
+                    // SAFETY: a plain query.
+                    mine.lock().unwrap().push(unsafe { GetCurrentThreadId() });
+                    HERE.fetch_add(1, SeqCst);
+                    stop.wait();
+                });
+            }
+            // Others begin and end all the time.
+            s.spawn(move || while !over.load(SeqCst) {
+                std::thread::spawn(|| ()).join().unwrap();
+            });
+            while HERE.load(SeqCst) < STAY {
+                std::thread::yield_now();
+            }
+            let mine = mine.lock().unwrap().clone();
+            let looks = (0..2000).filter_map(|_| ids_from_process());
+            let whole = looks.map(|ids| assert!(mine.iter().all(|id| ids.contains(id)), "{ids:?}")).count();
+            let snapshot = ids_from_snapshot();
+            over.store(true, SeqCst);
+            stop.wait();
+            assert!(whole > 1000, "{whole}");
+            assert!(mine.iter().all(|id| snapshot.contains(id)));
+        });
     }
 }

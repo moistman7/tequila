@@ -23,6 +23,7 @@ fn a_preparation_goes_by_our_own_programs_and_lists() {
     assert!(of.starts_with(b"a card") && has(OFTEN) && has(created::MET) && has(b"0123:7"));
     assert!(has(&super::super::pack::ours().to_le_bytes()), "a version with other programs of its own prepares again");
     assert!(has(&super::super::renewed::named().to_le_bytes()), "and one with newer programs, or another choice of them");
+    assert_eq!(has(b"static aniso 16"), super::super::samplers::programs_finer(), "other samplers in programs are other pipelines");
 }
 
 #[test]
@@ -78,6 +79,68 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
 }
 
 #[test]
+fn windows_cache_ratio_keeps_driver_cache_when_truncated() {
+    const MIB: u64 = 1 << 20;
+    assert!(windows_cache_healthy(0, 0));
+    assert!(windows_cache_healthy(10 * MIB, 511 * MIB));
+    assert!(!windows_cache_healthy(298 * MIB, 3715 * MIB));
+    assert!(windows_cache_healthy(1500 * MIB, 3715 * MIB));
+    let code = 4000 * MIB;
+    assert!(windows_cache_healthy(code / 4, code));
+    assert!(!windows_cache_healthy(code / 4 - 1, code));
+}
+
+#[test]
+fn each_choice_of_the_players_has_a_marker_of_its_own() {
+    use ReadyState::{Missing, WithoutWindowsCache};
+    let folder = test_folder("ready-choices");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (card, other) = ([7; compiled::HEAD], [8; compiled::HEAD]);
+    let list = |card: [u8; compiled::HEAD], entries: usize| std::fs::write(folder.join(compiled::LIST), [&card[..], &vec![1; 48 * entries]].concat()).unwrap();
+    let plain = |program: &str, card: &[u8], seconds: &str| Ready::new(&folder, Path::new(program), &goes_by(card, seconds), &[]);
+    let of = |card: [u8; compiled::HEAD], seconds: &str| plain("game.exe", &card, seconds).choices(seconds, card);
+    let start = |ready: &Ready| {
+        let state = ready.check();
+        if state == Missing {
+            ready.no_longer();
+            ready.say(None).unwrap();
+        }
+        state
+    };
+    list(card, 5);
+    // There and back: each is looked at once.
+    let states = ["", "0123:80", "", "0123:80", ""].map(|seconds| start(&of(card, seconds)));
+    assert_eq!(states, [Missing, Missing, WithoutWindowsCache, WithoutWindowsCache, WithoutWindowsCache]);
+    // As it was before, with one marker, every change is.
+    assert_eq!(["", "0123:80", "", "0123:80"].map(|seconds| start(&plain("game.exe", &card, seconds))), [Missing; 4]);
+    // Some of what is kept was lost: what one choice compiles anew does not speak for the other, however long the list is then.
+    list(card, 3);
+    assert_eq!(start(&of(card, "")), Missing);
+    list(card, 9);
+    assert_eq!((start(&of(card, "")), of(card, "0123:80").check()), (WithoutWindowsCache, Missing));
+    // Another driver's start takes away what the first one's say, the one marker of before too: the files are begun anew behind it.
+    let before = plain("game.exe", &card, "0123:80");
+    start(&before);
+    assert_eq!((before.check(), of(card, "").check()), (WithoutWindowsCache, WithoutWindowsCache));
+    of(other, "").no_longer();
+    assert_eq!((before.check(), of(card, "").check()), (Missing, Missing));
+    assert_eq!(start(&of(card, "")), Missing);
+    // Another driver began the files anew, and no start said so. Back with the first one nothing of it is there, though the list is longer.
+    assert_eq!(start(&of(card, "0123:80")), Missing);
+    list(other, 20);
+    assert_eq!(of(card, "").check(), Missing);
+    assert_eq!((start(&of(other, "")), start(&of(other, ""))), (Missing, WithoutWindowsCache));
+    // The same choices of a program at another path, whose marker stays when this one's go.
+    let elsewhere = plain("other.exe", &other, "").choices("", other);
+    assert_eq!(start(&elsewhere), Missing);
+    of(other, "").no_longer();
+    assert_eq!((of(other, "").check(), elsewhere.check()), (Missing, WithoutWindowsCache));
+    assert!(gone_from(&folder, false).unwrap() >= 2);
+    assert_eq!(elsewhere.check(), Missing, "a player who wants it looked at again gets that for all choices");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn ready_requires_the_windows_cache_it_recorded() {
     const CHILD: &str = "TEQUILA_TEST_READY_CACHE";
     const FILE: &str = r"D3DSCache\abc\card_VEN_10DE.dxcache";
@@ -105,6 +168,7 @@ fn ready_requires_the_windows_cache_it_recorded() {
     std::fs::write(folder.join(compiled::LIST), [1; 64]).unwrap();
     ready.say(Some(&place)).unwrap();
     assert_eq!(ready.check(), ReadyState::WithWindowsCache);
+    assert_eq!(ready.said(), Some((64, place.clone())), "the marks of what Windows lost go by the same place");
     ready.say(Some(&Place { bytes: place.bytes + 1, ..place.clone() })).unwrap();
     assert_eq!(ready.check(), ReadyState::Missing, "Windows' file shrank");
     ready.say(Some(&Place { made: place.made + 1, ..place })).unwrap();
@@ -132,6 +196,11 @@ fn what_says_that_nothing_is_missing_goes_first() {
     assert!(there(compiled::LIST) && there(compiled::CODE));
     assert_eq!(gone_from(&folder, true).unwrap(), 2);
     assert!(there("places.bin"));
+    // Whoever has it looked at again may have what Windows lost repaired once more; what waits to be repaired still is.
+    ["ready-1.bin", "repaired-1.bin", "stale-1.bin", "finished-1.bin"].into_iter().for_each(write);
+    assert_eq!(gone_from(&folder, false).unwrap(), 2);
+    assert!(there("stale-1.bin") && there("finished-1.bin"));
+    assert_eq!(gone_from(&folder, true).unwrap(), 2);
     std::fs::remove_dir_all(folder).unwrap();
 }
 
@@ -384,14 +453,14 @@ fn mixed_compiler_jobs() {
     let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(kept)).unwrap().finishing(None);
     for expected in [9, 0] {
         let last = std::cell::Cell::new(Far::default());
-        all(&pipelines, &pack, &[], drawn.clone(), 4, When::Before, &|far| { last.set(far); true }).unwrap();
+        all(&pipelines, &pack, &[], drawn.clone(), 4, When::Before, None, &std::collections::HashMap::new(), &|far| { last.set(far); true }).unwrap();
         let far = last.get();
         assert_eq!((far.missing, far.made, far.first), (expected, expected, 0));
         assert_eq!((far.done, far.early_done), (far.work, far.early));
         for (of, quad) in &drawn {
-            assert_eq!(pipelines.missing(of, *quad).unwrap(), Missing::Nothing);
+            assert_eq!(pipelines.missing(of, *quad).unwrap().0, Missing::Nothing);
         }
-        assert_eq!(pipelines.missing(&Pipeline::compute(2, 0), false).unwrap(), Missing::Nothing);
+        assert_eq!(pipelines.missing(&Pipeline::compute(2, 0), false).unwrap().0, Missing::Nothing);
     }
     drop(pipelines);
     assert_eq!(crate::d3d::tests::complaints(&gpu.device), Vec::<String>::new());
@@ -635,7 +704,7 @@ fn without_a_list_the_compute_programs_are_compiled() {
     let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(kept)).unwrap();
     let run = |lists: &[PathBuf]| {
         let last = std::cell::Cell::new(Far::default());
-        let (_, whole) = all(&pipelines, &pack, lists, Vec::new(), 2, When::Before, &|far| (last.set(far), true).1).unwrap();
+        let (_, whole) = all(&pipelines, &pack, lists, Vec::new(), 2, When::Before, None, &HashMap::new(), &|far| (last.set(far), true).1).unwrap();
         (last.get().missing, last.get().made, whole)
     };
     let no_list = [folder.join("not there")];
@@ -685,7 +754,7 @@ fn what_is_left_goes_on_beside_the_game() {
     let last = std::cell::Cell::new(Far::default());
     let run = |pipelines: &Pipelines, when, most: u32| {
         let look = |far: Far| (last.set(far), far.made < most).1;
-        let (_, whole) = all(pipelines, &pack, std::slice::from_ref(&list), Vec::new(), 1, when, &look).unwrap();
+        let (_, whole) = all(pipelines, &pack, std::slice::from_ref(&list), Vec::new(), 1, when, None, &HashMap::new(), &look).unwrap();
         (whole, last.get().missing, last.get().made)
     };
     // The player goes on after the first of them.
@@ -695,7 +764,7 @@ fn what_is_left_goes_on_beside_the_game() {
     drop(before);
     // The game: by itself it does nothing about the rest, however long it runs.
     let game = open();
-    let left = || (1..=24).filter(|&hash| game.missing(&Pipeline::compute(hash, 0), false).unwrap() != Missing::Nothing).count() as u32;
+    let left = || (1..=24).filter(|&hash| game.missing(&Pipeline::compute(hash, 0), false).unwrap().0 != Missing::Nothing).count() as u32;
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(left(), 24 - made);
     assert_eq!(run(&game, When::Beside, u32::MAX), (true, 24 - made, 24 - made));
@@ -755,7 +824,7 @@ fn another_process_compiles_what_is_missing() {
         let (kept, list) = work_in(&folder);
         let pack = Arc::new(Pack::open(&pack).unwrap());
         let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(open(&kept).unwrap())).unwrap();
-        let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept)));
+        let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept), false));
         let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed());
         gone(if ended.is_ok() { 0 } else { 5 });
     }
@@ -825,6 +894,99 @@ fn another_process_compiles_what_is_missing() {
     drop(held);
     // And one that is not there.
     assert!(by_another(Command::new(folder.join("nobody.exe")), &mut |_| true).is_err());
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A driver whose compiler crashes on one pipeline, takes memory without end over another, and crashes once on a third: all others are made, the two are
+/// on the list, and the next start does not come near them. Where it crashes on ours for the sun's shadow, the title's own is made in the same go. (Programs of our own: the game's are not needed.)
+#[test]
+fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
+    use crate::render::broken::tests::{CRASHES, ONCE, TAKEN, crash_on_purpose};
+    const OF: &str = "TEQUILA_TEST_CRASHING";
+    const ALL: u64 = 12;
+    const SHADOW: u64 = 0xbe6c_e5d8_49d5_1127;
+    let Some(gpu) = Gpu::get() else { return };
+    let open = |folder: &Path| Compiled::open(folder, compiled::card(&gpu.device).unwrap()).unwrap();
+    let files = |folder: &Path| (folder.join("kept"), folder.join("some.pack"), folder.join("some.pipelines"), folder.join("starts"));
+    if let Some(folder) = std::env::var_os(OF).map(PathBuf::from) {
+        let (kept, pack, list, starts) = files(&folder);
+        let before = std::fs::read(&starts).unwrap_or_default();
+        std::fs::write(&starts, [&before[..], b"x"].concat()).unwrap();
+        larp_core::logging::init();
+        crash_on_purpose(&"the start");
+        let before = Memory::now().unwrap().own;
+        filling::watch(move |now| now.own > before + 6 * TAKEN as u64);
+        let pack = Arc::new(Pack::open(&pack).unwrap());
+        let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(open(&kept))).unwrap();
+        let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept), false)).without(known_broken(&gpu.device, Some(&kept)));
+        let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed());
+        gone(if ended.is_ok() { 0 } else { 5 });
+    }
+    let folder = test_folder("crashing");
+    std::fs::create_dir_all(folder.join("kept")).unwrap();
+    let (kept, pack, list, starts) = files(&folder);
+    let mut programs = Vec::new();
+    for hash in 1..=ALL {
+        let Some(code) = program("cs_6_0", &format!("[numthreads({hash}, 1, 1)] void main() {{}}")) else { return };
+        programs.push((hash, 3, 0, Data::of(COMPUTE).written(), code));
+    }
+    for (form, wide) in [(0, 1), (crate::render::pack::TITLES, 2)] {
+        let Some(code) = program("cs_6_0", &format!("[numthreads(1, {wide}, 1)] void main() {{}}")) else { return };
+        programs.push((SHADOW, 3, form, Data::of(COMPUTE).written(), code));
+    }
+    std::fs::write(&pack, crate::render::pack::tests::written(&programs)).unwrap();
+    let words = |hash: u64| [&[1, 5][..], &hash.to_le_bytes(), &[0]].concat();
+    let records = (1..=ALL).chain([SHADOW]).flat_map(|hash| [&(words(hash).len() as u32).to_le_bytes()[..], &words(hash)].concat());
+    std::fs::write(&list, created::TAG.iter().copied().chain(records).collect::<Vec<u8>>()).unwrap();
+    // (From a place of its own, always the same: Windows' file of finished code belongs to the path, and the tests beside this one use it, too.)
+    let program = folder.with_file_name("crashing.exe");
+    std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    let start = |crashes: &str| {
+        let mut other = Command::new(&program);
+        other.args(["--exact", "render::prepare::tests::a_pipeline_the_driver_crashes_on_does_not_stop_the_others", "--test-threads=1"]);
+        other.env(OF, &folder).env(CRASHES, crashes).env(ONCE, folder.join("crashed")).stdout(std::process::Stdio::null());
+        let _ = std::fs::remove_file(&starts);
+        let mut all = Vec::new();
+        let came = by_another(other, &mut |far| (all.push(far), true).1).map(|(whole, _)| whole);
+        (came, *all.last().unwrap(), std::fs::read(&starts).unwrap().len(), all.is_sorted_by_key(|far| far.done))
+    };
+    let named = || {
+        let text = std::fs::read_to_string(kept.join(broken::FILE)).unwrap_or_default();
+        let mut all: Vec<String> = text.lines().skip(1).map(|line| line.split_once(' ').unwrap().1.to_owned()).collect();
+        all.sort();
+        all
+    };
+    const CRASHING: &str = "0000000000000003,0000000000000008!,0000000000000005?,be6ce5d849d51127~";
+    let (came, far, count, forward) = start(CRASHING);
+    println!("{came:?}, {far:?}, {count} starts");
+    assert_eq!(came, Ok(true));
+    assert!(forward && far.made == far.missing && far.done == far.work, "{far:?}");
+    assert_eq!(named(), ["compute 0000000000000003", "compute 0000000000000008", "compute be6ce5d849d51127"]);
+    // (With the title's own for the shadow.)
+    assert_eq!(open(&kept).len() as u64, ALL - 2 + 1);
+    // Each of the three crashed twice, among others or alone; the other once at the most by itself.
+    assert!((4..=8).contains(&count), "{count} starts");
+    // The next start leaves them alone and has nothing left to do.
+    let (came, far, count, _) = start(CRASHING);
+    assert_eq!((came, far.looked as u64, far.missing, count), (Ok(true), ALL + 1, 0, 1));
+    // In play their draws have nothing to wait for, and the reason has the name; the others come from disk.
+    {
+        let pack = Arc::new(Pack::open(&pack).unwrap());
+        let pipelines = Pipelines::with(&gpu.device, pack, 2, Some(open(&kept))).unwrap().without(known_broken(&gpu.device, Some(&kept)));
+        let of = |hash| Pipeline { compute: Some(hash), mesh: None, vertex: None, pixel: None, graphics: None, form: 0 };
+        let made = [3, 4, 5, SHADOW].map(|hash| pipelines.get(&of(hash), false));
+        let there = made.each_ref().map(|made| made.wait(Duration::from_secs(20)).is_some());
+        assert_eq!((there, pipelines.stats().from_disk), ([false, true, true, true], 3));
+        let why = made[0].failed().unwrap();
+        println!("{why}");
+        assert!(why.starts_with("compute 0000000000000003: this driver's compiler crashes on it"), "{why}");
+        assert_eq!(pipelines.keep(&of(3), false), Ok(false));
+    }
+    // Where it crashes whatever it does, it ends after a few tries, and no pipeline is blamed.
+    let (came, _, count, _) = start("the start");
+    assert!(came.is_err_and(|why| why.contains("ended with")) && count == Runs::IDLE as usize, "{count} starts");
+    assert_eq!(named().len(), 3);
+    let _ = std::fs::remove_file(&program);
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -909,12 +1071,53 @@ fn a_new_beginning_takes_away_only_what_can_be_compiled_again() {
         all.sort();
         all
     };
-    for name in ["pipelines.bin", "pipelines.list", "ready-1.bin", "finished-2.bin", "created.bin", "drawn.bin", "places.bin", "ready-notes.txt"] {
+    for name in ["pipelines.bin", "pipelines.list", "broken.txt", "ready-1.bin", "finished-2.bin", "created.bin", "drawn.bin", "places.bin", "ready-notes.txt"] {
         std::fs::write(at.join(name), "x").unwrap();
     }
     assert_eq!(gone_from(&at, false).unwrap(), 1);
-    assert_eq!(there().len(), 7);
-    assert_eq!(gone_from(&at, true).unwrap(), 3);
+    assert_eq!(there().len(), 8);
+    assert_eq!(gone_from(&at, true).unwrap(), 4);
     assert_eq!(there(), ["created.bin", "drawn.bin", "places.bin", "ready-notes.txt"]);
     std::fs::remove_dir_all(&at).unwrap();
+}
+
+/// Everything is made, and the process that made it hangs at its end: the game begins all the same, and that everything is there is known. (It needs no
+/// card.)
+#[test]
+fn the_game_does_not_wait_for_a_process_that_is_through_and_stays() {
+    const HANGS: &str = "TEQUILA_TEST_HANGS";
+    if std::env::var_os(HANGS).is_some() {
+        let game = ByGame::handed().unwrap();
+        game.goes_on(Far { looked: 10, ..Far::default() });
+        game.sheet.whole.store(1, Release);
+        std::thread::sleep(Duration::from_secs(120));
+        gone(0);
+    }
+    let mut other = Command::new(std::env::current_exe().unwrap());
+    other.args(["--exact", "render::prepare::tests::the_game_does_not_wait_for_a_process_that_is_through_and_stays", "--test-threads=1"]);
+    other.env(HANGS, "1").stdout(std::process::Stdio::null());
+    let (began, mut last) = (Instant::now(), Far::default());
+    let came = by_another(other, &mut |far| (last = far, true).1).map(|(whole, _)| whole);
+    assert_eq!((came, last.looked), (Ok(true), 10));
+    let took = began.elapsed();
+    assert!(took >= LEAVES && took < LEAVES + Duration::from_secs(20), "{took:?}");
+}
+
+#[test]
+fn a_driver_that_does_not_come_back_is_noticed() {
+    use std::os::windows::process::ExitStatusExt;
+    let began = Instant::now();
+    let mut still = Still::new(began);
+    let mut at = |s: u64, made| still.look(made, began + Duration::from_secs(s)).as_secs();
+    assert_eq!([at(1, 0), at(2, 0), at(3, 1), at(4, 1), at(5, 1)], [1, 2, 0, 1, 2]);
+    // The PC slept for an hour: that says nothing of the driver.
+    assert_eq!((at(3605, 1), at(3606, 2)), (3, 0));
+    // Whoever started that process goes on as after a crash.
+    assert!(crashed(ExitStatus::from_raw(STOOD_STILL)));
+}
+
+#[test]
+fn the_other_process_has_a_log_of_its_own() {
+    assert_eq!(own_log(Path::new(r"C:\logs\tequila-native.log")), Some(PathBuf::from(r"C:\logs\tequila-native-prepare.log")));
+    assert_eq!(own_log(Path::new("")), None);
 }

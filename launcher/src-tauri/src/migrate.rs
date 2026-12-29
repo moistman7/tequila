@@ -180,6 +180,9 @@ fn summarize_launch_options(cfg: &Config) -> String {
     if let Some(km) = l.kept_mips_mb {
         parts.push(format!("Mip Cache {km} MB"));
     }
+    if let Some(mb) = l.card_budget {
+        parts.push(format!("Card VRAM Budget {mb} MB"));
+    }
     parts.push(format!("{} workers", l.subrender_workers));
     parts.join(" · ")
 }
@@ -534,13 +537,19 @@ pub fn import_from_vk(
 
         // Merge launch options with TEQUILA's safety invariants
         let mut launch = vcfg.launch;
-        // (VK's file knows neither: what Tequila had stays.)
+        // (VK's file knows none of these: what Tequila had stays.)
         launch.engine = current_config.launch.engine.clone();
         launch.fg_camera = current_config.launch.fg_camera.clone();
+        launch.frame_cap = current_config.launch.frame_cap.clone();
+        launch.debug_vars = current_config.launch.debug_vars.clone();
+        launch.allow_dev_updates = current_config.launch.allow_dev_updates;
+        // (Nor this mark, without which the next start moves the imported Series S to Series X.)
+        launch.console_reviewed = true;
         launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
         if launch.rt != "hardware" {
             launch.rt = "hardware".into();
         }
+        launch.drop_idle_card_budget(crate::settings::detected_vram);
         current_config.launch = launch;
         // Note: current_config.paths.larp_exe, current_config.paths.shader_replace,
         // current_config.paths.data_dir, current_config.paths.cache_dir and
@@ -1378,12 +1387,16 @@ pub fn import_from_tequila(
             current_config.paths.data_dir = teq_data_dir.clone();
         }
         let mut launch = tcfg.launch;
+        // Where this install's updates come from is its own choice, and so is what is being tried here.
+        launch.allow_dev_updates = current_config.launch.allow_dev_updates;
+        launch.debug_vars = current_config.launch.debug_vars.clone();
         if launch.subrender_workers != 0 {
             launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
         }
         if launch.rt != "hardware" {
             launch.rt = "hardware".into();
         }
+        launch.drop_idle_card_budget(crate::settings::detected_vram);
         current_config.launch = launch;
         current_config.repair_values();
         imported_sections.push("Game paths & launch options".to_owned());
@@ -1483,6 +1496,7 @@ mod tests {
                 ultrawide: true,
                 mip_bias: Some(-0.6),
                 kept_mips_mb: Some(2048),
+                card_budget: Some(64),
                 subrender_workers: 8,
                 ..LaunchOptions::default()
             },
@@ -1515,6 +1529,8 @@ mod tests {
             launch: LaunchOptions {
                 engine: crate::config::ENGINE_NATIVE.into(),
                 fg_camera: crate::config::FG_CAMERA_PROJECTION.into(),
+                frame_cap: "120".into(),
+                allow_dev_updates: false,
                 ..LaunchOptions::default()
             },
             theme: Theme::default(), // sunset (default theme)
@@ -1532,6 +1548,7 @@ mod tests {
         assert!(preview.has_bindings_ini);
         assert!(preview.has_launcher_config);
         assert!(preview.detected_options_summary.contains("Series X"));
+        assert!(preview.detected_options_summary.contains("Card VRAM Budget 64 MB"), "a limit is not taken over unseen");
 
         // 2. Import all 4 sections
         let report = import_from_vk(
@@ -1576,6 +1593,8 @@ mod tests {
         assert_eq!(report.config.theme.preset, "sunset");
         assert_eq!(report.config.launch.engine, crate::config::ENGINE_NATIVE);
         assert_eq!(report.config.launch.fg_camera, crate::config::FG_CAMERA_PROJECTION);
+        assert_eq!(report.config.launch.frame_cap, "120");
+        assert!(!report.config.launch.allow_dev_updates);
 
         // Verify VK paths & options were imported
         assert_eq!(report.config.paths.game_dir, vk_game);
@@ -1583,6 +1602,7 @@ mod tests {
         assert_eq!(report.config.launch.console, "series-x");
         assert!(report.config.launch.ultrawide);
         assert_eq!(report.config.launch.mip_bias, Some(-0.6));
+        assert_eq!(report.config.launch.card_budget, Some(64), "a real limit is kept");
         assert_eq!(report.config.paths.bindings, teq_base.join("bindings.ini"));
 
         // Verify copied data
@@ -1646,6 +1666,20 @@ mod tests {
         assert_eq!(import(), ours);
         game(&theirs, &all);
         assert_eq!(import(), theirs);
+    }
+
+    #[test]
+    fn an_imported_series_s_is_not_moved_to_series_x_at_the_next_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vodka = tmp.path().join("app.skuza.vodka");
+        let base = tmp.path().join("app.tequila.launcher");
+        fs::create_dir_all(&vodka).unwrap();
+        // As VODKA writes it: without the mark.
+        fs::write(vodka.join("launcher-config.json"), r#"{"launch":{"console":"series-s"}}"#).unwrap();
+        let options = VkImportOptions { saves: false, settings: false, bindings: false, launcher_options: true };
+        import_from_vk(&base, Config::initial(&base), &vodka, &options).unwrap();
+        let saved = Config::parse_saved(&fs::read(base.join("launcher-config.json")).unwrap()).unwrap();
+        assert_eq!((saved.launch.console.as_str(), saved.launch.console_reviewed), ("series-s", true));
     }
 
     #[test]
@@ -1746,6 +1780,7 @@ mod tests {
             launch: LaunchOptions {
                 console: "series-x".into(),
                 subrender_workers: 7,
+                allow_dev_updates: true,
                 ..LaunchOptions::default()
             },
             theme: Theme { preset: "obsidian".into(), colors: Default::default() },
@@ -1777,6 +1812,7 @@ mod tests {
                 bindings: active_bindings.clone(),
                 shader_replace: new_teq.join("shader-replace"),
             },
+            launch: LaunchOptions { allow_dev_updates: false, ..LaunchOptions::default() },
             theme: Theme::default(),
             ..Config::default()
         };
@@ -1827,6 +1863,7 @@ mod tests {
         assert_eq!(report.config.theme.preset, "sunset");
         assert_eq!(report.config.paths.game_dir, old_game);
         assert_eq!(report.config.launch.console, "series-x");
+        assert!(!report.config.launch.allow_dev_updates);
         // Mods & VISE copied!
         assert_eq!(fs::read(new_teq.join("mods").join("trainer.asi")).unwrap(), b"TRAINER");
         assert_eq!(fs::read(new_teq.join("native").join("mods").join("extra.dll")).unwrap(), b"EXTRA");

@@ -32,7 +32,7 @@ use base::game::settings::{SETTINGS, Setting, Target, When, size_of};
 use crate::settings;
 
 pub use extra::{by_menu, set_by_menu};
-pub(crate) use extra::set_by_rows;
+pub(crate) use extra::{alt_enter_switched, set_by_rows};
 pub(crate) use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input_with_state};
 
 /// An option's value: one of its choices, or none, which is what it is by itself.
@@ -57,6 +57,8 @@ impl Opt {
         crate::settings::held_until_start(self.def.key).map_or(self.def.when, When::Start)
     }
 
+    // (Darner's log says it so; the menu shows `display_text`.)
+    #[allow(dead_code)]
     fn text(&self, pick: Pick) -> String {
         match (pick, self.def.target.layer_default(), self.title) {
             (Some(i), ..) => self.def.choices[i].text.to_owned(),
@@ -230,12 +232,28 @@ fn display_choice(target: Target, text: &str) -> String {
 fn ours_status(target: Target) -> String {
     match target {
         Target::FrameGeneration | Target::FrameGenerator => crate::render::generate::status(),
+        Target::UpscalerScale => settings::drawn_status(),
         _ => String::new(),
     }
 }
 
 fn menu_path(settings: &Path) -> PathBuf {
     settings.with_file_name("menu_style.ini")
+}
+
+/// A row of the menu's own file set from elsewhere (the F10 menu's controller rows), so that the next start
+/// begins with it ([`base::begin`]) and this menu shows it too.
+pub(crate) fn keep_row(key: &str, value: &str) {
+    match STATE.try_lock() {
+        Ok(mut s) => match s.as_mut() {
+            Some(s) => {
+                menu::set_value(s, key, Some(value));
+                tracing::info!("settings       menu: {key} = {value} (kept for the next start)");
+            }
+            None => tracing::info!("settings       menu: {key} not kept, the menu has no file yet"),
+        },
+        Err(_) => tracing::info!("settings       menu: {key} not kept, the menu is busy"),
+    }
 }
 
 /// A file's text, in whatever way an editor wrote it.

@@ -43,6 +43,11 @@ pub(crate) fn brief(text: &str) {
     tell(Event::Changed);
 }
 
+#[cfg(test)]
+pub(super) fn take_brief() -> Option<String> {
+    lock(&AT_ONCE).take().map(|notice| notice.text)
+}
+
 /// The one that is seen, and until when.
 #[derive(Default)]
 pub(super) struct Notices {

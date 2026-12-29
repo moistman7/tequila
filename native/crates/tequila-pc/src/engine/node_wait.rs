@@ -17,9 +17,12 @@
 //! is gone is named at once and left asleep: awake it would work on whatever
 //! lies there now.
 //!
+//! The same watcher checks for stranded frame jobs and captures the other
+//! threads before the watchdog fires even if the node list is empty.
+//!
 //! From Tequila (`apps/larp/src/hooks/node_wait.rs`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -181,36 +184,64 @@ fn look(
     found
 }
 
-/// Gives the lock to one of its sleepers. False if none sleeps any more.
-fn give(lock: &AtomicU64, wake: OnLock) -> bool {
-    let mut seen = lock.load(Ordering::Acquire);
-    while permits(seen) < 0 {
-        // SAFETY: the title's own function on its own lock, called as a
-        // holder calls it when threads sleep.
+/// How often [`give`] asks the title at the most.
+const TRIES: u32 = 4;
+
+/// Gives the lock that stood still to one of its sleepers. The title rejects
+/// a wake if one more thread went to sleep meanwhile, so that is tried again
+/// at once: the next look that would is `patience` seconds away. Any other
+/// change is a holder's, and the lock is not lost. Only [`TRIES`] times, for
+/// this runs under SLEEPERS, which every new sleeper and every thread trying
+/// to leave the list waits for.
+fn give(lock: &AtomicU64, still: u64, wake: OnLock) -> bool {
+    if permits(still) >= 0 || lock.load(Ordering::Acquire) != still {
+        return false;
+    }
+    let mut last = still;
+    for _ in 0..TRIES {
+        let mut seen = last;
+        // SAFETY: the title's own compare-and-wake, as used by a holder.
         if unsafe { wake(lock, 1, &mut seen) } != 0 {
             return true;
         }
+        let now = lock.load(Ordering::Acquire);
+        if now as u32 != last as u32 || permits(now) > permits(last) {
+            return false;
+        }
+        last = now;
+        std::hint::spin_loop();
     }
     false
 }
 
 fn watch(title: &Title, patience: u32) {
+    let heartbeat = blake3::Hash::from_hex(crate::title::BUILD).ok()
+        .and_then(|hash| larp_loader::watchdog_heartbeat(title.base, &hash));
+    let mut frames = super::jobs::FrameWatch::default();
+    let mut dumped = None;
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let frame = super::jobs::frames();
+        let stalled = frames.check(frame, heartbeat.and_then(word));
         let found = look(&mut sleepers(), frame, patience, lock_of);
+        if dumped != Some(frame) && (stalled || found.iter().any(|(why, _)| *why == Found::Lost)) {
+            dumped = Some(frame);
+            tracing::warn!(frame, "engine: stalled frame, capturing thread stacks before the watchdog");
+            // (Before the stacks: those take a while, and what holds a frame up may be told from this alone.)
+            if let Some(line) = super::command_pages::stalled(title.base) {
+                tracing::warn!(frame, "engine: {line}");
+            }
+            larp_loader::dump_stacks();
+        }
         for (found, s) in found {
             let given = found == Found::Lost && {
-                static STACKS: AtomicBool = AtomicBool::new(false);
-                if !STACKS.swap(true, Ordering::Relaxed) {
-                    larp_loader::dump_stacks();
-                }
                 // Again under the list's lock: the sleeper is still there.
                 let list = sleepers();
-                list.iter().any(|o| o.id == s.id)
-                    && lock_of(&s).is_some()
+                super::jobs::frames() == frame
+                    && list.iter().any(|o| o.id == s.id)
+                    && lock_of(&s) == Some(s.seen.0)
                     // SAFETY: and so is its node.
-                    && give(unsafe { &*(s.lock as *const AtomicU64) }, title.wake)
+                    && give(unsafe { &*(s.lock as *const AtomicU64) }, s.seen.0, title.wake)
             };
             tracing::warn!(
                 thread = s.thread,
@@ -253,6 +284,9 @@ pub(super) fn install(hash: &str, base: usize) {
             wake: std::mem::transmute::<usize, OnLock>(base + WAKE),
         }
     });
+    // SAFETY: the same verified, idle image. Without the shutdown guard
+    // the watcher can still collect stacks, but may not borrow the pools.
+    unsafe { super::jobs::enable_pool_watch(base) };
     let watcher = std::thread::Builder::new().name("larp-node-wait".into()).spawn(move || watch(title, patience));
     if let Err(error) = watcher {
         tracing::warn!(%error, "hook: sleeps on motion tasks' nodes not watched");
@@ -340,10 +374,71 @@ mod tests {
             1
         }
         let lock = AtomicU64::new((-2i32 as u32 as u64) << 32 | 5);
-        assert!(give(&lock, wake) && give(&lock, wake));
+        let try_give = || give(&lock, lock.load(Ordering::Acquire), wake);
+        assert!(try_give() && try_give());
         assert_eq!(permits(lock.load(Ordering::Relaxed)), 0);
-        assert!(!give(&lock, wake));
+        assert!(!try_give());
         assert_eq!(permits(lock.load(Ordering::Relaxed)), 0);
+    }
+
+    #[test]
+    fn a_rejected_wake_is_tried_again_at_once_but_not_for_ever() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "system" fn reject(_: *const AtomicU64, _: u32, _: *mut u64) -> u8 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        let lock = AtomicU64::new(HELD_BY_NOBODY);
+        assert!(!give(&lock, HELD_BY_NOBODY, reject));
+        assert_eq!(CALLS.swap(0, Ordering::Relaxed), u64::from(TRIES));
+        assert_eq!(lock.load(Ordering::Relaxed), HELD_BY_NOBODY);
+        // Not the state that stood still: not tried at all.
+        lock.fetch_sub(1 << 32, Ordering::Release);
+        assert!(!give(&lock, HELD_BY_NOBODY, reject));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_thread_that_goes_to_sleep_during_the_wake_does_not_keep_the_lock_lost() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        /// The title's compare-and-wake, with one more sleeper right before each of the first three.
+        unsafe extern "system" fn wake(lock: *const AtomicU64, count: u32, seen: *mut u64) -> u8 {
+            // SAFETY: the test's own lock and copy.
+            let (lock, seen) = unsafe { (&*lock, &mut *seen) };
+            if CALLS.fetch_add(1, Ordering::Relaxed) < u64::from(TRIES) - 1 {
+                lock.fetch_sub(1 << 32, Ordering::AcqRel);
+            }
+            let next = seen.wrapping_add(u64::from(count) << 32);
+            match lock.compare_exchange(*seen, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => 1,
+                Err(now) => {
+                    *seen = now;
+                    0
+                }
+            }
+        }
+        let lock = AtomicU64::new(HELD_BY_NOBODY);
+        assert!(give(&lock, HELD_BY_NOBODY, wake));
+        assert_eq!(CALLS.load(Ordering::Relaxed), u64::from(TRIES));
+        // Three more went to sleep, and one of the four has the lock.
+        assert_eq!(permits(lock.load(Ordering::Relaxed)), -3);
+    }
+
+    #[test]
+    fn a_lock_its_holder_gave_back_during_the_wake_is_not_given_twice() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        /// The holder comes back first.
+        unsafe extern "system" fn wake(lock: *const AtomicU64, _: u32, _: *mut u64) -> u8 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the test's own lock.
+            unsafe { &*lock }.fetch_add(1 << 32, Ordering::AcqRel);
+            0
+        }
+        let two_asleep = HELD_BY_NOBODY - (1 << 32);
+        let lock = AtomicU64::new(two_asleep);
+        assert!(!give(&lock, two_asleep, wake));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(permits(lock.load(Ordering::Relaxed)), -1);
     }
 
     #[test]

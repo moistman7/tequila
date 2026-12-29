@@ -6,7 +6,6 @@ use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
-    sync::Mutex,
 };
 
 use super::{layout::tests::zip, *};
@@ -595,7 +594,11 @@ fn a_long_catalog_is_read_in_parts() {
     assert_eq!((view.count, view.has_more), (50, false));
     // Read again from the start, it does not forget how far it was.
     let view = bench.sync(&view, false);
-    assert_eq!(view.count, 50);
+    assert_eq!((view.count, view.has_more), (50, false), "it was read to its end just now");
+    // A day later it is again, or a mod that is new in the middle would never be seen.
+    let id = &view.config.id;
+    bench.sources.cache.update(id, |index| index.whole_at = Some(1)).unwrap();
+    assert!(bench.sync(&view, false).has_more);
     let shown = bench.browse(BrowseQuery::default());
     assert_eq!((shown.mods.len(), shown.total, shown.has_more), (24, 50, true));
     let shown = bench.browse(BrowseQuery { page: 3, ..BrowseQuery::default() });
@@ -937,6 +940,123 @@ fn cancel_does_not_wait_for_a_silent_site() {
 
 // ---------------------------------------------------------------- pictures --
 
+/// A card as many sites write it: with classes of its own, and a picture that
+/// comes late.
+fn late_card(n: usize) -> String {
+    format!(
+        r#"<article class="mod post-{n} category-{}"><a href="/mod/{n}"><img src="/img/placeholder.svg" data-src="/img/{n}.jpg?w=300,h=200"></a><h2><a href="/mod/{n}">Mod {n}</a></h2></article>"#,
+        n % 5
+    )
+}
+
+#[test]
+fn all_pages_of_a_site_are_read_with_their_pictures() {
+    let (all, per_page) = (82, 11);
+    let last = usize::div_ceil(all, per_page);
+    let pages: Vec<(String, Answer)> = (1..=last)
+        .map(|n| {
+            let cards: String = ((n - 1) * per_page + 1..=(n * per_page).min(all)).map(late_card).collect();
+            let links: String = [1, n - 1, n, n + 1, last]
+                .iter()
+                .filter(|to| (1..=last).contains(*to))
+                .map(|to| format!(r#"<a href="/mods?page={to}">{to}</a> "#))
+                .collect();
+            let path = if n == 1 { "/mods".to_owned() } else { format!("/mods?page={n}") };
+            (path, html(&format!("<main><div>{cards}</div><p>{links}</p></main>")))
+        })
+        .collect();
+    let pages: Vec<(&str, Answer)> = pages.iter().map(|(path, page)| (path.as_str(), page.clone())).collect();
+    let server = Server::start(&pages);
+    let bench = Bench::new();
+    let mut view = bench.add(&server.at("/mods"));
+    assert_eq!((view.count, view.has_more), (11, true));
+    // As the page of the launcher goes on by itself.
+    let mut rounds = 0;
+    while view.has_more {
+        view = bench.sync(&view, true);
+        rounds += 1;
+        assert!(rounds < 10 && view.status == HealthStatus::Ok);
+    }
+    assert_eq!(view.count, all);
+    assert!((2..=last).all(|n| server.asked(&format!("/mods?page={n}")) == 1));
+    let index = bench.sources.cache.index(&view.config.id);
+    let has_picture = |own: &StoredMod| own.thumbnail.as_ref().is_some_and(|url| url.contains(".jpg"));
+    assert!(index.mods.iter().all(has_picture));
+    let shown = bench.browse(BrowseQuery { page: 9, ..BrowseQuery::default() }).mods;
+    assert_eq!(shown.len(), all);
+    assert!(shown.iter().all(|item| item.pictures == 1 && !item.picture_on_page));
+}
+
+#[test]
+fn a_site_that_repeats_its_list_is_not_read_for_ever() {
+    let cards: String = (1..5).map(late_card).collect();
+    let page = html(&format!("<main>{cards}<button>Load more</button></main>"));
+    let paths = ["/mods", "/mods?page=2", "/mods?page=3", "/mods?page=4"];
+    let server = Server::start(&paths.map(|path| (path, page.clone())));
+    let bench = Bench::new();
+    let view = bench.add(&server.at("/mods"));
+    assert!(view.has_more);
+    let view = bench.sync(&view, true);
+    assert_eq!((view.count, view.has_more, view.status), (4, false, HealthStatus::Ok));
+    assert_eq!(server.asked("/mods?page=4"), 0);
+}
+
+#[test]
+fn a_front_page_goes_further_than_its_feed() {
+    let entries: String = (1..=3)
+        .map(|n| format!("<item><title>Mod {n}</title><link>{{url}}/mod/{n}</link></item>"))
+        .collect();
+    let feed = format!(r#"<rss version="2.0"><channel><title>New</title>{entries}</channel></rss>"#);
+    let feed = answer("application/rss+xml", feed);
+    let link = r#"<link rel="alternate" type="application/rss+xml" href="/feed">"#;
+    let cards: String = (1..=6).map(late_card).collect();
+    let front = |cards: &str| html(&format!("{link}<main>{cards}</main>"));
+    let server = Server::start(&[("/", front(&cards)), ("/feed", feed.clone())]);
+    let bench = Bench::new();
+    let view = bench.add(&server.at("/"));
+    assert_eq!((view.config.format, view.count), (Format::Html, 6));
+    // Where the front page is about something else, the feed is still the list.
+    let server = Server::start(&[("/", front(&cards.replace("/mod/", "/news/"))), ("/feed", feed)]);
+    assert_eq!(bench.add(&server.at("/")).config.format, Format::Feed);
+}
+
+#[test]
+fn a_list_without_pictures_has_those_of_the_mods_pages() {
+    let png = b"\x89PNG\r\n\x1a\nrest";
+    let cards: String = ["camp", "boat", "fire"]
+        .iter()
+        .map(|name| format!(r#"<li><h2><a href="/mod/{name}">The {name}</a></h2></li>"#))
+        .collect();
+    let camp = r#"<meta property="og:image" content="/camp.png"><main><h1>The camp</h1></main>"#;
+    let server = Server::start(&[
+        ("/mods", html(&format!("<main><ul>{cards}</ul></main>"))),
+        ("/mod/camp", html(camp)),
+        ("/mod/boat", html("<main><h1>The boat</h1></main>")),
+        ("/camp.png", answer("image/png", *png)),
+    ]);
+    let bench = Bench::new();
+    let view = bench.add(&server.at("/mods"));
+    let item = |title: &str| {
+        let all = bench.browse(BrowseQuery::default()).mods;
+        all.into_iter().find(|item| item.title == title).unwrap()
+    };
+    let get = |title: &str| picture(&bench.sources, &http_for, &format!("/{}-t", item(title).key));
+    assert!(item("The camp").picture_on_page && item("The camp").pictures == 0);
+    assert_eq!(server.asked("/mod/camp"), 0, "only when it is looked at");
+    // Nobody opened the mod.
+    assert_eq!(get("The camp"), Some((png.to_vec(), "image/png")));
+    assert!(!item("The camp").picture_on_page && item("The camp").pictures == 1);
+    // Read again, the list still has none, and the picture stays.
+    bench.sync(&view, false);
+    assert!(get("The camp").is_some());
+    assert_eq!((server.asked("/mod/camp"), server.asked("/camp.png")), (1, 1));
+    // Pages without a picture, or that are not there, are not asked again and again.
+    for (title, path) in [("The boat", "/mod/boat"), ("The fire", "/mod/fire")] {
+        assert!(get(title).is_none() && get(title).is_none());
+        assert_eq!(server.asked(path), 1, "{title}");
+    }
+}
+
 #[test]
 fn pictures_come_through_the_launcher_and_are_kept() {
     let png = b"\x89PNG\r\n\x1a\nrest";
@@ -977,7 +1097,7 @@ fn the_page_gets_the_names_it_reads() {
     bench.add(&server.at("/a.json"));
     let json = serde_json::to_value(bench.browse(BrowseQuery::default())).unwrap();
     assert_eq!(keys(&json), "categories hasMore mods sources tags total");
-    let item = "adult author categories downloads fileSizeBytes key license pageUrl pictures rating summary tags title updatedAt version";
+    let item = "adult author categories downloads fileSizeBytes key license pageUrl pictureOnPage pictures rating summary tags title updatedAt version";
     assert_eq!(keys(&json["mods"][0]), item);
     assert_eq!(
         keys(&json["sources"][0]),

@@ -20,9 +20,6 @@ doctest = false
 name = "tequila-native"
 path = "src/main.rs"
 
-[features]
-pgo-flush = ["tequila-pc/pgo-flush"]
-
 [dependencies]
 blake3.workspace = true
 larp-core.workspace = true

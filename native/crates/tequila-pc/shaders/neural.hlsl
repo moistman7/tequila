@@ -12,7 +12,8 @@
 //
 // with `shown` what the model was shown and `given` what it gave (both enlarged where it worked smaller). Where the picture is what the model was
 // shown, that is the model's own answer; where the picture is finer or brighter, the model's change is carried over as a ratio, which an 8-bit
-// step of the proxy cannot blow up. Near black it is the change itself. From Darner's `neural.hlsl` (GPL-3.0-or-later).
+// step of the proxy cannot blow up. Near black it is the change itself; in HDR10, less of it the nearer to black the picture is (`HELD`). From
+// Darner's `neural.hlsl` (GPL-3.0-or-later).
 
 cbuffer Params : register(b0) {
     uint g_mode;       // 0 encode, 1 resolve
@@ -39,6 +40,15 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 // Where the resolve goes from a change (below) to a ratio (above), in
 // linear light with white (SDR) or the paper white (HDR10) at 1.
 static const float K = 0.05;
+
+// HDR10: the light, with the paper white at 1, at which half of the model's
+// change counts. The darkest step of the 8-bit proxy is 0.0003 of the paper
+// white, which is nothing on an ordinary screen but some 45 steps of ten bits
+// in PQ: as they are, the model's changes by one step would show black as a
+// mottled grey and cut off what is darker than the step. Weighted by
+// light / (light + HELD), black stays black, what is dark never reaches it,
+// and from a hundredth of the paper white on the change is nearly whole.
+static const float HELD = 0.002;
 
 float3 finite_or_zero(float3 v) {
     return float3(isfinite(v.x) ? v.x : 0.0, isfinite(v.y) ? v.y : 0.0, isfinite(v.z) ? v.z : 0.0);
@@ -175,7 +185,13 @@ void resolve_pass(uint2 tid) {
     float3 before = max(original, 0.0);
     // (Written so that no change leaves the picture exactly, near black too.)
     float3 was_shown = srgb_to_linear(shown);
-    float3 result = before + (before + K) * (srgb_to_linear(given) - was_shown) / (was_shown + K);
+    float3 change = (before + K) * (srgb_to_linear(given) - was_shown) / (was_shown + K);
+    if (g_hdr != 0) {
+        // (By the brightest channel, so that all three are held alike.)
+        float light = max(before.r, max(before.g, before.b));
+        change *= light / (light + HELD);
+    }
+    float3 result = before + change;
     if (g_hdr != 0) {
         // Brightening is held to `g_max_ratio` of the pixel's light (plus
         // a floor): a highlight in a part the model brightened as a whole.

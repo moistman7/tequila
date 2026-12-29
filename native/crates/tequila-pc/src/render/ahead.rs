@@ -42,34 +42,107 @@ type Set<T> = HashSet<T, BuildHasherDefault<Sum>>;
 /// GPL-3.0-or-later; the names are our own.)
 pub(super) const OFTEN: &[u8] = include_bytes!("../often.bin");
 
-/// The pipelines of `all` that `names` has, in its order, without those in `drawn`.
+/// Slow first draws on drives in 0.8.1 and 0.8.2-rc3. These are in the engine's catalog, outside met.bin.
+/// Reports identify programs, not render states. Match whole descriptions from this pack only.
+fn driving(of: &Pipeline, guard: bool) -> bool {
+    matches!(of.compute, Some(
+        0x2208774ed8919ab6 | 0xea2754446fe2e1d0 | 0x5b9f648fb54238f9 | 0x48ecc7b4d0968151 |
+        0xd3c2bcd69864ab66 | 0x2c6eff2fd3d967c3 | 0x310a75ecf7e2c0e6 | 0x110e0d0bac2f89a9 | 0xc45fe32380ec2ef4
+    )) || matches!(of.mesh.zip(of.pixel), Some(
+        (0x7cee7c6ff5849172, 0x498ee7c94137af1e) | (0x7ce179c7fdc9c5a5, 0xde9dbcece5957319) |
+        (0x45e0cbf518dc5c63, 0x00ae82eaf8b736cf) | (0xa91e3dccac9371e3, 0x4bd8c059e1821fb5) |
+        (0xd204ccad31297203, 0x0bbd357348957443) | (0xd8b0f451c35fe20b, 0x13ed382199e29416) |
+        (0x8c93dda029c6155f, 0xf2ea31ff7b7531ab) | (0xc401ba101cb3d828, 0xe4ef8816a8256620) |
+        (0xc5d4530b9f0131c8, 0xb7b8a8b5d708beba)
+    )) || (guard && matches!(of.mesh.zip(of.pixel), Some(
+        // RC3 disk hits on first draw: 196 ms and 21 ms. Both used the ordinary pixel stage.
+        (0x00fbb3129528954a, 0xb1562aaf361bf3d5) | (0x564f01913edd3343, 0x2f713af317cbcab7)
+    )))
+}
+
+/// Behind this PC's own draws, put known stalls and late-created states before the general
+/// frequency list. Only use descriptions present in `all` (including prepare's pack-filtered met).
 pub(super) fn often<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted]) -> Vec<Wanted> {
+    let (mut priority, others) = often_split(names, all, drawn);
+    priority.extend(others);
+    priority
+}
+
+/// Like [`often`], keeping driving-stall and `met.bin` priority entries separate from the general `often.bin`
+/// list so startup queues them before speculative compute programs.
+pub(super) fn often_split<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted]) -> (Vec<Wanted>, Vec<Wanted>) {
+    frequent_split(names, all, drawn, super::preload::paced(), super::dlss_inputs::says("LARP_PC_STUTTER_GUARD"))
+}
+
+#[cfg(test)]
+fn frequent<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted], pace: bool) -> Vec<Wanted> {
+    let (mut priority, others) = frequent_split(names, all, drawn, pace, true);
+    priority.extend(others);
+    priority
+}
+
+fn frequent_split<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted], pace: bool, guard: bool) -> (Vec<Wanted>, Vec<Wanted>) {
     let names = names.as_chunks::<16>().0;
     let mut place = Map::with_capacity_and_hasher(names.len(), Default::default());
-    place.extend(names.iter().enumerate().map(|(i, n)| (Name::from_le_bytes(*n), i)));
+    let met = if pace { created::met() } else { &[] };
+    place.extend(names.iter().enumerate().map(|(i, n)| (Name::from_le_bytes(*n), met.len() + i)));
+    place.extend(met.iter().enumerate().map(|(i, of)| (name_of(of, false), i)));
     // The scan visits both forms of tens of thousands of descriptions. Only matches need owned storage.
     let mut bytes = Vec::with_capacity(1024);
     let mut lookup = |of: &Pipeline, quad| {
         key_into(of, quad, &mut bytes);
         name(NAMELESS, &bytes)
     };
-    drawn.iter().for_each(|(of, quad)| _ = place.remove(&lookup(of, *quad)));
+    let mut drives = Set::default();
+    for (of, quad) in drawn {
+        let key = lookup(of, *quad);
+        place.remove(&key);
+        if pace && !quad && driving(of, guard) {
+            drives.insert(key);
+        }
+    }
     let mut found = Vec::with_capacity(place.len());
     for of in all {
-        if place.is_empty() {
+        if !pace && place.is_empty() {
             break;
         }
         for quad in [false, true] {
-            // (A compute program has one form.)
-            if (!quad || of.compute.is_none())
-                && let Some(i) = place.remove(&lookup(of, quad))
-            {
-                found.push((i, (of.clone(), quad)));
+            if quad && of.compute.is_some() {
+                continue;
+            }
+            let key = lookup(of, quad);
+            let listed = place.remove(&key);
+            if pace && !quad && driving(of, guard) && drives.insert(key) {
+                found.push((0, true, (of.clone(), quad)));
+            } else if let Some(i) = listed {
+                found.push((i + 1, i < met.len(), (of.clone(), quad)));
             }
         }
     }
-    found.sort_unstable_by_key(|(i, _)| *i);
-    found.into_iter().map(|(_, of)| of).collect()
+    found.sort_by_key(|(i, _, _)| *i);
+    let (mut priority, mut others) = (Vec::new(), Vec::new());
+    for (_, is_priority, of) in found {
+        if is_priority {
+            priority.push(of);
+        } else {
+            others.push(of);
+        }
+    }
+    (priority, others)
+}
+
+/// The compute programs of `all` that are not in `drawn`, in the order of [`OFTEN`], those it does not have last.
+pub(super) fn rest_of_compute(all: Vec<Pipeline>, drawn: &[Wanted]) -> Vec<Wanted> {
+    let drawn: HashSet<Name> = drawn.iter().map(|(of, quad)| name_of(of, *quad)).collect();
+    let place: std::collections::HashMap<Name, usize> = OFTEN.as_chunks::<16>().0.iter().enumerate().map(|(i, n)| (Name::from_le_bytes(*n), i)).collect();
+    let mut rest: Vec<(usize, Wanted)> = all
+        .into_iter()
+        .map(|of| (name_of(&of, false), of))
+        .filter(|(name, _)| !drawn.contains(name))
+        .map(|(name, of)| (place.get(&name).copied().unwrap_or(usize::MAX), (of, false)))
+        .collect();
+    rest.sort_by_key(|(place, _)| *place);
+    rest.into_iter().map(|(_, of)| of).collect()
 }
 
 /// A pipeline, and whether in the form that leaves out pixels of each four.
@@ -772,6 +845,84 @@ mod tests {
     }
 
     #[test]
+    fn driving_and_met_states_precede_speculation_without_displacing_local_draws() {
+        let met = &created::met()[0];
+        let generic = Pipeline::compute(1, 0);
+        let compute = Pipeline::compute(0x310a75ecf7e2c0e6, 0);
+        let mesh = Pipeline {
+            compute: None, mesh: Some(0x7cee7c6ff5849172), pixel: Some(0x498ee7c94137af1e),
+            graphics: Some(created::plain()), ..Pipeline::compute(0, 0)
+        };
+        let other = Pipeline { pixel: Some(1), ..mesh.clone() };
+        let names = name_of(&generic, false).to_le_bytes();
+        let all = [&generic, met, &other, &compute, &mesh, met, &compute];
+        let keys = |pace, own: &[Wanted]| frequent(&names, all, own, pace).iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        assert_eq!(keys(true, &[]), [&compute, &mesh, met, &generic].map(|p| name_of(p, false)));
+        assert_eq!(keys(true, &[(compute.clone(), false), (met.clone(), false)]), [&mesh, &generic].map(|p| name_of(p, false)));
+        assert_eq!(keys(false, &[]), [name_of(&generic, false)]);
+        assert!(frequent(&[], [&other], &[], true).is_empty(), "no missing met descriptions or partial pairs");
+    }
+
+    #[test]
+    fn rc3_draw_waits_prioritize_only_the_missing_whole_states() {
+        let driving = Pipeline {
+            compute: None, mesh: Some(0x00fbb3129528954a), pixel: Some(0xb1562aaf361bf3d5),
+            graphics: Some(created::plain()), ..Pipeline::compute(0, 0)
+        };
+        let interior = Pipeline { mesh: Some(0x564f01913edd3343), pixel: Some(0x2f713af317cbcab7), ..driving.clone() };
+        let other = Pipeline { pixel: interior.pixel, ..driving.clone() };
+        let mut variant = driving.clone();
+        variant.graphics.as_mut().unwrap().sample_mask = 7;
+        let all = [&other, &driving, &interior, &variant, &driving];
+        let own = [(driving.clone(), false), (interior.clone(), true)];
+        let names = name_of(&interior, false).to_le_bytes();
+        let keys = |pace, guard| {
+            let (priority, others) = frequent_split(&names, all, &own, pace, guard);
+            [priority, others].map(|list| list.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>())
+        };
+        let whole = name_of(&interior, false);
+        assert_eq!(keys(true, true), [vec![whole, name_of(&variant, false)], vec![]]);
+        assert_eq!(keys(true, false), [vec![], vec![whole]]);
+        assert_eq!(keys(false, true), keys(true, false));
+    }
+
+    #[test]
+    #[ignore = "needs the engine catalog (TEQUILA_TEST_LIST)"]
+    fn rc3_draw_waits_in_the_engine_catalog() {
+        let all = created::pipelines(&created::real()).unwrap();
+        let pairs = [(0x00fbb3129528954a, 0xb1562aaf361bf3d5), (0x564f01913edd3343, 0x2f713af317cbcab7)];
+        let mut states = HashSet::new();
+        for pair in pairs {
+            let found: HashSet<_> = all.iter().filter(|p| p.mesh.zip(p.pixel) == Some(pair)).map(|p| name_of(p, false)).collect();
+            assert!(!found.is_empty(), "{pair:x?}");
+            states.extend(found);
+        }
+        let (priority, others) = often_split(OFTEN, all.iter().chain(created::met()), &[]);
+        let keys = |list: &[Wanted]| list.iter().map(|(p, q)| name_of(p, *q)).collect::<HashSet<_>>();
+        let early = keys(&priority);
+        let late = keys(&others);
+        let guard = super::super::preload::paced() && super::super::dlss_inputs::says("LARP_PC_STUTTER_GUARD");
+        println!("guard={guard}: {} catalog entries, {} priority, {} of {} reported states in priority, {} in general list",
+            all.len(), early.len(), states.intersection(&early).count(), states.len(), states.intersection(&late).count());
+        assert_eq!(states.intersection(&early).count(), if guard { states.len() } else { 0 });
+        assert!(states.is_disjoint(&late));
+        assert_eq!(early.len(), priority.len());
+    }
+
+    #[test]
+    #[ignore = "needs the engine catalog (TEQUILA_TEST_LIST)"]
+    fn reported_driving_stalls_fit_even_the_shorter_frequent_list() {
+        let all = created::pipelines(&created::real()).unwrap();
+        let wanted = frequent(OFTEN, all.iter().chain(created::met()), &[], true);
+        let first: HashSet<_> = wanted.iter().take(688).map(|(p, q)| name_of(p, *q)).collect();
+        let reported: HashSet<_> = all.iter().filter(|p| driving(p, true)).map(|p| name_of(p, false)).collect();
+        let late: HashSet<_> = created::met().iter().map(|p| name_of(p, false)).collect();
+        println!("{} driving states, {} late-created states", reported.len(), late.len());
+        assert!(reported.len() >= 18 && reported.is_subset(&first) && late.is_subset(&first));
+        assert_eq!(wanted.iter().map(|(p, q)| name_of(p, *q)).collect::<HashSet<_>>().len(), wanted.len());
+    }
+
+    #[test]
     fn what_others_drew_with_is_found_by_its_name() {
         let all = [compute(7), pair(1, 2), pair(3, 4)].map(|w| of(&w));
         let named = [(&all[2], true), (&all[0], false), (&all[1], false), (&of(&pair(8, 9)), false)];
@@ -892,6 +1043,15 @@ mod tests {
         println!("all pairs of programs: {:?}", work(&mut all.iter().filter(|p| seen.insert([p.compute, p.mesh, p.vertex, p.pixel]))));
     }
 
+    /// (`start.rs` makes all of the pack's ahead, and leaves out by name what this PC drew with.)
+    #[test]
+    fn a_compute_program_of_the_pack_has_the_name_of_the_engines() {
+        assert_eq!(name_of(&Pipeline::compute(7, 0), false), name_of(&of(&compute(7)), false));
+        assert_ne!(name_of(&Pipeline::compute(8, 0), false), name_of(&of(&compute(7)), false));
+        let all = [7, 8, 9].map(|hash| Pipeline::compute(hash, 0)).to_vec();
+        assert_eq!(hashes(&rest_of_compute(all, &[(of(&compute(8)), false)])), [(7, 0, false), (9, 0, false)]);
+    }
+
     #[test]
     fn a_full_drawn_queue_drops_only_hints_and_leaves_new_names_retryable() {
         let (to_write, waiting) = sync_channel(1);
@@ -910,6 +1070,28 @@ mod tests {
         drop(waiting);
         note(3);
         assert_eq!(drawn.len(), 2);
+    }
+
+    /// A first drive in the world, after a run that only saw the menu: all it met is there at the next start, before what others drew with.
+    #[test]
+    fn what_a_first_drive_met_is_made_ahead_at_the_next_start() {
+        let at = folder("drawn-first-drive");
+        let _ = std::fs::remove_dir_all(&at);
+        let drive = |hashes: std::ops::Range<u64>| {
+            let (mut drawn, before) = Drawn::open(&at).unwrap();
+            // (Each is on its way to the file before the next: how full the queue may be is another test's.)
+            drawn.asynchronous = false;
+            hashes.for_each(|hash| drawn.note(&of(&compute(hash)), false, &compute(hash)));
+            before
+        };
+        assert!(drive(1..20).is_empty());
+        assert_eq!(drive(20..4252).len(), 19);
+        let before = drive(0..0);
+        assert_eq!(hashes(&before), (1..4252).map(|hash| (hash, 0, false)).collect::<Vec<_>>());
+        let others: Vec<_> = (4000..4300).map(|hash| of(&compute(hash))).collect();
+        let names: Vec<u8> = others.iter().flat_map(|p| name_of(p, false).to_le_bytes()).collect();
+        assert_eq!(hashes(&frequent(&names, &others, &before, true)), (4252..4300).map(|hash| (hash, 0, false)).collect::<Vec<_>>());
+        std::fs::remove_dir_all(&at).unwrap();
     }
 
     #[test]
@@ -1038,5 +1220,18 @@ mod tests {
         g.targets.RTFormats[..3].iter_mut().zip(WORLD[2]).for_each(|(to, f)| to.0 = *f);
         g.depth_format.0 = WORLD_DEPTH;
         assert_eq!(hashes(in_order(vec![of(&pair(1, 2)), world], Vec::new())), [(1, 2, false), (5, 6, false), (5, 6, true)]);
+    }
+
+    #[test]
+    fn driving_entries_precede_general_often_list() {
+        let stall = of(&compute(0x2208774ed8919ab6));
+        let general = of(&compute(0x1234));
+        let names = name_of(&general, false).to_le_bytes();
+        let (priority, others) = frequent_split(&names, [&general, &stall], &[], true, true);
+        assert_eq!(hashes(&priority), [(0x2208774ed8919ab6, 0, false)]);
+        assert_eq!(hashes(&others), [(0x1234, 0, false)]);
+        let (priority, others) = frequent_split(&names, [&general, &stall], &[], false, true);
+        assert!(priority.is_empty());
+        assert_eq!(hashes(&others), [(0x1234, 0, false)]);
     }
 }

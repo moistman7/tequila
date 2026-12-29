@@ -34,6 +34,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Ultimate Edition, Vice City pack | `LARP_OWNED` | yes | |
 | DLSS Render Preset | `LARP_DLSS_PRESET` | yes, letters and numbers | |
 | DLSS INT8 | `LARP_DLSS_INT8`, `_DIR` | yes | the package beside `tequila.exe` or the folder named; the library says itself whether the card can |
+| DLSS INT8 Frame Generation Engine | `LARP_DLSS_INT8_FG_ENGINE=xess`, unset for DLSS | yes | writes `[FrameGeneration] Engine=XeSS` into the package's `dlssg_sm86.ini`; without `dlssg_sm86\xefg\xefg_kernels.dll` both stay with DLSS and say so in the log. With DLSS that file is what it was before the option |
 | Texture Mip Bias | `LARP_MIP_BIAS` | yes, `stable` too | |
 | CPU Profile | the two below | yes | `LARP_CORES` works natively too, but the launcher does not set it for either |
 | Subrender Workers | `LARP_SUBRENDER_WORKERS` | yes, 5 up to what the game allows, and `auto` | |
@@ -43,12 +44,14 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Ultrawide | `LARP_ULTRAWIDE=1`, unset for off | yes | both read `ultrawide\uw-options.ini` beside `tequila.exe`. A Resolution the game does not list (3440x1440, 16:10) is fitted without the option too; `LARP_ULTRAWIDE=0`, which the launcher does not send, turns that off for Native |
 | Allow Tearing | `LARP_NO_TEARING` | yes | |
 | VSync | `LARP_VSYNC` | yes | |
-| Steady Indirect Light | none | yes, `LARP_STEADY_INDIRECT_LIGHT` | native alone: the launcher sets it only with the native engine, because a variable Classic does not know gives its warm pipeline list another name |
+| Steady Indirect Light | none | yes, `LARP_STEADY_INDIRECT_LIGHT` | native alone, off by default from 0.8.1: the launcher sets it only with the native engine, because a variable Classic does not know gives its warm pipeline list another name |
+| Far RT Reflections | none | yes, `LARP_RT_FAR_OBJECTS` | native alone, off by default from 0.8.1 (`1` enables 1-degree moving-object RT inclusion at every quality level) |
 | Dynamic Weather Fix | `LARP_WEATHER_FIX` | yes | |
 | DualSense triggers, strength, light bar, haptics, haptics gain, speaker, speaker gain, police radio, PS5 feel, diagnostic log | `LARP_DS_TRIGGERS`, `LARP_DS_TRIGGER_STRENGTH`, `LARP_DS_LIGHTBAR`, `LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`, `LARP_DS_SPEAKER`, `LARP_DS_SPEAKER_GAIN_DB`, `LARP_DS_POLICE_RADIO`, `LARP_DS_PS5_FEEL`, `LARP_HAPTICS_LOG` | yes | |
 | Other controllers' LED | `LARP_XBOX_LED` | yes | |
 | DirectStorage cache | `LARP_DSTORAGE_CACHE_GB` | yes | without it 256 GB, as in classic; what was not used for longest goes first |
 | MFG-Unlocker, its file | `LARP_MFG_UNLOCKER` | yes | |
+| XeMFG | `LARP_XEMFG=1`, unset for off | yes | both then load the unlocker on cards that are not NVIDIA's too. The launcher copies Intel's two files from `xess` to `RTXMFG-XeSS` beside the unlocker and sets `"xemfgStandalone": 1` in `MFG-Unlocker\RTXMFG-Universal.json`, and takes back both, and only what it did itself, when the option is off. The files are not copied for everyone: 1.8.2 puts hooks into DLSS frame generation's starts as soon as it finds them |
 | Shader replacements | `LARP_SHADER_REPLACE` | the folder: no; `0`: yes | a folder of translated programs has nothing to replace here. `0` and `LARP_SHADER_REPLACE_SKIP` run the game's own programs instead of Tequila's. Row says so |
 
 ## Variables without an option

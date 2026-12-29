@@ -87,7 +87,7 @@ fn page_of(def: &Setting) -> usize {
         return HDR_FX_PAGE;
     }
     match def.key {
-        "pad_first_person" => return HDR_FX_PAGE,
+        "pad_first_person" | "camera_notice" | "overlay_mode" | "overlay_key" | "first_person_key" => return HDR_FX_PAGE,
         "rr_preset" | "path_tracing" | "standalone_rtao" => return PICTURE_PAGE,
         "exposure" | "hdr_brightness_multiplier" | "hdr_peak_nits" => return HDR_FX_PAGE,
         _ => {}
@@ -132,7 +132,19 @@ fn on_page(page: usize) -> PageRows {
     if page == HDR_FX_PAGE && render::hdr::is_renodx() {
         all.retain(|o| !matches!(o.def.key, "hdr_brightness_multiplier" | "hdr_peak_nits"));
     }
-    for (key, after) in [("pad_first_person", "first_person"), ("rr_preset", "beer_rr"), ("path_tracing", "rr_preset"), ("standalone_rtao", "path_tracing"), ("exposure", "hdr_ui_nits"), ("hdr_brightness_multiplier", "exposure"), ("hdr_peak_nits", "hdr_brightness_multiplier")] {
+    for (key, after) in [
+        ("overlay_mode", "taa"),
+        ("overlay_key", "panel_scale"),
+        ("pad_first_person", "first_person"),
+        ("first_person_key", "pad_first_person"),
+        ("camera_notice", "first_person_key"),
+        ("rr_preset", "beer_rr"),
+        ("path_tracing", "rr_preset"),
+        ("standalone_rtao", "path_tracing"),
+        ("exposure", "hdr_ui_nits"),
+        ("hdr_brightness_multiplier", "exposure"),
+        ("hdr_peak_nits", "hdr_brightness_multiplier"),
+    ] {
         let at = |key: &str| all.iter().position(|o| o.def.key == key);
         if let (Some(from), Some(_)) = (at(key), at(after)) {
             let one = all.remove(from);
@@ -163,8 +175,50 @@ fn default_is_off(def: &Setting) -> bool {
     def.key == "pad_first_person" || matches!(def.target, Target::SharperTextures | Target::PathTracing | Target::StandaloneRtao)
 }
 
+/// The choice a row's list is opened at.
+fn begins_at(o: &Shown) -> usize {
+    if default_is_off(o.def) { index(o.pick).max(1) } else { index(o.pick) }
+}
+
+/// A key as the menu says it: by its choice's word.
+fn key_name(word: &str) -> String {
+    match word {
+        "pageup" => "Page Up".into(),
+        "pagedown" => "Page Down".into(),
+        "scrolllock" => "Scroll Lock".into(),
+        _ => word[..1].to_uppercase() + &word[1..],
+    }
+}
+
+/// Whether somebody else has the key of this choice, so that the menu passes it over. (After VK v0.9.1's `shortcut_conflict`, GPL-3.0-or-later. The
+/// default is always to be had, so that there is a way back.)
+fn taken(def: &Setting, to: Pick) -> bool {
+    let vk = to.map_or(0, |i| def.choices[i].value as u8);
+    match def.target {
+        _ if vk == 0 => false,
+        Target::OverlayKey => crate::screenshot::is_key(vk.into()) || (vk == 0x76 && crate::panels::first_person_key()) || bound(vk),
+        Target::FirstPersonKey => crate::panels::is_overlay_key(vk.into()),
+        _ => false,
+    }
+}
+
+/// The choice `by` places on from the edit index `e`, or the next after it that is to be had.
+fn step(def: &Setting, e: usize, by: usize) -> usize {
+    let n = def.choices.len() + 1;
+    (1..=n).map(|i| (e + i * by) % n).find(|&to| !taken(def, pick(to))).unwrap_or(e)
+}
+
+/// Whether the player has a control on a key.
+fn bound(vk: u8) -> bool {
+    let name = mnk::vk_name(vk);
+    mnk::CONTROLS.iter().any(|control| mnk::format_binding(control.key).split(", ").any(|key| key == name))
+}
+
 fn text(o: &Shown, pick: Pick) -> String {
     let target = o.def.target;
+    if matches!(target, Target::OverlayKey | Target::FirstPersonKey) {
+        return pick.map_or_else(|| format!("default ({})", key_name(&o.usual)), |i| key_name(o.def.choices[i].text));
+    }
     if target == Target::PathTracing {
         return ["Off", "Lite", "Full"][pick.unwrap_or(0)].into();
     }
@@ -308,6 +362,7 @@ fn status(o: &Shown) -> String {
     match def.target {
         Target::Hdr => render::hdr::status(),
         Target::Upscaler => upscaler(o),
+        Target::UpscalerScale => settings::drawn_status(),
         Target::FrameGeneration | Target::FrameGenerator => render::generate::status(),
         Target::FrameWarp | Target::FrameWarpReach => render::warp::status(),
         Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPasses | Target::NrColorTone => render::neural::status(),
@@ -404,7 +459,11 @@ impl Menu {
         // (F10 closes it also while it waits for a key.)
         if pressed & TOGGLE != 0 {
             if self.open {
-                self.close(TOGGLE);
+                if self.keep_shown() {
+                    self.close(TOGGLE);
+                } else {
+                    self.show();
+                }
             } else {
                 self.open = true;
                 self.swallow = None;
@@ -461,6 +520,17 @@ impl Menu {
         self.swallow = Some((self.held & by, Instant::now() + SWALLOW_MAX));
         (self.open, self.edit, self.rebind, self.repeat, self.note, self.dragging) = (false, None, None, None, None, false);
         overlay::hide();
+    }
+
+    /// F10 while a value is being chosen keeps the one that is shown: it was lost without a word. (Not what is tried out at once, whose row asks for
+    /// it to be confirmed.) False: it could not be saved, and the menu stays to say so.
+    fn keep_shown(&mut self) -> bool {
+        let Some(e) = self.edit else { return true };
+        let list = on_page(self.page);
+        let Some(o) = list.get(self.cursor[self.page]).filter(|o| !previews(o.def) && e != begins_at(o)) else { return true };
+        self.note = None;
+        self.keep(o, pick(e));
+        self.note.is_none()
     }
 
     /// What was only tried out is again as it was.
@@ -537,8 +607,7 @@ impl Menu {
         if act & CONFIRM != 0 {
             match &o.fixed {
                 Some((_, by)) => self.note = Some(format!("Fixed by {by} in the environment: not changed here.")),
-                None if default_is_off(o.def) => self.edit = Some(index(o.pick).max(1)),
-                None => self.edit = Some(index(o.pick)),
+                None => self.edit = Some(begins_at(o)),
             }
         } else if act & BACK != 0 {
             self.close(BACK);
@@ -579,9 +648,9 @@ impl Menu {
             let step = if act & (UP | LEFT) != 0 { count - 1 } else { 1 };
             self.look_at(o, 1 + (e.saturating_sub(1) + step) % count);
         } else if act & (UP | LEFT) != 0 {
-            self.look_at(o, (e + n - 1) % n);
+            self.look_at(o, step(o.def, e, n - 1));
         } else if act & (DOWN | RIGHT) != 0 {
-            self.look_at(o, (e + 1) % n);
+            self.look_at(o, step(o.def, e, 1));
         } else if act & CONFIRM != 0 {
             self.keep(o, pick(e));
         } else if act & BACK != 0 {
@@ -850,7 +919,7 @@ impl Menu {
             _ if self.exit_pending => "A/Enter choose Exit Game   B/Esc cancel",
             Some(o) if self.edit.is_some() && has_track(o.def) => "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel",
             Some(o) if self.edit.is_some() && previews(o.def) => "Left/Right preview   A/Enter keep   B/Esc cancel",
-            _ if self.edit.is_some() => "Left/Right choose   A/Enter set   B/Esc cancel",
+            _ if self.edit.is_some() => "Left/Right choose   A/Enter set   F10 set and hide   B/Esc cancel",
             _ => "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide",
         };
         rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));

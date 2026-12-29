@@ -228,6 +228,8 @@ pub(super) fn rebinding(s: &State) -> Option<usize> {
 }
 
 /// Whether the menu is shown (the map's mouse stays out of the way while it is).
+// (Darner's map asks it; here everybody asks `crate::panels::open`.)
+#[allow(dead_code)]
 pub fn is_open() -> bool {
     super::menu_open() || crate::panels::f1::base::modules::offline_store::details_capturing()
 }

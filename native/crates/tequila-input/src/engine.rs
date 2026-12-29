@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Once;
+use std::sync::{Mutex, Once, PoisonError};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use crate::gameinput_shim::{self, GAMEPAD_KIND, GameInputGamepadState, GameInputKeyState, KEYBOARD_KIND, S_OK};
@@ -149,6 +149,16 @@ impl ExternalReading {
             get(self.0, &mut state).then(|| gameinput_shim::gameinput_to_pad(&state))
         }
     }
+}
+
+/// Poll only the gamepad from an external GameInput hook (e.g. an input mod without a physical pad).
+fn external_pad_buttons() -> Option<u32> {
+    let factory = game_input_slot_fn().filter(|&f| gameinput_shim::is_external_hook_fn(f))?;
+    let input = external_gameinput(factory)?;
+    // SAFETY: the factory returned a live IGameInput interface.
+    unsafe { ExternalReading::current(input, GAMEPAD_KIND) }
+        .and_then(|reading| reading.pad())
+        .map(|pad| pad.buttons)
 }
 
 /// Poll once on the frame thread, before the pause menu takes its share.
@@ -342,15 +352,26 @@ unsafe extern "system" fn keep_gamepads(count: u32, entries: *const Entry, out: 
 /// The first of the free pads that was pressed or let go, for the engine to give to a player; an empty entry without one.
 unsafe extern "system" fn pressed_free_pad(book: Object, out: *mut Entry, count: u32, entries: *const Entry) -> *mut Entry {
     let read = frame::shown();
-    let buttons = read.pad.buttons;
+    // An input mod plays through a pad of its own, and there may be no other one: a press on that counts too. (Without it the player never got a
+    // pad, and what such a mod does through its triggers, shooting on foot for one, did nothing.)
+    // Its buttons as they were last and are now; like ours, what was before is the last that was another.
+    static MODS: Mutex<(u32, u32)> = Mutex::new((0, 0));
+    let now = external_pad_buttons();
+    let mods = {
+        let mut mods = MODS.lock().unwrap_or_else(PoisonError::into_inner);
+        match now {
+            None => *mods = (0, 0),
+            Some(now) if now != mods.1 => *mods = (mods.1, now),
+            Some(_) => {}
+        }
+        *mods
+    };
+    let both = [(read.before, read.pad.buttons), mods];
     // SAFETY: the engine's book, its list of so many entries, and its room for one.
     unsafe {
-        let pressed = if book.add(0x661).read() != 0 {
-            buttons != 0
-        } else {
-            // Let go; the triangle, or Y, may be down still.
-            read.before != buttons && buttons & !pad::Y == 0
-        };
+        let any = book.add(0x661).read() != 0;
+        // (Else one that was let go; the triangle, or Y, may be down still.)
+        let pressed = both.iter().any(|&(before, now)| if any { now != 0 } else { before != now && now & !pad::Y == 0 });
         let found = (0..count as usize).map(|i| entries.add(i)).find(|&entry| pressed && ENTRY_IS_ONE.get()(entry));
         match found {
             Some(entry) => ENTRY_COPY.get()(out, entry),

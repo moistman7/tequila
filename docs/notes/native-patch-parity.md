@@ -71,6 +71,7 @@ The thirty that stood here are closed. What is left, and every switch and settin
 | `weather.rs` | the weather goes on: seasons, scripts' locks, missions, a hold that nobody lets go | yes | `engine/weather.rs`, on unless `0` | - |
 | `rain.rs` | rain in free roam, and the sky and wetness that go with it | yes | `engine/rain.rs`, on unless `0`; `rain_fix` in the menu | - |
 | `gi_ultra.rs` | Ultra reflections get finite ranges | yes | `engine/small.rs` | - |
+| `gi_ultra::full_reflections` | reflections on the whole grid at every quality, on request | yes | `engine/ultra.rs` | `LARP_FULL_REFLECTIONS` |
 | `hair.rs` | hair keeps its shadow in the sun with local ray-traced shadows at Low | yes | `engine/hair.rs` | - |
 | `tree_quality.rs`, `tree_keys.rs` | quality above the engine's own without vanishing trees | yes | `engine/tree_quality.rs`, `tree_keys.rs` | - |
 | `title_opt.rs` | faster spots in the engine, four of them on: a cache in front of the pipelines' table (`+0xB5A5D0`), 44 counters without a loop, a scan with AVX2 (`+0x4DA9EC0`), a division (`+0x4D9F2F8`) | yes | `engine/hotspots.rs`; the pipelines' table is replaced whole (`render/engine.rs`) | - |

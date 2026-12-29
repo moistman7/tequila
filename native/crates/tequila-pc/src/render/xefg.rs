@@ -310,6 +310,16 @@ pub(super) struct Proxy {
 // SAFETY: used by one thread at a time, whoever has the screen.
 unsafe impl Send for Proxy {}
 
+/// Interprets the status call after `Present`. A negative status return code or a negative
+/// `frame_gen_result` while enabled is a failure; otherwise returns the number of generated frames.
+fn present_outcome(on: bool, code: i32, said: &Presented) -> Result<u32, String> {
+    went(code, "it does not say what came of the present")?;
+    if on && said.result < 0 {
+        return Err(format!("it generates nothing ({})", said.result));
+    }
+    Ok(said.pictures.saturating_sub(1))
+}
+
 impl Proxy {
     /// Its swap chain for a window that has none, and this.
     pub(super) fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: HWND, desc: &DXGI_SWAP_CHAIN_DESC1, factory: &IDXGIFactory5, many: u32) -> Result<(IDXGISwapChain3, Proxy), String> {
@@ -397,9 +407,18 @@ impl Proxy {
         [TICK_ENDS, LISTS_BEGIN].into_iter().for_each(|what| self.mark(what));
         let Some(of) = of else { return self.enable(false) };
         let many = many.clamp(1, MOST.load(Relaxed));
-        // SAFETY: a live context.
-        if many != self.many && unsafe { (self.contexts.api.many)(self.contexts.fg, many) } >= 0 {
-            self.many = many;
+        if many != self.many {
+            // Pause before changing the interpolated count so the next tagged frame resets history cleanly.
+            self.enable(false);
+            // SAFETY: a live context.
+            if unsafe { (self.contexts.api.many)(self.contexts.fg, many) } >= 0 {
+                self.many = many;
+            } else {
+                tracing::warn!("XeSS frame generation: it refuses {many} between two frames; keeping {}", self.many);
+                if many > self.many {
+                    MOST.store(self.many, Relaxed);
+                }
+            }
         }
         // SAFETY: the caller's.
         match unsafe { self.tag(list, shown, size, &of) } {
@@ -451,20 +470,26 @@ impl Proxy {
         self.mark(PRESENT_ENDS);
         let mut said = Presented::default();
         // SAFETY: a live context, and room for the answer.
-        unsafe { (self.contexts.api.presented)(self.contexts.fg, &mut said) };
+        let code = unsafe { (self.contexts.api.presented)(self.contexts.fg, &mut said) };
         self.frame = self.frame.wrapping_add(1);
         self.took.one(Instant::now());
-        if self.on && said.result < 0 {
-            self.trips(&format!("it generates nothing ({})", said.result));
-        } else if said.pictures > 1 {
-            self.failures = 0;
-            if !std::mem::replace(&mut self.said, true) {
-                tracing::info!("XeSS frame generation: it generates, {} pictures at a present", said.pictures);
+        let generated = match present_outcome(self.on, code, &said) {
+            Err(why) => {
+                self.trips(&why);
+                0
             }
-        }
+            Ok(generated) => {
+                if said.pictures > 1 {
+                    self.failures = 0;
+                    if !std::mem::replace(&mut self.said, true) {
+                        tracing::info!("XeSS frame generation: it generates, {} pictures at a present", said.pictures);
+                    }
+                }
+                generated
+            }
+        };
         // (The next frame's.)
         self.sleep();
-        let generated = said.pictures.saturating_sub(1);
         self.made += u64::from(generated);
         (done, generated)
     }
@@ -500,6 +525,18 @@ mod tests {
     #[test]
     fn a_warning_is_no_failure() {
         assert!(went(2, "").is_ok() && went(0, "").is_ok() && went(-19, "x") == Err("x (-19)".into()));
+    }
+
+    #[test]
+    fn a_failed_status_query_trips_and_never_counts_stale_pictures() {
+        let ok = Presented { pictures: 2, result: 0, on: 1 };
+        let bad = Presented { pictures: 2, result: -19, on: 1 };
+        assert_eq!(present_outcome(true, 0, &ok), Ok(1));
+        assert_eq!(present_outcome(true, 2, &ok), Ok(1));
+        assert!(present_outcome(true, -5, &ok).is_err());
+        assert!(present_outcome(true, 0, &bad).is_err());
+        assert_eq!(present_outcome(false, 0, &bad), Ok(1));
+        assert_eq!(present_outcome(false, 0, &Presented::default()), Ok(0));
     }
 
     #[test]

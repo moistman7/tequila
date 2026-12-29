@@ -31,6 +31,8 @@ const THROUGH: u32 = 2 * IN_THE_AIR as u32;
 const READY: u8 = 4;
 /// Legacy delay after a missing picture with LARP_PC_FG_SAFE_RESUME=0.
 const WAITS: u32 = 2;
+/// The longest frame DLSS's pictures stay on behind. Streamline itself gives up waiting for the card after half a second.
+const RIDDEN: std::time::Duration = std::time::Duration::from_millis(500);
 /// How often the log hears how it goes.
 const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -47,6 +49,8 @@ enum Why {
     Nothing,
     /// Reflex gave it no number.
     NoNumber,
+    Behind,
+    Settling,
     /// Everything is there again, but not for long enough, or the buffers are new.
     Waits,
     /// Streamline does not take it.
@@ -54,7 +58,7 @@ enum Why {
 }
 
 impl Why {
-    const ALL: [Why; 7] = [Why::Rests, Why::Looked, Why::Menu, Why::Nothing, Why::NoNumber, Why::Waits, Why::Refused];
+    const ALL: [Why; 9] = [Why::Rests, Why::Looked, Why::Menu, Why::Nothing, Why::NoNumber, Why::Behind, Why::Settling, Why::Waits, Why::Refused];
 
     fn words(self) -> &'static str {
         match self {
@@ -63,6 +67,8 @@ impl Why {
             Why::Menu => "a menu is open",
             Why::Nothing => "nothing to be made of",
             Why::NoNumber => "no number of Reflex's",
+            Why::Behind => "window out of focus",
+            Why::Settling => "waiting for steady world frames",
             Why::Waits => "too soon after one of those, or new buffers",
             Why::Refused => "Streamline refuses",
         }
@@ -88,6 +94,7 @@ struct Seen {
     /// Its depth, its movements and its camera are there.
     whole: bool,
     numbered: bool,
+    front: bool,
     /// The window is in front again, and nobody has turned them on anew.
     regained: bool,
 }
@@ -112,13 +119,29 @@ struct Flow {
     anew: bool,
     /// They were on with the last present.
     on: bool,
+    /// They stayed on behind a long frame, and that was the last one ([`Self::rides`]).
+    rode: bool,
     /// So many presents in a row were refused something, or failed.
     refusals: u32,
     status: u32,
     tally: Tally,
+    short: Short,
 }
 
 impl Flow {
+    /// Whether DLSS's pictures stay on behind a frame that took `long` (none: no longer than others): it has nothing before it then, which is what the
+    /// camera's reset says. Turned off, the next present is one Streamline hands over by itself, while its own thread may still have the last pictures
+    /// to show: it does not wait for that thread but drops the present ("Couldn't lock the mutex on sync present"), up to all three of the warmup, and
+    /// one long frame became a halt of several. `goes_on`: all else is as it was. Only one in a row: where each frame is so long they do go off.
+    fn rides(&mut self, long: Option<std::time::Duration>, goes_on: bool) -> bool {
+        let before = std::mem::take(&mut self.rode);
+        self.rode = !before && goes_on && self.on && self.ready_frames == READY && long.is_some_and(|long| long <= RIDDEN);
+        if self.rode {
+            self.earlier = None;
+        }
+        self.rode
+    }
+
     /// Take the streak out of the flow until the present succeeds. An abandoned list breaks it too.
     fn start(&mut self, seen: Seen, sizes: Option<[[u32; 2]; 2]>, reset: bool, eligible: bool, safe: bool) -> Turn {
         let mut does = self.decides(seen);
@@ -129,9 +152,9 @@ impl Flow {
         let previous = if restart { 0 } else { previous };
         let earlier = earlier.filter(|_| !restart && (!safe || previous == READY));
         if sizes.is_some() && !eligible {
-            does = Does::Alone(Why::Waits);
+            does = Does::Alone(if seen.front { Why::Settling } else { Why::Behind });
         }
-        Turn { number: 0, count: seen.count, does, frame: None, earlier, previous: eligible.then_some(previous), tagged: false }
+        Turn { number: 0, count: seen.count, does, recompose: false, frame: None, earlier, previous: eligible.then_some(previous), tagged: false }
     }
 
     fn decides(&mut self, of: Seen) -> Does {
@@ -177,6 +200,26 @@ impl Flow {
     }
 }
 
+/// So many of the log's lines in a row had fewer pictures than asked for.
+#[derive(Default)]
+struct Short(u32);
+
+impl Short {
+    /// Of the presents one line is about, `on` with DLSS's pictures on had `shown` pictures where `count` are made to each. True, once: that is how it
+    /// stays. (A single line may be of a moment when the player chose another number, or the pictures had just begun.)
+    fn stays(&mut self, on: u32, shown: u32, count: u32) -> bool {
+        const LINES: u32 = 3;
+        const ENOUGH_FRAMES: u32 = 60;
+        if on < ENOUGH_FRAMES {
+            return false;
+        }
+        // (By half a picture: one of them may well be dropped now and then.)
+        let short = count > 1 && f64::from(shown) / f64::from(on) < f64::from(count) + 0.5;
+        self.0 = if short { self.0.saturating_add(1) } else { 0 };
+        self.0 == LINES
+    }
+}
+
 /// What came of the presents since the log last heard of it.
 #[derive(Default)]
 struct Tally {
@@ -186,24 +229,56 @@ struct Tally {
     shown: u32,
     alone: [u32; Why::ALL.len()],
     anew: u32,
+    /// Gaps between enabled frames within this sample that restarted warmup.
+    stalls: u32,
+    /// Those that did not ([`Flow::rides`]).
+    ridden: u32,
+    /// So many were asked for to each of them.
+    count: u32,
 }
 
 impl Tally {
+    /// Another number is asked for from this present on: the line for those before it, so that none tells of two numbers as of one.
+    fn turns(&mut self, now: Instant, count: u32, status: u32) -> Option<String> {
+        let before = std::mem::replace(&mut self.count, count);
+        if before == count || self.on == 0 {
+            return None;
+        }
+        let line = self.told(now, before, status);
+        self.count = count;
+        Some(line)
+    }
+
     /// The line for the log, if it is time for one.
     fn said(&mut self, now: Instant, count: u32, status: u32) -> Option<String> {
         if now.saturating_duration_since(*self.since.get_or_insert(now)) < EVERY {
             return None;
         }
-        let all = std::mem::replace(self, Tally { since: Some(now), ..Tally::default() });
+        Some(self.told(now, count, status))
+    }
+
+    fn told(&mut self, now: Instant, count: u32, status: u32) -> String {
+        let all = std::mem::replace(self, Tally { since: Some(now), count, ..Tally::default() });
+        if count > 0 && !streamline::only_generated() {
+            generate::showed(count, all.on, all.shown);
+        }
         let whys: Vec<_> = Why::ALL.into_iter().zip(all.alone).filter(|&(_, n)| n > 0).map(|(why, n)| format!("{n} ({})", why.words())).collect();
         let alone = if whys.is_empty() { "none".into() } else { whys.join(", ") };
-        let each = f64::from(all.shown) / f64::from(all.on.max(1));
-        Some(format!(
-            "frame generation: Streamline showed {each:.2} pictures to each of {} frames ({} are asked for); shown alone: {alone}; turned on anew: {}; status {status:#x}",
-            all.on,
+        // The first enabled present drains the counter from the previous pause.
+        // No consecutive enabled presents means no measurement, even at status 0.
+        let result = if all.on == 0 {
+            "no consecutive enabled frames".to_owned()
+        } else {
+            let each = f64::from(all.shown) / f64::from(all.on);
+            format!("showed {each:.2} pictures to each of {} frames", all.on)
+        };
+        format!(
+            "frame generation: Streamline {result} ({} are asked for); shown alone: {alone}; turned on anew: {}; last status {status:#x}; restarts after a stall: {}; stalls without one: {}",
             count + 1,
-            all.anew
-        ))
+            all.anew,
+            all.stalls,
+            all.ridden
+        )
     }
 }
 
@@ -214,6 +289,9 @@ pub(super) struct Through {
     bare: Option<ID3D12Resource>,
     /// Where its view lies.
     view: D3D12_CPU_DESCRIPTOR_HANDLE,
+    /// A separate render target in the exact coordinates of the HUD-less picture.
+    coverage: Option<ID3D12Resource>,
+    coverage_view: D3D12_CPU_DESCRIPTOR_HANDLE,
     /// The engine's picture in a texture of ours, for Frame Warp to turn.
     own: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
     flow: Flow,
@@ -294,6 +372,8 @@ pub(super) struct Turn {
     pub(super) number: u64,
     count: u32,
     does: Does,
+    /// Both the HUD-less image and its UI mask were accepted for this frame.
+    recompose: bool,
     /// What pictures are made of, and the frame's camera; none: Streamline hears nothing of the frame.
     frame: Option<(Inputs, View)>,
     earlier: Option<View>,
@@ -350,6 +430,10 @@ pub(super) struct Record<'a> {
     pub(super) warp: &'a mut warp::Warp,
     /// The engine's, or what neural rendering made of it.
     pub(super) picture: Part<'a>,
+    pub(super) ui: Option<Part<'a>>,
+    pub(super) panes: &'a [Arc<Pane>],
+    pub(super) sheets: &'a mut Sheets,
+    pub(super) done: u64,
     pub(super) size: [u32; 2],
     pub(super) canvas: Canvas,
     /// The window's.
@@ -408,17 +492,17 @@ pub(super) fn unsynced() -> bool {
 }
 
 impl Through {
-    /// `view`: a place for one in the heap of the window's.
-    pub(super) fn new(view: D3D12_CPU_DESCRIPTOR_HANDLE) -> Through {
+    /// Dedicated render-target views for the HUD-less image and its mask.
+    pub(super) fn new(view: D3D12_CPU_DESCRIPTOR_HANDLE, coverage_view: D3D12_CPU_DESCRIPTOR_HANDLE) -> Through {
         streamline::window_is(true);
-        Through { panels: Panels::default(), bare: None, view, own: None, flow: Flow { waits: 1, ..Flow::default() } }
+        Through { panels: Panels::default(), bare: None, view, coverage: None, coverage_view, own: None, flow: Flow { waits: 1, ..Flow::default() } }
     }
 
     /// The buffers are about to be others, and the card is through with all of it.
     pub(super) fn changes(&mut self) {
         streamline::resizing();
         self.panels = Panels::default();
-        (self.bare, self.own) = (None, None);
+        (self.bare, self.own, self.coverage) = (None, None, None);
         // (The next present is told no more than that. It has nothing before it.)
         self.flow = Flow { asked: self.flow.asked, frees: self.flow.frees, waits: 1, ..Flow::default() };
     }
@@ -433,14 +517,14 @@ impl Through {
         if self.flow.asked != asked {
             self.flow = Flow { asked, waits: self.flow.waits, ..Flow::default() };
             if !asked {
-                streamline::dlssg(false, 1);
+                streamline::dlssg(false, 1, false);
                 generate::let_go();
                 self.flow.frees = THROUGH;
             }
         } else if self.flow.frees > 0 {
             self.flow.frees -= 1;
             if self.flow.frees == 0 {
-                (self.bare, self.own) = (None, None);
+                (self.bare, self.own, self.coverage) = (None, None, None);
                 streamline::free();
             }
         }
@@ -449,7 +533,7 @@ impl Through {
     /// The engine shows a frame while DLSS's pictures are asked for; its list is not recorded yet. `looked`: somebody takes a picture of the window.
     pub(super) fn begins(&mut self, request: (u32, Generator), looked: bool, window: usize) -> Turn {
         let number = reflex::present_prepare();
-        let (_, stalled) = self.flow.pace.frame(Instant::now());
+        let (since, stalled) = self.flow.pace.frame(Instant::now());
         let front = in_front(window);
         let regained = self.flow.recovery.focus(front);
         let safe = streamline::safe_resume();
@@ -459,12 +543,19 @@ impl Through {
         // (Frame Warp takes what is left. If it is off, nobody is to find it behind a later frame.)
         let (kept, dropped) = if taken || !warp::wanted() { generate::take_for_streamline() } else { (None, false) };
         let frame = kept.filter(|k| taken && k.moves).and_then(|k| k.view.map(|view| (k, view)));
-        let seen = Seen { count, looked, menu, whole: frame.is_some(), numbered: number != 0, regained };
+        let seen = Seen { count, looked, menu, whole: frame.is_some(), numbered: number != 0, front, regained };
         let frame = frame.filter(|_| number != 0);
         let sizes = frame.as_ref().map(|(k, _)| [k.said.render, k.said.vectors_size]);
-        let reset = stalled || safe && (dropped || frame.as_ref().is_some_and(|(k, _)| k.said.reset));
+        let anew = safe && (dropped || frame.as_ref().is_some_and(|(k, _)| k.said.reset));
         // Darner 772a180 (GPL-3.0-or-later). Still draw and warp the real frame, but leave Streamline untagged until the world settles.
         let eligible = frame.is_some() && streamline::settled(front) && (!safe || front);
+        let goes_on = streamline::rides_stalls() && safe && eligible && !anew && !regained && sizes == self.flow.sizes;
+        let rides = self.flow.rides(stalled.then_some(since), goes_on);
+        self.flow.tally.ridden += u32::from(rides);
+        let reset = stalled && !rides || anew;
+        if safe && stalled && !rides && eligible && self.flow.on && !regained && self.flow.tally.since.is_some() {
+            self.flow.tally.stalls += 1;
+        }
         let turn = self.flow.start(seen, sizes, reset, eligible, safe);
         if turn.does == Does::Alone(Why::NoNumber) {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -480,7 +571,7 @@ impl Through {
     /// As [`Pass::draw`].
     pub(super) unsafe fn records(&mut self, turn: &mut Turn, with: Record) -> Option<ID3D12Resource> {
         let (inputs, view) = turn.frame.as_ref()?;
-        let Record { device, list, n, pass, warp, picture, size, canvas, format, white, apart, keeps, holds } = with;
+        let Record { device, list, n, pass, warp, picture, size, canvas, format, white, apart, keeps, holds, ui, panes, sheets, done } = with;
         let reset = inputs.said.reset || turn.earlier.is_none();
         // The picture is turned before others are made of it, and Streamline is told how. (With black beside it nobody has said what part of the window such
         // a field is of.)
@@ -522,22 +613,49 @@ impl Through {
                     barrier(list, &bare, Use::Target, Use::Home);
                     drawn?;
                 }
+                // Adapt Classic's record_cover to the native HUD transform.
+                // Keep tagging a zero mask across empty frames to avoid recreating DLSS-G.
+                let coverage = if streamline::wants_coverage() && white <= 0.0 && (ui.is_some() || self.coverage.is_some()) {
+                    self.coverage(device, canvas.size).and_then(|mask| {
+                        let masked = Laid { under: picture, over: ui, white, shines: None };
+                        keeps.push(Box::new(mask.clone()));
+                        barrier(list, &mask, Use::Home, Use::Target);
+                        let drew = pass.draw(device, list, n as u32, self.coverage_view, canvas, size, DXGI_FORMAT_R8_UNORM, &masked)
+                            .and_then(|()| {
+                                for pane in panes {
+                                    let sheet = Sheet::of(sheets, device, pane, done)?;
+                                    pass.lay(device, list, DXGI_FORMAT_R8_UNORM, pane, sheet, 0.0)?;
+                                }
+                                Ok(())
+                            });
+                        barrier(list, &mask, Use::Target, Use::Home);
+                        drew.map(|()| mask)
+                    }).inspect_err(|why| streamline::skip_coverage(why)).ok()
+                } else {
+                    None
+                };
                 let copies = &inputs.copies;
                 let within = part(canvas.at, canvas.picture);
                 let tags = Tags {
                     depth: Tag { texture: &copies.depth, extent: part([0; 2], inputs.said.render) },
                     vectors: Tag { texture: &copies.vectors, extent: part([0; 2], inputs.said.vectors_size) },
                     hudless: Some(Tag { texture: &bare, extent: within }),
+                    ui_alpha: coverage.as_ref().map(|mask| Tag { texture: mask, extent: within }),
                     distortion: field.as_ref().map(|field| Tag { texture: &field.texture, extent: part([0; 2], field.size) }),
                     window: Some(within),
                 };
                 let told = streamline::tag(turn.number, list, &tags);
                 hold(&mut holds.bare, keeps, bare);
-                if direct && told {
-                    static FIRST: std::sync::Once = std::sync::Once::new();
-                    FIRST.call_once(|| tracing::info!("frame generation: Streamline accepted a direct HUD-less picture"));
+                if let Some(recompose) = told {
+                    turn.recompose = recompose;
+                    if direct {
+                        static FIRST: std::sync::Once = std::sync::Once::new();
+                        FIRST.call_once(|| tracing::info!("frame generation: Streamline accepted a direct HUD-less picture"));
+                    }
+                    Ok(true)
+                } else {
+                    Ok(false)
                 }
-                Ok(told)
             })
         });
         // Frame Warp can already have recorded reads when HUD-less setup or constants fail.
@@ -556,7 +674,7 @@ impl Through {
     /// Behind the frame's list, right before its present: how many pictures are made with it. None: they are not asked for.
     pub(super) fn asks(&mut self, turn: Option<&mut Turn>) {
         let Some(turn) = turn else {
-            streamline::dlssg(false, 1);
+            streamline::dlssg(false, 1, false);
             self.flow.waits = 0;
             self.flow.ready_frames = 0;
             self.flow.earlier = None;
@@ -565,9 +683,9 @@ impl Through {
         turn.decide_after_tags(streamline::safe_resume());
         let taken = match turn.does {
             Does::Makes => {
-                let count = streamline::dlssg(true, turn.count);
+                let count = streamline::dlssg(true, turn.count, turn.recompose);
                 if count.is_none() {
-                    streamline::dlssg(false, turn.count);
+                    streamline::dlssg(false, turn.count, false);
                 }
                 count.inspect(|&count| turn.count = count).is_some()
             }
@@ -581,7 +699,7 @@ impl Through {
                 tracing::info!("frame generation: DLSS's pictures are turned on anew{}", if taken { "" } else { ": refused" });
                 taken
             }
-            Does::Alone(_) => streamline::dlssg(false, turn.count.max(1)).is_some(),
+            Does::Alone(_) => streamline::dlssg(false, turn.count.max(1), false).is_some(),
         };
         if !taken {
             turn.does = Does::Alone(Why::Refused);
@@ -619,6 +737,12 @@ impl Through {
         // (What came before says nothing of this present.)
         let known = self.flow.on;
         let generated = self.flow.counts(makes, shown);
+        if self.flow.tally.count != turn.count {
+            self.flow.short = Short::default();
+        }
+        if let Some(line) = self.flow.tally.turns(now, turn.count, self.flow.status) {
+            tracing::info!("{line}");
+        }
         match turn.does {
             Does::Alone(why) => self.flow.tally.alone[why as usize] += 1,
             Does::Makes if makes && known => {
@@ -640,10 +764,26 @@ impl Through {
                 (self.flow.anew, self.flow.earlier) = (true, None);
             }
         }
+        let (on, shown) = (self.flow.tally.on, self.flow.tally.shown);
         if let Some(line) = self.flow.tally.said(now, turn.count, self.flow.status) {
             tracing::info!("{line}");
+            if self.flow.short.stays(on, shown, turn.count) && !streamline::only_generated() {
+                super::super::unlock::held_back(turn.count + 1);
+            }
         }
         generated
+    }
+
+    fn coverage(&mut self, device: &ID3D12Device, size: [u32; 2]) -> Result<ID3D12Resource, String> {
+        if let Some(mask) = &self.coverage {
+            return Ok(mask.clone());
+        }
+        let desc = generate::plain(size, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let mask = generate::texture(device, &desc)?;
+        // SAFETY: dedicated RTV slot, discarded only after the queue is idle.
+        unsafe { device.CreateRenderTargetView(&mask, None, self.coverage_view) };
+        self.coverage = Some(mask.clone());
+        Ok(mask)
     }
 
     /// The texture for what the window shows without what lies over the picture.
@@ -671,10 +811,10 @@ impl Through {
 
 #[cfg(test)]
 impl Through {
-    /// For whoever tries the window: presents with DLSS's pictures since it was last asked, what they showed, those of frames alone, and the status.
-    pub(super) fn told(&mut self) -> [u32; 4] {
+    /// Enabled presents, pictures shown, frames alone, status, and stalls within this round that restarted the warmup and that did not.
+    pub(super) fn told(&mut self) -> [u32; 6] {
         let all = std::mem::take(&mut self.flow.tally);
-        [all.on, all.shown, all.alone.iter().sum(), self.flow.status]
+        [all.on, all.shown, all.alone.iter().sum(), self.flow.status, all.stalls, all.ridden]
     }
 }
 
@@ -693,7 +833,7 @@ impl Drop for Through {
 mod tests {
     use super::*;
 
-    const WHOLE: Seen = Seen { count: 3, looked: false, menu: false, whole: true, numbered: true, regained: false };
+    const WHOLE: Seen = Seen { count: 3, looked: false, menu: false, whole: true, numbered: true, front: true, regained: false };
     const SIZES: [[u32; 2]; 2] = [[1280, 720], [1920, 1080]];
     const WAIT: Does = Does::Alone(Why::Waits);
 
@@ -794,7 +934,7 @@ mod tests {
         let mut flow = Flow::default();
         for _ in 0..20 {
             let turn = flow.start(WHOLE, Some(SIZES), false, false, true);
-            assert_eq!(finish(&mut flow, turn, true, true, true), WAIT);
+            assert_eq!(finish(&mut flow, turn, true, true, true), Does::Alone(Why::Settling));
             assert_eq!(flow.ready_frames, 0);
         }
         warm_up(&mut flow);
@@ -827,6 +967,41 @@ mod tests {
                 assert_eq!(finish(&mut flow, turn, true, true, true), expected);
             }
         }
+    }
+
+    #[test]
+    fn one_long_frame_keeps_the_pictures_on_with_nothing_before_it() {
+        let long = Some(std::time::Duration::from_millis(130));
+        let ready = || {
+            let mut flow = Flow::default();
+            warm_up(&mut flow);
+            flow.on = true;
+            flow
+        };
+        let mut flow = ready();
+        assert!(!flow.rides(None, true) && flow.earlier.is_some(), "an ordinary frame keeps the one before it");
+        assert!(flow.rides(long, true));
+        let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+        assert!(turn.earlier.is_none(), "the camera is told of a reset");
+        assert_eq!(finish(&mut flow, turn, true, true, true), Does::Makes, "no present goes without them");
+        // The next has that one before it, and the one after may be long again.
+        assert!(!flow.rides(None, true));
+        let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+        assert!(turn.earlier.is_some());
+        assert_eq!(finish(&mut flow, turn, true, true, true), Does::Makes);
+        assert!(flow.rides(long, true));
+        // Two on end, one too long, one with anything else about it, and one before they were on: as ever.
+        assert!(!flow.rides(long, true));
+        assert!(!ready().rides(Some(RIDDEN + std::time::Duration::from_millis(1)), true));
+        assert!(!ready().rides(long, false));
+        assert!(!Flow { on: false, ..ready() }.rides(long, true));
+        assert!(!Flow { ready_frames: READY - 1, ..ready() }.rides(long, true));
+        // What refuses its camera or its tags is still shown alone, and starts the streak anew.
+        let mut flow = ready();
+        assert!(flow.rides(long, true));
+        let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+        assert_eq!(finish(&mut flow, turn, false, true, true), Does::Alone(Why::Refused));
+        warm_up(&mut flow);
     }
 
     #[test]
@@ -881,7 +1056,7 @@ mod tests {
     fn direct_tag_requires_the_same_native_sdr_picture() {
         let size = [1920, 1080];
         let canvas = Canvas { size, picture: size, at: [0; 2] };
-        let wanted = Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale: 1.0, at_edge: false, radar: false };
+        let wanted = Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale: 1.0, at_edge: false, radar: false, zone: 1.0 };
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1920, Height: 1080, MipLevels: 1, DepthOrArraySize: 1,
@@ -967,9 +1142,62 @@ mod tests {
         tally.alone[Why::Nothing as usize] = 7;
         assert_eq!(tally.said(start + EVERY / 2, 3, 0), None);
         let said = tally.said(start + EVERY, 3, 0).expect("ten seconds");
-        assert!(said.contains("3.98 pictures to each of 100 frames (4 are asked for)") && said.contains("alone: 2 (a menu is open), 7 (nothing to be made of);") && said.contains("anew: 1; status 0x0"), "{said}");
-        assert_eq!((tally.on, tally.shown, tally.alone, tally.anew), (0, 0, [0; 7], 0));
-        assert!(tally.said(start + 2 * EVERY, 1, 2).expect("ten more").contains("alone: none; turned on anew: 0; status 0x2"));
+        assert!(said.contains("3.98 pictures to each of 100 frames (4 are asked for)") && said.contains("alone: 2 (a menu is open), 7 (nothing to be made of);") && said.contains("anew: 1; last status 0x0"), "{said}");
+        assert_eq!((tally.on, tally.shown, tally.alone, tally.anew), (0, 0, [0; Why::ALL.len()], 0));
+        assert!(tally.said(start + 2 * EVERY, 1, 2).expect("ten more").contains("alone: none; turned on anew: 0; last status 0x2"));
+    }
+
+    #[test]
+    fn fewer_pictures_than_asked_for_are_told_of_once_they_stay() {
+        let mut short = Short::default();
+        // An RTX 3060's lines: 3x was asked for, and 2.00 shown to each. A line of a few frames says nothing either way.
+        let lines = [(0, 0), (144, 288), (126, 252), (12, 24), (168, 336), (232, 464), (240, 480)];
+        assert_eq!(lines.map(|(on, shown)| short.stays(on, shown, 2)), [false, false, false, false, true, false, false]);
+        // As many as asked for, or nearly, and 2x: nothing.
+        let mut short = Short::default();
+        for (on, shown, count) in [(100, 300, 2), (100, 270, 2), (100, 390, 3), (100, 200, 1), (100, 150, 1)].repeat(3) {
+            assert!(!short.stays(on, shown, count), "{shown} of {on}, {count}");
+        }
+        // One good line between them, and it begins anew.
+        assert_eq!([200, 200, 300, 200, 200, 200].map(|shown| short.stays(100, shown, 2)), [false, false, false, false, false, true]);
+    }
+
+    #[test]
+    fn a_background_interval_has_no_generation_sample_and_recovers_on_focus() {
+        let mut flow = Flow::default();
+        let start = Instant::now();
+        warm_up(&mut flow);
+        flow.tally.said(start, 1, 0);
+        for _ in 0..300 {
+            let seen = Seen { count: 1, front: false, regained: flow.recovery.focus(false), ..WHOLE };
+            let turn = flow.start(seen, Some(SIZES), false, false, true);
+            assert_eq!(finish(&mut flow, turn, true, true, true), Does::Alone(Why::Behind));
+            flow.tally.alone[Why::Behind as usize] += 1;
+        }
+        let said = flow.tally.said(start + EVERY, 1, 0).expect("ten seconds");
+        assert!(said.contains("no consecutive enabled frames") && said.contains("300 (window out of focus)"), "{said}");
+        assert!(!said.contains("0.00 pictures"));
+        let seen = Seen { count: 1, regained: flow.recovery.focus(true), ..WHOLE };
+        let turn = flow.start(seen, Some(SIZES), false, true, true);
+        assert_eq!(finish(&mut flow, turn, true, true, true), Does::Anew);
+        flow.recovery.rearmed(start + EVERY);
+        assert_eq!([(); 3].map(|_| valid(&mut flow)), [WAIT, WAIT, Does::Makes]);
+    }
+
+    #[test]
+    fn the_log_does_not_mix_what_was_shown_at_2x_and_at_3x() {
+        let (mut tally, start) = (Tally::default(), Instant::now());
+        assert!(tally.turns(start, 1, 0).is_none() && tally.said(start, 1, 0).is_none(), "the first there is");
+        (tally.on, tally.shown) = (100, 200);
+        assert_eq!(tally.turns(start + EVERY / 4, 1, 0), None);
+        let said = tally.turns(start + EVERY / 2, 2, 0).expect("another number");
+        assert!(said.contains("2.00 pictures to each of 100 frames (2 are asked for)"), "{said}");
+        (tally.on, tally.shown) = (50, 150);
+        assert_eq!((tally.turns(start + EVERY, 2, 0), tally.said(start + EVERY, 2, 0)), (None, None), "ten seconds from then on");
+        let said = tally.said(start + EVERY * 2, 2, 0).expect("they are over");
+        assert!(said.contains("3.00 pictures to each of 50 frames (3 are asked for)"), "{said}");
+        // Nothing was shown with any: no line for that.
+        assert_eq!(tally.turns(start + EVERY * 2, 3, 0), None);
     }
 
     #[test]

@@ -14,6 +14,8 @@
 // Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later): guards freed composite child
 // entities against null-vtable dereferences (`LARP_CHILD_GUARD=0` disables).
 pub mod crashguard;
+// From larp-more-better v0.9.1 (GPL-3.0-or-later): "Exit Game" in the title's own pause menu.
+pub mod exit_game;
 pub mod firstperson;
 mod host;
 pub mod joinwake;

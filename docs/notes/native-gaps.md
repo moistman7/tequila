@@ -60,6 +60,7 @@ settings: `larp-game` has a test that compares the two tables. Native has more b
 | `reflex`, `frame_warp`, `frame_warp_reach` | same | `render/reflex.rs`, `warp.rs` |
 | `depth_of_field`, `vignette`, `aim_vignette`, `dark_edges`, `heat_haze` | same, and at once: the classic version needs a new start for four of them | `engine/effects.rs` |
 | `texture_detail`, `draw_scale`, `crowd_density`, `traffic_density`, `yellow_filter` | same | `engine/mod.rs`, `draw_distance.rs`, `crowds.rs`, `color_filter.rs` |
+| `full_reflections` | same: three switches in the engine's table of reflection qualities, from the next start | `engine/ultra.rs` |
 | `first_person`, `first_person_fov`, `rain_fix` | same | `engine/first_person.rs`, `view_angle.rs`, `rain.rs` |
 | `panel_scale`, `panel_opacity`, `perf_alerts` | same | `panels/` |
 
@@ -78,7 +79,7 @@ folder of translated programs).
 | Performance alerts | same | `panels/` |
 | "Pipeline recovery" | not needed (P): in the classic version it only lets more threads compile | `larp-gpu/pipeline/make.rs` |
 | A safe mode | not in either version. When native cannot start, the classic one does, and says why | `apps/larp/src/native.rs` |
-| Mods (`.asi`, `.dll`, `winmm.dll` too) | same, and hooks of ours that most of them clash with are left out while one is loaded (`LARP_MODS_KEEP_JOB_HOOKS`, `LARP_MODS_DISABLE_JOB_HOOKS`). The script hook is native's only | `mods`, `engine/jobs.rs` |
+| Mods (`.asi`, `.dll`, `winmm.dll` too) | same, and hooks of ours that some of them clash with are left out while one of those is loaded (`LARP_MODS_KEEP_JOB_HOOKS`, `LARP_MODS_DISABLE_JOB_HOOKS`). The script hook is native's only | `mods`, `engine/jobs.rs` |
 | Folders beside `tequila.exe` (`dlss`, `fsr`, `xess`, `streamline`, `mfg`, `dlss-int8`, `ultrawide`) | same, from the folder `native` too | `render/libraries.rs` |
 | Too large counts of indirect work | not needed (M): the classic version bounds counts its emulation may have written wrongly. More than 65,535 groups are cut into parts in both | `render/parts.rs` |
 | Alerts, achievements, photo mode, language, saves | see [native-patch-parity.md](native-patch-parity.md) | |

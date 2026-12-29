@@ -36,9 +36,13 @@ struct Service {
 }
 
 macro_rules! services {
-    ($($rva:literal $entry:ident $ours:path;)+) => {
+    ($($rva:literal $entry:ident $ours:path;)+ story { $($save:literal $kind:ident $handler:path;)+ }) => {
+        pub(super) const STORY: &[usize] = &[$($save,)+];
         fn services() -> Vec<Service> {
-            vec![$(Service { rva: $rva, entry: $entry, ours: $ours as *const () as usize },)+]
+            vec![
+                $(Service { rva: $rva, entry: $entry, ours: $ours as *const () as usize },)+
+                $(Service { rva: $save, entry: $kind, ours: $handler as *const () as usize },)+
+            ]
         }
     };
 }
@@ -114,24 +118,28 @@ services! {
 
     0x55D_F210 S40 saves::open_async;
     0x55D_F2B0 R30 saves::opened;
-    0x55D_F32C B30 saves::close_store;
     0x55D_F394 R30 saves::room_async;
     0x55D_F410 R30 saves::room;
     0x55D_F48C R40 saves::remove_async;
     0x55D_F518 R30 saves::plain_answer;
     0x55D_F588 S40 saves::slot_info;
     0x55D_F62C R40 saves::each_slot;
-    0x55D_F6C0 R40 saves::slot;
-    0x55D_F754 B30 saves::close_slot;
     0x55D_F7BC S40 saves::each_part;
-    0x55D_F864 S50 saves::read_parts;
-    0x55D_F918 S40 saves::read_async;
     0x55D_F9BC S40 saves::parts_read;
-    0x55D_FA60 R40 saves::update;
-    0x55D_FAF4 B30 saves::close_update;
-    0x55D_FB5C S40 saves::write_part;
-    0x55D_FC04 R30 saves::write_async;
     0x55D_FC84 R30 saves::plain_answer;
+
+    // Story API clients chain these nine services through the main program.
+    story {
+        0x55D_F32C B30 saves::close_store;
+        0x55D_F6C0 R40 saves::slot;
+        0x55D_F754 B30 saves::close_slot;
+        0x55D_F864 S50 saves::read_parts;
+        0x55D_F918 S40 saves::read_async;
+        0x55D_FA60 R40 saves::update;
+        0x55D_FAF4 B30 saves::close_update;
+        0x55D_FB5C S40 saves::write_part;
+        0x55D_FC04 R30 saves::write_async;
+    }
 }
 
 /// Where the game's program begins, once its services are ours.
@@ -173,12 +181,22 @@ extern "system" fn not_here(provider: usize, interface: usize, out: *mut usize) 
 ///
 /// # Safety
 /// `base` is where the game's program is mapped, of the build this table is for.
-pub(super) unsafe fn install(base: usize, of: Game) -> Result<(), String> {
+pub(super) unsafe fn install(base: usize, of: Game, story: Option<super::program::StoryEntries>) -> Result<(), String> {
     super::GAME.set(of).map_err(|_| "a second game in one process")?;
     let services = services();
     for Service { rva, entry, ours } in &services {
+        let target = match (story, STORY.iter().position(|at| at == rva)) {
+            // SAFETY: the program was read at this base, before the game starts.
+            (Some(entries), Some(index)) => unsafe { entries.bind(base, index, *ours) },
+            _ => *ours,
+        };
         // SAFETY: a function of the build's, whose beginning is compared first; ours has its signature, and nothing of the game runs yet.
-        unsafe { larp_loader::replace(base + rva, entry, *ours) }.map_err(|e| format!("the service at +{rva:x}: {e}"))?;
+        unsafe { larp_loader::replace(base + rva, entry, target) }.map_err(|e| format!("the service at +{rva:x}: {e}"))?;
+    }
+    if story.is_some() {
+        tracing::info!("Story save API: {} service entries in the Native executable", STORY.len());
+    } else {
+        tracing::warn!("Story save API: older Native program, using direct save services");
     }
     BASE.store(base, Relaxed);
     let Game { id, saves, storage, .. } = game();

@@ -32,6 +32,8 @@ static const uint BOUNCE_SUN     = 128u;
 static const uint SUN_LIGHT_BOUND  = 256u;
 static const uint SUN_SCALE_BOUND  = 512u;
 static const uint SUN_CLOUDS_BOUND = 1024u;
+// Bits 12 to 15 count the half-size occlusion's history.
+static const uint STEADY_SAMPLES = 65536u;
 static const uint OVERRIDE_ZERO  = 1u;
 static const uint OVERRIDE_ONE   = 2u;
 
@@ -181,6 +183,69 @@ float2 OwenSobol2(uint index, uint2 seeds) {
     return float2(ToUnit(OwenScramble(index, seeds.x)), ToUnit(OwenScramble(SobolSecondReversed(index), seeds.y)));
 }
 
+// One Owen-scrambled Sobol sequence for the 8x8 pixels of a block and all its
+// frames. Pixels that draw on their own leave clumps, whose mean wanders from
+// frame to frame: a denoiser keeps that as light, and it boils. Here `place` is
+// in Morton order, so every 2x2, 4x4 and 8x8 of a frame has a stratified set.
+// The xor is a digital shift of the sequence: what a pixel draws from frame to
+// frame is as even, so none keeps an error of its own.
+struct BlockSequence {
+    uint  first;
+    uint2 seeds;
+};
+
+BlockSequence MakeBlockSequence(uint2 px, uint frame, uint samples, uint salt) {
+    BlockSequence s;
+    uint state = SeedPixel(px >> 3u, salt);
+    uint seed_x = NextUint(state);
+    s.seeds = uint2(seed_x, NextUint(state));
+    uint2 at = px & 7u;
+    at = (at & 1u) | ((at & 2u) << 1u) | ((at & 4u) << 2u);
+    uint place = at.x | (at.y << 1u);
+    s.first = (place ^ frame) * samples;
+    return s;
+}
+
+// Like MakeBlockSequence, but rotates the 6-bit frame shift left by 2 bits so
+// each 2x2 quad visits a disjoint aligned 2x2 Sobol sub-block on every frame
+// (16 consecutive frames cover all 64 strata without repeating a quad) while
+// preserving 2x2/4x4/8x8 spatial stratification and keeping high bits steady
+// within each 64-frame epoch.
+BlockSequence MakeSteadyBlockSequence(uint2 px, uint frame, uint samples, uint salt) {
+    BlockSequence s;
+    uint state = SeedPixel(px >> 3u, salt);
+    uint seed_x = NextUint(state);
+    s.seeds = uint2(seed_x, NextUint(state));
+    uint2 at = px & 7u;
+    at = (at & 1u) | ((at & 2u) << 1u) | ((at & 4u) << 2u);
+    uint place = at.x | (at.y << 1u);
+    uint lo = frame & 63u;
+    uint shift = ((lo << 2u) | (lo >> 4u)) & 63u;
+    s.first = ((place ^ shift) | (frame & ~63u)) * samples;
+    return s;
+}
+
+float2 BlockSample(BlockSequence s, uint i) { return OwenSobol2(s.first + i, s.seeds); }
+
+// Whoever adds up frames gets a pixel's rays from one sequence, so that they
+// spread over the hemisphere together. Seeded anew each frame, two rays leave
+// gaps and clumps that stay visible as crawling light. Pixels stay independent.
+// `state` is the frame's own. Returns the index of the frame's first ray.
+static const uint SEQUENCE_RAYS = 256u;
+uint SequenceStart(uint2 px, uint samples, inout uint state, out uint2 seeds) {
+    uint first = 0u;
+    if (Has(STEADY_SAMPLES)) {
+        uint ray = frame_index * samples;
+        first = ray % SEQUENCE_RAYS;
+        uint block = SeedPixel(px, (ray / SEQUENCE_RAYS) ^ 0x7F4A7C15u);
+        seeds.x = NextUint(block);
+        seeds.y = NextUint(block);
+    } else {
+        seeds.x = NextUint(state);
+        seeds.y = NextUint(state);
+    }
+    return first;
+}
 void Basis(float3 n, out float3 t, out float3 bt) {
     float s = n.z >= 0.0 ? 1.0 : -1.0;
     float k = -1.0 / (s + n.z);

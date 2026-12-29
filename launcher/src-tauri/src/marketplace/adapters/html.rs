@@ -30,6 +30,8 @@ const PAGE_PARTS: &[&str] = &["nav", "header", "footer", "aside", "form"];
 /// How far above a link its box can be.
 const LEVELS: usize = 7;
 const FEWEST_BOXES: usize = 3;
+/// What an address calls the number of a page. (`p` is a post of WordPress.)
+const PAGE_NAMES: &[&str] = &["page", "paged", "pg"];
 const MOST_TEXT: usize = 200_000;
 
 /// Every selector here is a constant, and the tests run each of them.
@@ -165,6 +167,24 @@ fn ld_text(value: &Value, names: &[&str]) -> Option<String> {
     names.iter().find_map(|name| of(value.get(name)?))
 }
 
+/// The picture Schema.org gives: an address, or a thing that has one. (Its name
+/// is no address.)
+fn ld_picture(value: &Value, base: &Url) -> Option<String> {
+    fn of(value: &Value, base: &Url) -> Option<String> {
+        match value {
+            Value::String(url) => picture_at(base, url),
+            Value::Array(all) => all.iter().find_map(|one| of(one, base)),
+            Value::Object(map) => ["contentUrl", "url", "thumbnailUrl", "@id"]
+                .iter()
+                .find_map(|name| of(map.get(*name)?, base)),
+            _ => None,
+        }
+    }
+    ["thumbnailUrl", "image"]
+        .iter()
+        .find_map(|name| of(value.get(name)?, base))
+}
+
 /// Fills in what Schema.org says of a mod.
 fn fill_from_ld(own: &mut StoredMod, base: &Url, value: &Value) {
     let item = &mut own.item;
@@ -201,7 +221,7 @@ fn fill_from_ld(own: &mut StoredMod, base: &Url, value: &Value) {
         item.tags.extend(words.split(',').map(|word| word.trim().to_owned()));
     }
     if own.thumbnail.is_none() {
-        own.thumbnail = ld_text(value, &["thumbnailUrl", "image"]).and_then(|url| web_url(base, &url));
+        own.thumbnail = ld_picture(value, base);
     }
     if let Some(url) = ld_text(value, &["downloadUrl", "contentUrl"])
         .and_then(|url| Url::parse(&web_url(base, &url)?).ok())
@@ -226,7 +246,9 @@ pub fn describes_mods(page: &Page) -> bool {
 pub fn parse_list(source: &str, page: &Page) -> Result<Listing, FetchError> {
     let html = Html::parse_document(&page.body);
     let base = base_of(&html, &page.url);
-    let mut boxes = boxes(source, &html, &base);
+    // (The last page of a list may have a single mod left.)
+    let fewest = if is_later_page(&page.url) { 1 } else { FEWEST_BOXES };
+    let mut boxes = boxes(source, &html, &base, fewest);
 
     let mut mods = Vec::new();
     let mut described = described(&html);
@@ -238,6 +260,7 @@ pub fn parse_list(source: &str, page: &Page) -> Result<Listing, FetchError> {
             ["Product", "CreativeWork", "Article", "BlogPosting"].contains(&kind.as_str())
         }
     });
+    let mut same_kind = false;
     if described.len() > 1 {
         for (_, value) in &described {
             let Some(title) = ld_text(value, &["name", "headline"]) else {
@@ -254,7 +277,10 @@ pub fn parse_list(source: &str, page: &Page) -> Result<Listing, FetchError> {
                 own.item.page_url.is_some() && own.item.page_url == page_url.as_ref().map(Url::to_string)
             });
             let mut own = match at {
-                Some(at) => boxes.remove(at),
+                Some(at) => {
+                    same_kind = true;
+                    boxes.remove(at)
+                }
                 None => StoredMod::new(ModKey::new(source, &native), title.clone()),
             };
             own.item.title = title;
@@ -265,6 +291,11 @@ pub fn parse_list(source: &str, page: &Page) -> Result<Listing, FetchError> {
                 mods.push(own);
             }
         }
+    }
+    // Boxes like those of the described mods are mods too: a page often describes
+    // only some of what it shows.
+    if same_kind {
+        mods.append(&mut boxes);
     }
     // (Rows that mostly lead to files are a folder of them.)
     let pages = boxes.iter().filter(|own| own.has_page).count();
@@ -331,9 +362,11 @@ fn leads_to_one(url: &Url, base: &Url) -> bool {
 }
 
 /// The boxes that look alike and each lead to a page of their own.
-fn boxes(source: &str, html: &Html, base: &Url) -> Vec<StoredMod> {
-    // What is above each link, by how it looks: `div.card`.
-    let mut alike: HashMap<String, Vec<(NodeId, usize)>> = HashMap::new();
+fn boxes(source: &str, html: &Html, base: &Url, fewest: usize) -> Vec<StoredMod> {
+    // What is above each link, by how it looks: `div.card`. And by where it is:
+    // boxes side by side are alike, also when each has classes of its own, such as
+    // its category or its number.
+    let mut alike: HashMap<(bool, String), Vec<(NodeId, usize)>> = HashMap::new();
     let mut seen = HashSet::new();
     for link in html.select(&css("a[href]")) {
         let good = link_of(base, link).is_some_and(|url| leads_to_one(&url, base));
@@ -349,6 +382,10 @@ fn boxes(source: &str, html: &Html, base: &Url) -> Vec<StoredMod> {
             if !seen.insert(element.id()) {
                 continue;
             }
+            if let Some(parent) = element.parent() {
+                let place = format!("{:?} {}", parent.id(), value.name());
+                alike.entry((true, place)).or_default().push((element.id(), level));
+            }
             let mut classes: Vec<&str> = value.classes().collect();
             classes.sort_unstable();
             classes.truncate(3);
@@ -356,31 +393,44 @@ fn boxes(source: &str, html: &Html, base: &Url) -> Vec<StoredMod> {
                 continue;
             }
             let look = format!("{}.{}", value.name(), classes.join("."));
-            alike.entry(look).or_default().push((element.id(), level));
+            alike.entry((false, look)).or_default().push((element.id(), level));
         }
     }
 
     let mut best: (usize, usize, Vec<StoredMod>) = (0, 0, Vec::new());
     let mut looks: Vec<_> = alike.into_iter().collect();
     looks.sort_by(|a, b| a.0.cmp(&b.0));
-    for (_, elements) in looks {
-        if elements.len() < FEWEST_BOXES {
+    // (An element is in two groups, and is read once.)
+    let mut parsed: HashMap<NodeId, Option<(StoredMod, usize)>> = HashMap::new();
+    for ((by_place, _), elements) in looks {
+        if elements.len() < fewest {
             continue;
         }
         let level = elements.iter().map(|(_, level)| *level).max().unwrap_or(0);
+        let mut found: Vec<(StoredMod, usize)> = elements
+            .iter()
+            .filter_map(|(id, _)| {
+                let read = || parse_box(source, ElementRef::wrap(html.tree.get(*id)?)?, base);
+                parsed.entry(*id).or_insert_with(read).clone()
+            })
+            .collect();
+        // (Beside the mods there may be a bare link, which is none of them. Fewer
+        // than usual have to look like mods, or any link would do.)
+        let rich = found.iter().filter(|(_, value)| *value > 1).count();
+        if fewest < FEWEST_BOXES || (by_place && rich * 2 > found.len()) {
+            found.retain(|(_, value)| *value > 1);
+        }
         let mut urls = HashSet::new();
         let mut worth = 0;
-        let mods: Vec<StoredMod> = elements
-            .iter()
-            .filter_map(|(id, _)| ElementRef::wrap(html.tree.get(*id)?))
-            .filter_map(|element| {
-                let (own, value) = parse_box(source, element, base)?;
+        let mods: Vec<StoredMod> = found
+            .into_iter()
+            .filter_map(|(own, value)| {
                 urls.insert(own.item.page_url.clone()).then(|| worth += value)?;
                 Some(own)
             })
             .collect();
         // (Of two that hold the same, the outer one has more in it.)
-        if mods.len() >= FEWEST_BOXES && (worth, level) > (best.0, best.1) {
+        if mods.len() >= fewest && (worth, level) > (best.0, best.1) {
             best = (worth, level, mods);
         }
     }
@@ -493,12 +543,49 @@ fn lone_files(source: &str, html: &Html, base: &Url) -> Vec<StoredMod> {
         })
 }
 
+/// The number of a page of a list, as `?page=2`, `/page/2/` or `/page-2`.
+fn page_number(url: &Url) -> Option<u32> {
+    let asked = url
+        .query_pairs()
+        .find(|(name, _)| PAGE_NAMES.contains(&name.as_ref()))
+        .and_then(|(_, value)| value.parse().ok());
+    let parts: Vec<&str> = url.path().split('/').collect();
+    asked
+        .or_else(|| {
+            let mut pairs = parts.windows(2).filter(|pair| pair[0] == "page");
+            pairs.find_map(|pair| pair[1].parse().ok())
+        })
+        .or_else(|| parts.iter().find_map(|part| part.strip_prefix("page-")?.parse().ok()))
+}
+
+/// The path of a list without the number of its page.
+fn list_path(url: &Url) -> String {
+    let mut path = String::new();
+    let mut parts = url.path().split('/').filter(|part| !part.is_empty()).peekable();
+    let is_number = |text: &str| text.parse::<u32>().is_ok();
+    while let Some(part) = parts.next() {
+        if part == "page" && parts.peek().is_some_and(|next| is_number(next)) {
+            parts.next();
+        } else if !part.strip_prefix("page-").is_some_and(is_number) {
+            path.push('/');
+            path.push_str(part);
+        }
+    }
+    path
+}
+
 fn is_later_page(url: &Url) -> bool {
-    url.path().contains("page")
+    page_number(url).is_some_and(|number| number > 1)
 }
 
 fn next_page(html: &Html, base: &Url, here: &Url) -> Option<String> {
-    let good = |url: &Url| url.host_str() == here.host_str() && url != here;
+    let own_number = page_number(here);
+    // (Never back: a list would be read in circles.)
+    let good = |url: &Url| {
+        url.host_str() == here.host_str()
+            && url != here
+            && page_number(url).is_none_or(|number| number > own_number.unwrap_or(1))
+    };
     let marked = html
         .select(&css(r#"link[rel="next"][href], a[rel~="next"][href], a.next[href], .next a[href]"#))
         .filter_map(|link| link_of(base, link))
@@ -506,29 +593,84 @@ fn next_page(html: &Html, base: &Url, here: &Url) -> Option<String> {
     if let Some(url) = marked {
         return Some(url.into());
     }
-    let links: Vec<(String, Url)> = html
+    let label_of = |element: ElementRef| {
+        Some(text(element))
+            .filter(|label| !label.is_empty())
+            .or_else(|| element.attr("aria-label").map(words))
+            .or_else(|| element.attr("title").map(words))
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    let all: Vec<(String, Url)> = html
         .select(&css("a[href]"))
-        .filter_map(|link| {
-            let label = Some(text(link))
-                .filter(|label| !label.is_empty())
-                .or_else(|| link.attr("aria-label").map(words))?;
-            Some((label.to_lowercase(), link_of(base, link)?))
-        })
-        .filter(|(_, url)| good(url))
+        .filter_map(|link| Some((label_of(link), link_of(base, link)?)))
+        .filter(|(_, url)| url.host_str() == here.host_str())
         .collect();
-    let arrows = ["next", "next page", "next →", "next »", "next ›", "›", "»", "→", ">"];
-    if let Some((_, url)) = links.iter().find(|(label, _)| arrows.contains(&label.as_str())) {
-        return Some(url.to_string());
-    }
-    // "1 2 3": the number after the one that is no link.
-    let numbers: Vec<(u32, &Url)> = links
+    let numbers: Vec<(u32, &Url)> = all
         .iter()
         .filter_map(|(label, url)| Some((label.parse().ok()?, url)))
         .filter(|(number, _)| (1..10_000).contains(number))
         .collect();
-    let has = |number: u32| numbers.iter().find(|(own, _)| *own == number);
-    let current = (1..10_000).find(|number| has(*number).is_none())?;
-    has(current + 1).map(|(_, url)| url.to_string())
+    let has = |number: u32| numbers.iter().any(|(own, _)| *own == number);
+    let current = own_number
+        .or_else(|| {
+            html.select(&css("[aria-current], .current, .active, .is-active, .selected"))
+                .find_map(|own| text(own).parse().ok())
+        })
+        // (With every number a link, an address without a question is the first page.)
+        .or_else(|| (has(1) && here.query().is_none()).then_some(1))
+        // "1 2 3": the one that is no link.
+        .or_else(|| (1..10_000).find(|number| !has(*number)))
+        .unwrap_or(1);
+    let after = current.saturating_add(1);
+
+    // An address that says its number is surer than what stands on the link.
+    let same_list = all
+        .iter()
+        .find(|(_, url)| page_number(url) == Some(after) && list_path(url) == list_path(here));
+    if let Some((_, url)) = same_list {
+        return Some(url.to_string());
+    }
+    let arrows = [
+        "next", "next page", "go to next page", "next →", "next »", "next ›", "›", "»", "→", ">",
+        "load more", "show more", "more mods", "older posts",
+    ];
+    let arrow = all
+        .iter()
+        .find(|(label, url)| arrows.contains(&label.as_str()) && good(url));
+    if let Some((_, url)) = arrow {
+        return Some(url.to_string());
+    }
+    if let Some((_, url)) = numbers.iter().find(|(number, url)| *number == after && good(url)) {
+        return Some(url.to_string());
+    }
+
+    // Buttons without an address: the usual one is tried. A site that does not
+    // know it gives the same list again, and there the reading ends.
+    let no_address = |to: &str| to.trim().starts_with('#') || to.trim().starts_with("javascript:");
+    let more = html
+        .select(&css("button, [role=button], a"))
+        .filter(|own| own.attr("href").is_none_or(no_address))
+        .filter(|own| own.attr("disabled").is_none() && own.attr("aria-disabled") != Some("true"))
+        .map(label_of)
+        .any(|label| {
+            ["load more", "show more", "more mods", "next page", "go to next page"]
+                .contains(&label.as_str())
+                || label.parse() == Ok(after)
+        });
+    more.then(|| {
+        let kept: Vec<(String, String)> = here
+            .query_pairs()
+            .filter(|(name, _)| !PAGE_NAMES.contains(&name.as_ref()))
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
+        let mut url = here.clone();
+        url.query_pairs_mut()
+            .clear()
+            .extend_pairs(kept)
+            .append_pair("page", &after.to_string());
+        url.into()
+    })
 }
 
 // ------------------------------------------------------------- one mod's page --
@@ -606,7 +748,8 @@ pub fn read_detail(own: &mut StoredMod, page: &Page) -> Result<(), FetchError> {
     if !found.is_empty() {
         own.screenshots = found;
     }
-    if let Some(url) = meta("og:image").and_then(|url| web_url(&base, &url)) {
+    let shared = meta("og:image").or_else(|| meta("twitter:image"));
+    if let Some(url) = shared.and_then(|url| web_url(&base, &url)) {
         if own.thumbnail.is_none() {
             own.thumbnail = Some(url.clone());
         }
@@ -771,6 +914,104 @@ fn offers_download(html: &Html) -> bool {
     })
 }
 
+/// The largest picture of a `srcset`. An address in it may have commas of its
+/// own; only one at its end, or after its size, ends it.
+fn largest_of(set: &str) -> Option<&str> {
+    let between = |c: char| c.is_whitespace() || c == ',';
+    let mut best: Option<(f32, &str)> = None;
+    let mut rest = set.trim_start_matches(between);
+    while !rest.is_empty() {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end);
+        let url = word.trim_end_matches(',');
+        let (size, after) = if url.len() < word.len() {
+            ("", after)
+        } else {
+            after.split_once(',').unwrap_or((after, ""))
+        };
+        let size = size.trim().trim_end_matches(['w', 'x', 'h']).parse().unwrap_or(1.0);
+        if best.is_none_or(|(most, _)| size > most) {
+            best = Some((size, url));
+        }
+        rest = after.trim_start_matches(between);
+    }
+    best.map(|(_, url)| url)
+}
+
+/// An address of a picture that can be shown and is one of the mod's: no
+/// drawing (SVG), no icon and nothing that only holds the place of another.
+fn picture_at(base: &Url, address: &str) -> Option<String> {
+    let url = Url::parse(&web_url(base, address)?).ok()?;
+    let path = url.path().to_ascii_lowercase();
+    let file = path.rsplit('/').next().unwrap_or_default();
+    let stem = file.split('.').next().unwrap_or_default();
+    let icons = ["avatar", "avatars", "gravatar", "logo", "icon", "icons", "emoji", "spinner"];
+    let is_icon = path
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| icons.contains(&word));
+    let holds_place = file.contains("placeholder")
+        || ["blank", "spacer", "pixel", "transparent", "loading", "loader", "lazy"].contains(&stem);
+    let gravatar = url.host_str().is_some_and(|host| host.contains("gravatar"));
+    let good = !is_icon && !holds_place && !gravatar && !file.ends_with(".svg");
+    good.then(|| url.into())
+}
+
+/// Where an `img` has its picture. (Those that come late have their address
+/// elsewhere at first, and something else in its place.)
+fn picture_of(image: ElementRef, base: &Url) -> Option<String> {
+    let late = ["data-src", "data-lazy-src", "data-lazy", "data-original"]
+        .iter()
+        .filter_map(|name| image.attr(name))
+        // (`data-lazy="true"` is no address.)
+        .filter(|value| value.contains(['/', '.']));
+    let late_sets = ["data-srcset", "data-lazy-srcset"]
+        .iter()
+        .filter_map(|name| largest_of(image.attr(name)?));
+    let sources: Vec<&str> = image
+        .parent()
+        .and_then(ElementRef::wrap)
+        .filter(|parent| parent.value().name() == "picture")
+        .into_iter()
+        .flat_map(|picture| picture.children().filter_map(ElementRef::wrap))
+        .map(|own| own.value())
+        .filter(|own| own.name() == "source")
+        .filter_map(|own| largest_of(own.attr("data-srcset").or(own.attr("srcset"))?))
+        .collect();
+    late.chain(late_sets)
+        .chain(image.attr("src"))
+        .chain(image.attr("srcset").and_then(largest_of))
+        .chain(sources)
+        .find_map(|address| picture_at(base, address))
+}
+
+/// Pictures that are no `img`: behind a box, or for browsers without scripts.
+fn other_pictures(part: ElementRef, base: &Url) -> Vec<String> {
+    let mut found = Vec::new();
+    let behind = "[data-bg], [data-background], [data-background-image], [style*=background]";
+    for own in std::iter::once(part).chain(part.select(&css(behind))) {
+        let late = ["data-bg", "data-background", "data-background-image"]
+            .iter()
+            .find_map(|name| own.attr(name));
+        let style = own.attr("style").filter(|style| style.contains("background"));
+        let Some(value) = late.or(style) else {
+            continue;
+        };
+        let address = match value.split_once("url(") {
+            Some((_, rest)) => rest.split(')').next().unwrap_or_default(),
+            None if late.is_some() && value.contains(['/', '.']) => value,
+            None => continue,
+        };
+        found.extend(picture_at(base, address.trim().trim_matches(['"', '\''])));
+    }
+    for own in part.select(&css("noscript")) {
+        let inner: String = own.text().collect();
+        let inner = Html::parse_fragment(&inner);
+        let images = inner.select(&css("img")).filter_map(|image| picture_of(image, base)).collect::<Vec<_>>();
+        found.extend(images);
+    }
+    found
+}
+
 /// The pictures of a part of a page, without its icons.
 fn pictures(part: ElementRef, base: &Url) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
@@ -779,29 +1020,19 @@ fn pictures(part: ElementRef, base: &Url) -> Vec<String> {
             let size: Option<f32> = image.attr(side).and_then(|size| size.parse().ok());
             size.is_some_and(|size| size < 90.0)
         });
-        let about = format!(
-            "{} {}",
-            image.attr("class").unwrap_or_default(),
-            image.attr("src").unwrap_or_default()
-        )
-        .to_lowercase();
+        let look = image.attr("class").unwrap_or_default().to_lowercase();
         let no_picture = ["avatar", "logo", "icon", "emoji", "gravatar", "pixel", "spinner"];
-        if small || no_picture.iter().any(|word| about.contains(word)) {
+        if small || no_picture.iter().any(|word| look.contains(word)) {
             continue;
         }
-        // (Pictures that come late have their address elsewhere at first.)
-        let set = image.attr("srcset").or(image.attr("data-srcset"));
-        let from_set = set.and_then(|set| set.split(',').next_back()?.split_whitespace().next());
-        let url = ["data-src", "data-lazy-src", "data-original", "src"]
-            .iter()
-            .filter_map(|name| image.attr(name))
-            .chain(from_set)
-            .find_map(|url| web_url(base, url));
-        if let Some(url) = url
+        if let Some(url) = picture_of(image, base)
             && !found.contains(&url)
         {
             found.push(url);
         }
+    }
+    if found.is_empty() {
+        found = other_pictures(part, base);
     }
     // A link around a small picture leads to the large one.
     for link in part.select(&css("a[href]")) {
@@ -814,8 +1045,8 @@ fn pictures(part: ElementRef, base: &Url) -> Vec<String> {
             continue;
         }
         let small = link
-            .select(&css("img[src]"))
-            .find_map(|image| web_url(base, image.attr("src")?));
+            .select(&css("img"))
+            .find_map(|image| picture_of(image, base));
         let large = url.to_string();
         if let Some(at) = small.and_then(|small| found.iter().position(|own| *own == small)) {
             found[at] = large;
@@ -898,7 +1129,8 @@ mod tests {
             cards(4)
         );
         let list = list(&html).unwrap();
-        assert_eq!(list.mods.len(), 2);
+        // The two that are described, and the three others that are shown.
+        assert_eq!(list.mods.len(), 5);
         let own = &list.mods[0];
         assert_eq!(own.item.title, "Camp 1");
         assert_eq!(own.item.version.as_deref(), Some("3.0"));
@@ -911,6 +1143,109 @@ mod tests {
         assert!(own.thumbnail.is_some());
         assert_eq!(list.mods[1].files[0].version.as_deref(), Some("2.0"));
         assert_eq!(list.next.as_deref(), Some("https://example.com/mods/?page=2"));
+    }
+
+    #[test]
+    fn cards_with_classes_of_their_own_are_all_found_with_their_pictures() {
+        // As WordPress writes them: each has its number and its category.
+        let kinds = ["cars", "cars", "maps", "cars", "scripts", "maps", "tools"];
+        let cards: String = (0..14)
+            .map(|n| {
+                format!(
+                    r#"<article class="category-{} hentry post-{n} type-mod"><img src="data:x" data-lazy-src="/img/{n}.jpg"><h2 class="entry-title"><a href="/mods/m{n}">Mod {n}</a></h2></article>"#,
+                    kinds[n % 7]
+                )
+            })
+            .collect();
+        let rules = r#"<article><a href="/rules">Rules</a></article>"#;
+        let list = list(&format!(r#"<main><div class="grid">{cards}{rules}</div></main>"#)).unwrap();
+        assert_eq!(list.mods.len(), 14);
+        assert!(list.mods.iter().all(|own| own.thumbnail.is_some()));
+    }
+
+    #[test]
+    fn the_next_page_is_found_however_it_is_linked() {
+        let list = "https://example.com/mods";
+        let at = |n: u32| format!("{list}?page={n}");
+        let link = |n: u32| format!(r#"<a href="/mods?page={n}">{n}</a>"#);
+        let is = |here: &str, body: &str, next: Option<String>| {
+            let url = Url::parse(here).unwrap();
+            let found = next_page(&Html::parse_document(body), &url, &url);
+            assert_eq!(found, next, "{here}: {body}");
+        };
+        // Every number is a link, also that of the page itself.
+        let all: String = (1..=7).map(link).collect();
+        is(list, &all, Some(at(2)));
+        is(&at(6), &all, Some(at(7)));
+        is(&at(7), &all, None);
+        // Numbers are left out.
+        let some = format!("{}…{}<b>5</b>{}…{}", link(1), link(4), link(6), link(9));
+        is(&at(5), &some, Some(at(6)));
+        // The arrow to the last page is not the next one.
+        is(list, r#"<a href="?page=9">»</a><a href="?page=2">2</a>"#, Some(at(2)));
+        // Only pictures, only a way back.
+        is(list, r#"<a href="?page=2" aria-label="Next page"><svg></svg></a>"#, Some(at(2)));
+        is(&at(7), r#"<a class="next" href="?page=1">Start</a><a href="?page=6">6</a>"#, None);
+        // The address counts mods, not pages.
+        let skip = r#"<a href="?skip=0">1</a><b class="active">2</b><a href="?skip=24">3</a>"#;
+        is("https://example.com/mods?skip=12", skip, Some(format!("{list}?skip=24")));
+        let last = r#"<a href="?skip=0">1</a><a href="?skip=12">2</a><b>3</b>"#;
+        is("https://example.com/mods?skip=24", last, None);
+        // Paths, and other lists on the same page.
+        let paths = r#"<a href="/news/page/3/">3</a><a href="/mods/page/3/">3</a>"#;
+        let third = "https://example.com/mods/page/3/".to_owned();
+        is("https://example.com/mods/page/2/", paths, Some(third));
+        // Buttons without an address.
+        let more = "<button>Load more</button>";
+        is("https://example.com/mods?sort=new", more, Some(format!("{list}?sort=new&page=2")));
+        let buttons = "<button>1</button><button>2</button><button>3</button>";
+        is(&at(2), buttons, Some(at(3)));
+        is(&at(3), buttons, None);
+        is(list, "<button disabled>Load more</button><button>Next</button>", None);
+    }
+
+    #[test]
+    fn the_last_page_may_have_one_mod() {
+        let card = r#"<main><article class="card"><h3><a href="/mods/last">Last</a></h3></article><p class="x"><a href="/rules">Rules</a></p></main>"#;
+        let read = |url: &str| parse_list(SOURCE, &page(url, card));
+        let list = read("https://example.com/mods?page=7").unwrap();
+        assert_eq!(list.mods.len(), 1);
+        assert_eq!(list.mods[0].item.title, "Last");
+        assert!(list.next.is_none() && !list.complete);
+        assert!(read("https://example.com/mods").is_err());
+    }
+
+    #[test]
+    fn pictures_that_come_late_are_found() {
+        let base = Url::parse("https://example.com/mods/").unwrap();
+        let found = |html: &str| parse_part(&base, html).pictures;
+        for (html, picture) in [
+            (r#"<img src="/loading-spinner.gif" data-src="../a.jpg">"#, "/a.jpg"),
+            (r#"<img src="/img/pixel.gif" data-lazy-src="/a.jpg">"#, "/a.jpg"),
+            (r#"<img src="/a.jpg" data-lazy="true">"#, "/a.jpg"),
+            (r#"<img src="/placeholder.png" data-srcset="/s.jpg 300w, /l.jpg 900w, /m.jpg 600w">"#, "/l.jpg"),
+            (r#"<img src="/drawing.svg" srcset="/one.webp, /two.webp 2x,">"#, "/two.webp"),
+            // Addresses with commas.
+            (r#"<img srcset="/w=300,q=75/a.jpg 300w, /w=900,q=75/a.jpg 900w">"#, "/w=900,q=75/a.jpg"),
+            (r#"<picture><source data-srcset="/a.avif 1x"><img src="data:image/gif;base64,x"></picture>"#, "/a.avif"),
+            (r#"<div style="color:red;background-image:url('/a.jpg')"></div>"#, "/a.jpg"),
+            (r#"<div data-bg="/a.jpg"></div>"#, "/a.jpg"),
+            (r#"<img src="data:x"><noscript><img src="/a.jpg"></noscript>"#, "/a.jpg"),
+            // A mod's name is no icon.
+            (r#"<img src="/silicon-coast.jpg">"#, "/silicon-coast.jpg"),
+        ] {
+            assert_eq!(found(html), [format!("https://example.com{picture}")], "{html}");
+        }
+        let none = r#"<img src="/img/icon.png"><img src="/placeholder.png"><img class="site-logo" src="/x.png">"#;
+        assert!(found(none).is_empty());
+    }
+
+    #[test]
+    fn a_described_picture_is_its_address_not_its_name() {
+        let json = r#"{"image":[{"@type":"ImageObject","name":"View","url":"/a.jpg"}]}"#;
+        let value: Value = serde_json::from_str(json).unwrap();
+        let base = Url::parse("https://example.com/").unwrap();
+        assert_eq!(ld_picture(&value, &base).as_deref(), Some("https://example.com/a.jpg"));
     }
 
     #[test]

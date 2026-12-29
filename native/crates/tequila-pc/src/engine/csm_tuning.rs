@@ -1,18 +1,23 @@
-//! Opt-in sun (CSM) and nighttime local-light shadow tuning for the verified retail build.
+//! Sun (CSM) and nighttime local-light shadow tuning for the verified retail build.
+//!
+//! By default only one thing is changed: the title's switch to a sun shadow map of half the size (2048 -> 1024 at High), which it makes in some
+//! scenes and just after the world is entered, is left out, for its shadows are visibly blocky. The map of the full size is there in any case.
+//! `LARP_CSM_NO_HALFRES=0` gives the title its switch back.
 //!
 //! Adapted from `Peacerabbit/lmb-sun-shadow-fix` (v0.8.1-shadowfix-3, GPL-3.0-or-later):
 //! - `LARP_SHADOW_FIX=1`: enables the zero-pop-in sharp sun + night shadow preset
-//!   (`3072x12288` CSM, `lambda=0.78`, no dynamic half-res fallback on `+0x03282450` only,
-//!   full-frustum Cascade 0, `1024`-base night local atlas, `2.50x` local bubble, no Tier 3->2
-//!   bubble demotion, `2.5x` local tier proximity boost).
+//!   (`3072x12288` CSM, `lambda=0.78`, full-frustum Cascade 0, `1024`-base night local atlas,
+//!   `2.50x` local bubble, no Tier 3->2 bubble demotion, `2.5x` local tier proximity boost).
+//!   The wider cascades are paid for with the larger map. Only High has one, so the preset's lambda goes
+//!   no further than keeps every cascade as sharp as the title's ([`lambda_for`]), and at the other qualities
+//!   the cascades stay the title's. `LARP_CSM_KEEP_DENSITY=0` widens them regardless, as before.
 //! - Individual overrides (`LARP_CSM_RES`, `LARP_CSM_LAMBDA`, `LARP_CSM_NO_HALFRES`,
 //!   `LARP_CSM_FULL_FRUSTUM`, `LARP_LOCAL_RES`, `LARP_LOCAL_NO_DEMOTE`,
 //!   `LARP_LOCAL_TIER_BOOST`, `LARP_LOCAL_BUBBLE_SCALE`) work standalone or override the preset
 //!   (including `0` / `off` / `stock` to disable a single piece).
-//! - When neither the preset nor any individual knob is enabled, zero patches or detours are
-//!   installed.
+use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -25,6 +30,18 @@ const CSM_RES_TABLE_STOCK: [u8; 16] = [
     0x00, 0x08, 0x00, 0x00, // high   = 2048
     0x00, 0x10, 0x00, 0x00, // ultra  = 4096
 ];
+
+// `ComputeDirectionalShadowRes(out: *mut [u32; 2], quality: u32, clamp: u32, half: u8, out_bias: *mut u32)`. Both maps are made
+// with a place for the bias; the calls without one only ask.
+const CSM_RES_RVA: usize = 0x01CE_8BB0;
+const CSM_RES_ENTRY: [u8; 7] = [
+    0x56, // push rsi
+    0x57, // push rdi
+    0x53, // push rbx
+    0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20
+];
+const CSM_HIGH: u32 = 2;
+const CSM_HIGH_STOCK: u32 = 2048;
 
 // Retail build `ApplyPSSMSplits(lambda: f32)` (+0x00CC1690) and its 5 live cascade split floats.
 const CSM_PSSM_RVA: usize = 0x00CC_1690;
@@ -48,8 +65,6 @@ const CSM_HALFRES_ENTRY: [u8; 6] = [
 
 // Retail build tight-bubble Cascade 0 override (`call 0x002EE0F0` at +0x0098142E).
 const CSM_TIGHT_C0_CALL_RVA: usize = 0x0098_142E;
-const CSM_TIGHT_C0_STOCK: [u8; 5] = [0xE8, 0xBD, 0xCC, 0x96, 0xFF];
-const CSM_TIGHT_C0_NOP: [u8; 5] = [0x31, 0xC0, 0x90, 0x90, 0x90];
 
 // Retail build local-shadow (`CParaboloidShadow`) resolution table (.rdata) read by
 // `ComputeLocalShadowRes` (+0x05ED7BD0): `[low=384, medium=512, high=512, ultra=1024]`.
@@ -92,6 +107,14 @@ const LOCAL_TIER_ENTRY: [u8; 10] = [
 static CSM_BASE: AtomicUsize = AtomicUsize::new(0);
 static CSM_PSSM_ORIG: AtomicUsize = AtomicUsize::new(0);
 static CSM_LAMBDA_BITS: AtomicU32 = AtomicU32::new(0);
+/// Whether [`CSM_LAMBDA_BITS`] is held to what the map's size pays for.
+static CSM_LAMBDA_BOUNDED: AtomicBool = AtomicBool::new(false);
+/// The size High has, and how much larger than the title's the map in use is (a float; nought: none was made yet).
+static CSM_HIGH_RES: AtomicU32 = AtomicU32::new(CSM_HIGH_STOCK);
+static CSM_GAIN_BITS: AtomicU32 = AtomicU32::new(0);
+static CSM_RES_ORIG: AtomicUsize = AtomicUsize::new(0);
+/// [`Frustum`] as a number.
+static CSM_FRUSTUM: AtomicU8 = AtomicU8::new(Frustum::Stock as u8);
 static CSM_LAST_STOCK_LAMBDA: AtomicU32 = AtomicU32::new(u32::MAX);
 static CSM_LAST_ACTIVE_LAMBDA: AtomicU32 = AtomicU32::new(u32::MAX);
 static CSM_LAST_C0_HALF_M: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -105,12 +128,35 @@ static LOCAL_BUBBLE_SPHERE_ORIG: AtomicUsize = AtomicUsize::new(0);
 static LOCAL_BUBBLE_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 static LOCAL_BUBBLE_LAST_SCALE_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 
+thread_local! {
+    /// The bubble is being asked for by cascade 0, not by the lamps.
+    static FOR_C0: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether cascade 0 covers its whole part of the view instead of the title's small ball around the player.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(u8)]
+enum Frustum {
+    #[default]
+    Stock,
+    /// Only where a larger map makes up for it.
+    WhenLarger,
+    Always,
+}
+
+impl Frustum {
+    fn full(mode: u8, gain: f32) -> bool {
+        mode == Frustum::Always as u8 || mode == Frustum::WhenLarger as u8 && gain > 1.0
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 struct Plan {
     csm_res: Option<u32>,
     csm_lambda: Option<f32>,
+    lambda_bounded: bool,
     no_halfres: bool,
-    full_frustum: bool,
+    full_frustum: Frustum,
     local_res: Option<u32>,
     local_no_demote: bool,
     local_tier_boost: Option<f32>,
@@ -120,11 +166,22 @@ struct Plan {
 impl Plan {
     fn from_env<F: Fn(&str) -> Option<String>>(get: F) -> Self {
         let preset = parse_bool(get("LARP_SHADOW_FIX").as_deref()).unwrap_or(false);
+        let keep_density = parse_bool(get("LARP_CSM_KEEP_DENSITY").as_deref()).unwrap_or(true);
+        // (What the player names is taken as it is.)
+        let named_lambda = parse_csm_lambda(get("LARP_CSM_LAMBDA").as_deref()).is_some();
+        let full_frustum = match parse_bool(get("LARP_CSM_FULL_FRUSTUM").as_deref()) {
+            Some(true) => Frustum::Always,
+            Some(false) => Frustum::Stock,
+            None if !preset => Frustum::Stock,
+            None if keep_density => Frustum::WhenLarger,
+            None => Frustum::Always,
+        };
         Self {
             csm_res: resolve_opt(get("LARP_CSM_RES").as_deref(), parse_csm_res, preset.then_some(3072)),
             csm_lambda: resolve_opt(get("LARP_CSM_LAMBDA").as_deref(), parse_csm_lambda, preset.then_some(0.78)),
-            no_halfres: parse_bool(get("LARP_CSM_NO_HALFRES").as_deref()).unwrap_or(preset),
-            full_frustum: parse_bool(get("LARP_CSM_FULL_FRUSTUM").as_deref()).unwrap_or(preset),
+            lambda_bounded: preset && keep_density && !named_lambda,
+            no_halfres: parse_bool(get("LARP_CSM_NO_HALFRES").as_deref()).unwrap_or(true),
+            full_frustum,
             local_res: resolve_opt(get("LARP_LOCAL_RES").as_deref(), parse_local_shadow_res, preset.then_some(1024)),
             local_no_demote: parse_bool(get("LARP_LOCAL_NO_DEMOTE").as_deref()).unwrap_or(preset),
             local_tier_boost: resolve_opt(get("LARP_LOCAL_TIER_BOOST").as_deref(), parse_local_tier_boost, preset.then_some(2.5)),
@@ -136,7 +193,7 @@ impl Plan {
         self.csm_res.is_none()
             && self.csm_lambda.is_none()
             && !self.no_halfres
-            && !self.full_frustum
+            && self.full_frustum == Frustum::Stock
             && self.local_res.is_none()
             && !self.local_no_demote
             && self.local_tier_boost.is_none()
@@ -238,6 +295,48 @@ fn parse_csm_lambda(value: Option<&str>) -> Option<f32> {
     }
 }
 
+/// How much larger than the title's own the map of `quality` is. (Only High's is changed.)
+fn gain_of(quality: u32, high: u32) -> f32 {
+    if quality == CSM_HIGH { high as f32 / CSM_HIGH_STOCK as f32 } else { 1.0 }
+}
+
+fn gain() -> f32 {
+    f32::from_bits(CSM_GAIN_BITS.load(Ordering::Relaxed))
+}
+
+/// The lambda for the title's `stock` where `target` is asked for.
+///
+/// The title moves each split `s` it has to `s + lambda * (log(s) - s)`, `log(s)` being far smaller: the end of a cascade, and with it the size of
+/// its texels, goes about as `1 - lambda`. So with `1 - lambda` at most `gain` times the title's, on a map `gain` times as large, no cascade has
+/// larger texels than the title's.
+fn lambda_for(stock: f32, target: f32, bounded: bool, gain: f32) -> f32 {
+    if !(stock > 0.0 && (0.10..=0.99).contains(&target)) {
+        return stock;
+    }
+    if !bounded {
+        return target;
+    }
+    if gain > 1.0 { target.max(1.0 - gain * (1.0 - stock)) } else { stock }
+}
+
+extern "system" fn csm_res_detour(out: *mut [u32; 2], quality: u32, clamp: u32, half: u8, out_bias: *mut u32) {
+    type Original = extern "system" fn(*mut [u32; 2], u32, u32, u8, *mut u32);
+    // SAFETY: `install` stored the trampoline with this exact Win64 ABI (`rcx, edx, r8d, r9b, [rsp+0x28]`).
+    let original: Original = unsafe { std::mem::transmute(CSM_RES_ORIG.load(Ordering::Acquire)) };
+    original(out, quality, clamp, half, out_bias);
+    if half == 0 && !out_bias.is_null() {
+        let gain = gain_of(quality, CSM_HIGH_RES.load(Ordering::Relaxed));
+        if CSM_GAIN_BITS.swap(gain.to_bits(), Ordering::Relaxed) != gain.to_bits() {
+            tracing::info!(quality, gain, "csm_tuning: the sun's shadow map is made (0x01CE8BB0)");
+        }
+    }
+}
+
+/// Before the title asks for the bubble for cascade 0.
+unsafe extern "C" fn c0_asks(_: *mut larp_loader::callhook::Regs) {
+    FOR_C0.set(true);
+}
+
 extern "system" fn csm_no_halfres_detour(mgr: *const c_void) -> u8 {
     type Original = extern "system" fn(*const c_void) -> u8;
     // SAFETY: `install` stored the trampoline with this exact Win64 ABI (`rcx -> al`).
@@ -259,7 +358,14 @@ extern "system" fn local_bubble_sphere_detour(out_sphere: *mut [f32; 4], arg1: f
     type Original = extern "system" fn(*mut [f32; 4], f32, f32) -> u8;
     // SAFETY: `install` stored the trampoline with this exact Win64 ABI (`rcx, xmm1, xmm2 -> al`).
     let original: Original = unsafe { std::mem::transmute(LOCAL_BUBBLE_SPHERE_ORIG.load(Ordering::Acquire)) };
+    if FOR_C0.replace(false) {
+        // (The scale is for the lamps: cascade 0 over a ball that much larger would be blocky.)
+        return if Frustum::full(CSM_FRUSTUM.load(Ordering::Relaxed), gain()) { 0 } else { original(out_sphere, arg1, arg2) };
+    }
     let ok = original(out_sphere, arg1, arg2);
+    if LOCAL_BUBBLE_SCALE_BITS.load(Ordering::Relaxed) == 0 {
+        return ok;
+    }
     if ok != 0 && !out_sphere.is_null() {
         let scale = f32::from_bits(LOCAL_BUBBLE_SCALE_BITS.load(Ordering::Relaxed));
         let effective = if scale > 1.0 && scale.is_finite() { scale } else { 1.0 };
@@ -317,11 +423,7 @@ extern "system" fn csm_pssm_detour(stock_lambda: f32) {
     // SAFETY: `install` stored the trampoline with this exact Win64 ABI (`xmm0: f32 -> void`).
     let original: Original = unsafe { std::mem::transmute(CSM_PSSM_ORIG.load(Ordering::Acquire)) };
     let target = f32::from_bits(CSM_LAMBDA_BITS.load(Ordering::Relaxed));
-    let active_lambda = if stock_lambda > 0.0 && (0.10..=0.99).contains(&target) {
-        target
-    } else {
-        stock_lambda
-    };
+    let active_lambda = lambda_for(stock_lambda, target, CSM_LAMBDA_BOUNDED.load(Ordering::Relaxed), gain());
     original(active_lambda);
     let base = CSM_BASE.load(Ordering::Acquire);
     if base != 0 {
@@ -350,7 +452,7 @@ extern "system" fn csm_pssm_detour(stock_lambda: f32) {
     }
 }
 
-/// Applies opt-in sun (CSM) and nighttime local-light shadow tuning before the title starts.
+/// Applies sun (CSM) and nighttime local-light shadow tuning before the title starts.
 pub(super) fn install(blake3_hex: &str, base: usize) {
     if blake3_hex != RETAIL_BUILD {
         return;
@@ -366,12 +468,25 @@ pub(super) fn install(blake3_hex: &str, base: usize) {
         patched[8..12].copy_from_slice(&res.to_le_bytes());
         // SAFETY: verified 16-byte `.rdata` table on `RETAIL_BUILD`, before title start.
         match unsafe { larp_loader::patch(base + CSM_RES_TABLE_RVA, &CSM_RES_TABLE_STOCK, &patched) } {
-            Ok(()) => tracing::info!("csm_tuning: CSM high resolution patched: 2048 -> {res} ({res}x{})", res * 4),
+            Ok(()) => {
+                CSM_HIGH_RES.store(res, Ordering::Release);
+                tracing::info!("csm_tuning: CSM high resolution patched: 2048 -> {res} ({res}x{})", res * 4);
+            }
             Err(error) => tracing::warn!(%error, "csm_tuning: could not patch CSM resolution table"),
         }
     }
 
+    if plan.lambda_bounded || plan.full_frustum == Frustum::WhenLarger {
+        // SAFETY: verified 7-byte prologue at `+0x01CE8BB0` with no RIP-relative operands.
+        if let Err(error) =
+            unsafe { larp_loader::detour(base + CSM_RES_RVA, &CSM_RES_ENTRY, &[], csm_res_detour as *const () as usize, &CSM_RES_ORIG) }
+        {
+            tracing::warn!(%error, "csm_tuning: the size of the sun's shadow map is not known; its cascades stay the title's");
+        }
+    }
+
     if let Some(lambda) = plan.csm_lambda {
+        CSM_LAMBDA_BOUNDED.store(plan.lambda_bounded, Ordering::Release);
         CSM_LAMBDA_BITS.store(lambda.to_bits(), Ordering::Release);
         // SAFETY: verified 12-byte prologue at `+0x00CC1690` with no RIP-relative operands.
         match unsafe {
@@ -404,14 +519,6 @@ pub(super) fn install(blake3_hex: &str, base: usize) {
         }
     }
 
-    if plan.full_frustum {
-        // SAFETY: verified 5-byte `call 0x002EE0F0` at `+0x0098142E`.
-        match unsafe { larp_loader::patch(base + CSM_TIGHT_C0_CALL_RVA, &CSM_TIGHT_C0_STOCK, &CSM_TIGHT_C0_NOP) } {
-            Ok(()) => tracing::info!("csm_tuning: CSM Cascade 0 tight-bubble shrink disabled (full-frustum C0)"),
-            Err(error) => tracing::warn!(%error, "csm_tuning: could not patch CSM Cascade 0 tight-bubble call"),
-        }
-    }
-
     if plan.local_no_demote {
         // SAFETY: verified 3-byte `cmovne ecx, edx` at `+0x01519270`.
         match unsafe { larp_loader::patch(base + LOCAL_NO_DEMOTE_RVA, &LOCAL_NO_DEMOTE_STOCK, &LOCAL_NO_DEMOTE_NOP) } {
@@ -437,21 +544,8 @@ pub(super) fn install(blake3_hex: &str, base: usize) {
         }
     }
 
-    if let Some(scale) = plan.local_bubble_scale {
-        LOCAL_BUBBLE_SCALE_BITS.store(scale.to_bits(), Ordering::Release);
-        // SAFETY: verified 10-byte prologue at `+0x002EE0F0` with no RIP-relative operands.
-        match unsafe {
-            larp_loader::detour(
-                base + LOCAL_BUBBLE_SPHERE_RVA,
-                &LOCAL_BUBBLE_SPHERE_ENTRY,
-                &[],
-                local_bubble_sphere_detour as *const () as usize,
-                &LOCAL_BUBBLE_SPHERE_ORIG,
-            )
-        } {
-            Ok(()) => tracing::info!(scale, "csm_tuning: local shadow bubble sphere detour installed (0x002EE0F0)"),
-            Err(error) => tracing::warn!(%error, "csm_tuning: could not install local shadow bubble scale detour"),
-        }
+    if plan.full_frustum != Frustum::Stock || plan.local_bubble_scale.is_some() {
+        install_bubble(base, &plan);
     }
 
     if let Some(lres) = plan.local_res {
@@ -468,6 +562,31 @@ pub(super) fn install(blake3_hex: &str, base: usize) {
             ),
             Err(error) => tracing::warn!(%error, "csm_tuning: could not patch local shadow resolution table"),
         }
+    }
+}
+
+/// The bubble has two uses: the lamps' shadows, and cascade 0. The call for the latter is marked first, so that neither is taken for the other.
+fn install_bubble(base: usize, plan: &Plan) {
+    // SAFETY: the title's `call 0x002EE0F0` at `+0x0098142E`, before it starts; checked by `redirect_call`.
+    if let Err(error) = unsafe { larp_loader::callhook::redirect_call(base + CSM_TIGHT_C0_CALL_RVA, base + LOCAL_BUBBLE_SPHERE_RVA, c0_asks) } {
+        tracing::warn!(%error, "csm_tuning: could not mark cascade 0's call for the bubble; the bubble stays the title's");
+        return;
+    }
+    CSM_FRUSTUM.store(plan.full_frustum as u8, Ordering::Release);
+    let scale = plan.local_bubble_scale;
+    LOCAL_BUBBLE_SCALE_BITS.store(scale.map_or(0, f32::to_bits), Ordering::Release);
+    // SAFETY: verified 10-byte prologue at `+0x002EE0F0` with no RIP-relative operands.
+    match unsafe {
+        larp_loader::detour(
+            base + LOCAL_BUBBLE_SPHERE_RVA,
+            &LOCAL_BUBBLE_SPHERE_ENTRY,
+            &[],
+            local_bubble_sphere_detour as *const () as usize,
+            &LOCAL_BUBBLE_SPHERE_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!(?scale, cascade_0 = ?plan.full_frustum, "csm_tuning: shadow bubble sphere detour installed (0x002EE0F0)"),
+        Err(error) => tracing::warn!(%error, "csm_tuning: could not install shadow bubble detour"),
     }
 }
 
@@ -506,9 +625,55 @@ mod tests {
     }
 
     #[test]
-    fn preset_off_stays_empty_and_preset_on_allows_per_knob_overrides() {
-        let empty = Plan::from_env(|_| None);
-        assert!(empty.is_empty());
+    fn by_itself_only_the_half_size_map_is_left_out() {
+        assert_eq!(Plan::from_env(|_| None), Plan { no_halfres: true, ..Plan::default() });
+        for off in ["0", "off"] {
+            assert!(Plan::from_env(|k| (k == "LARP_CSM_NO_HALFRES").then(|| off.to_owned())).is_empty());
+        }
+    }
+
+    /// The splits the title makes (`+0x00CC1690`) from those it had.
+    fn splits(lambda: f32, before: [f32; 4]) -> [f32; 4] {
+        let (near, far) = (0.05f32, before[3]);
+        before.map(|s| s - lambda * (s - near * (far / near).powf((s - near) / (far - near))))
+    }
+
+    #[test]
+    fn the_preset_makes_no_cascade_coarser_than_the_title_s() {
+        // As they were in a player's log: 11.76, 27.45, 62.4 and 180.8 m with 0.78.
+        let before = [51.6, 104.55, 146.8, 180.8];
+        for (is, was) in splits(0.78, before).into_iter().zip([11.76, 27.45, 62.4, 180.8]) {
+            assert!((is - was).abs() < 0.5, "{is} {was}");
+        }
+        let worst = |stock, lambda, gain: f32| {
+            let pairs = splits(lambda, before).into_iter().zip(splits(stock, before));
+            pairs.map(|(ours, title)| ours / title / gain).fold(0.0, f32::max)
+        };
+        // What it did: texels a third larger at High, and twice as large at Ultra.
+        assert!(worst(0.894, 0.78, 1.5) > 1.3 && worst(0.894, 0.78, 1.0) > 1.9);
+        for stock in [0.6, 0.78, 0.85, 0.894, 0.95] {
+            for quality in 0..4 {
+                let gain = gain_of(quality, 3072);
+                let lambda = lambda_for(stock, 0.78, true, gain);
+                assert!(worst(stock, lambda, gain) <= 1.0001, "{stock} {quality} {lambda}");
+                assert!(quality == CSM_HIGH || lambda == stock);
+            }
+        }
+        assert!((lambda_for(0.894, 0.78, true, 1.5) - 0.841).abs() < 1e-4);
+        // Named by the player, or the title without a lambda, or no map made yet.
+        assert_eq!([lambda_for(0.894, 0.78, false, 1.0), lambda_for(0.0, 0.78, true, 1.5), lambda_for(0.894, 0.78, true, 0.0)], [0.78, 0.0, 0.894]);
+    }
+
+    #[test]
+    fn cascade_0_is_wide_only_where_the_map_is_larger() {
+        let full = |mode: Frustum| [0.0, 1.0, 1.5].map(|gain| Frustum::full(mode as u8, gain));
+        assert_eq!(full(Frustum::Stock), [false; 3]);
+        assert_eq!(full(Frustum::WhenLarger), [false, false, true]);
+        assert_eq!(full(Frustum::Always), [true; 3]);
+    }
+
+    #[test]
+    fn preset_on_allows_per_knob_overrides() {
 
         let preset = Plan::from_env(|k| (k == "LARP_SHADOW_FIX").then(|| "1".to_owned()));
         assert_eq!(
@@ -516,8 +681,9 @@ mod tests {
             Plan {
                 csm_res: Some(3072),
                 csm_lambda: Some(0.78),
+                lambda_bounded: true,
                 no_halfres: true,
-                full_frustum: true,
+                full_frustum: Frustum::WhenLarger,
                 local_res: Some(1024),
                 local_no_demote: true,
                 local_tier_boost: Some(2.5),
@@ -534,7 +700,15 @@ mod tests {
         });
         assert_eq!(overridden.csm_res, Some(2560));
         assert_eq!(overridden.local_res, None);
-        assert!(!overridden.full_frustum);
+        assert_eq!(overridden.full_frustum, Frustum::Stock);
         assert!(overridden.no_halfres);
+
+        let with = |key: &'static str, value: &'static str| {
+            Plan::from_env(move |k| (k == "LARP_SHADOW_FIX").then_some("1").or((k == key).then_some(value)).map(str::to_owned))
+        };
+        let before = with("LARP_CSM_KEEP_DENSITY", "0");
+        assert_eq!((before.lambda_bounded, before.full_frustum), (false, Frustum::Always));
+        let named = with("LARP_CSM_LAMBDA", "0.7");
+        assert_eq!((named.csm_lambda, named.lambda_bounded), (Some(0.7), false));
     }
 }

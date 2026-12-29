@@ -657,12 +657,16 @@ pub(super) struct Prediction {
     pub(super) turn: [f64; 2],
     pub(super) radius: f64,
     pub(super) age_ms: f64,
+    // (This, `raw` and `newer` are for the tests to look at.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) trusted: bool,
     /// Mouse input in use, its scale not yet known.
     pub(super) calibrating: bool,
     pub(super) observed: [f64; 2],
     pub(super) error: [f64; 2],
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) raw: [f64; 2],
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) newer: bool,
 }
 

@@ -177,14 +177,59 @@ fn a_model_that_changes_nothing_leaves_the_picture() {
         let [shown, out] = [(work, PROXY), (SIZE, seen)].map(|(size, format)| written(&gpu.device, size, format).unwrap());
         // SAFETY: an open list; all live until it has run.
         gpu.run(|l| unsafe {
-            encode(&bridge, l, (&picture, seen), &shown, key, white);
-            resolve(&bridge, l, (&picture, seen), [&shown, &shown], &out, constants(key, white, true, colour));
+            let mut outputs = Outputs::new(l, view_generation());
+            encode(&bridge, &mut outputs, (&picture, seen), &shown, key, white);
+            resolve(&bridge, &mut outputs, (&picture, seen), [&shown, &shown], &out, constants(key, white, true, colour));
         });
         let (before, after) = (read(&gpu, &picture, SIZE), read(&gpu, &out, SIZE));
         assert!(apart(&before, &after, bits) <= 1, "format {format}, {work:?}, {colour} of the colour: {} apart", apart(&before, &after, bits));
         assert!(read(&gpu, &shown, work).iter().any(|&t| t & 0xff_ffff != 0), "nothing is shown to the model");
     }
     assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
+fn bridge_wrap_rebinds_rotating_pictures_and_rebuilt_outputs() {
+    let Some(gpu) = Gpu::get() else { return };
+    let bridge = Bridge::new(&gpu.device).unwrap();
+    let key = key(SIZE, 28, false);
+    let one = filled(&gpu, SIZE, PROXY, |_, _| 0xff40_4040);
+    let two = filled(&gpu, SIZE, PROXY, |_, _| 0xff80_8080);
+    let pair = || [(); 2].map(|()| written(&gpu.device, SIZE, PROXY).unwrap());
+    let [shown, out] = pair();
+    let [other, rebuilt] = pair();
+    let record = |generation, picture, shown, out, frames| {
+        bridge.view_writes.store(0, Relaxed);
+        let mut allocations = 0;
+        gpu.run(|list| {
+            allocations = super::super::screen::tests::allocations(|| {
+                for _ in 0..frames {
+                    let mut outputs = Outputs::new(list, generation);
+                    // SAFETY: distinct outputs on an open list. One ring at most per submission.
+                    unsafe {
+                        encode(&bridge, &mut outputs, (picture, PROXY), shown, key, None);
+                        resolve(&bridge, &mut outputs, (picture, PROXY), [shown, shown], out, constants(key, None, true, 1.0));
+                    }
+                }
+            }).0;
+        });
+        assert_eq!(read(&gpu, out, SIZE), read(&gpu, picture, SIZE));
+        (bridge.view_writes.load(Relaxed), allocations)
+    };
+    let frames = PASSES / 2;
+    let generation = view_generation();
+    let cold = record(generation, &one, &shown, &out, frames);
+    let warm = record(generation, &two, &shown, &out, frames);
+    let changed = record(view_generation(), &one, &other, &rebuilt, 1);
+    eprintln!("bridge (view writes, allocations) over {frames} frames: cold {cold:?}, warm {warm:?}, one rebuilt {changed:?}");
+    assert_eq!(cold.0, 6 * frames);
+    assert_eq!(changed.0, 6);
+    if super::super::dlss::pipe_opt() {
+        assert_eq!(warm, (2 * frames, 0));
+    } else {
+        assert_eq!(warm.0, 6 * frames);
+    }
+    assert!(gpu.complaints().is_empty());
 }
 
 /// What the model darkens is darker in the picture.
@@ -198,8 +243,9 @@ fn the_model_s_change_is_laid_on_the_picture() {
     let [shown, out] = [key.work, SIZE].map(|size| written(&gpu.device, size, PROXY).unwrap());
     // SAFETY: as above.
     gpu.run(|l| unsafe {
-        encode(&bridge, l, (&picture, PROXY), &shown, key, None);
-        resolve(&bridge, l, (&picture, PROXY), [&shown, &given], &out, constants(key, None, true, 1.0));
+        let mut outputs = Outputs::new(l, view_generation());
+        encode(&bridge, &mut outputs, (&picture, PROXY), &shown, key, None);
+        resolve(&bridge, &mut outputs, (&picture, PROXY), [&shown, &given], &out, constants(key, None, true, 1.0));
     });
     let want = vec![0xff40_4040; (SIZE[0] * SIZE[1]) as usize];
     assert!(apart(&read(&gpu, &out, SIZE), &want, 8) <= 1);
@@ -218,8 +264,9 @@ fn the_picture_keeps_its_colours_if_they_are_to_stay() {
     let laid = |colour| {
         // SAFETY: as above.
         gpu.run(|l| unsafe {
-            encode(&bridge, l, (&picture, PROXY), &shown, key(SIZE, 28, false), None);
-            resolve(&bridge, l, (&picture, PROXY), [&shown, &given], &out, constants(key(SIZE, 28, false), None, true, colour));
+            let mut outputs = Outputs::new(l, view_generation());
+            encode(&bridge, &mut outputs, (&picture, PROXY), &shown, key(SIZE, 28, false), None);
+            resolve(&bridge, &mut outputs, (&picture, PROXY), [&shown, &given], &out, constants(key(SIZE, 28, false), None, true, colour));
         });
         read(&gpu, &out, SIZE)[0]
     };
@@ -263,6 +310,111 @@ fn the_library_works_on_a_picture() {
     done.expect("a picture");
 }
 
+/// SMPTE ST 2084, one channel: a code of ten bits as nits.
+fn nits(code: u32) -> f64 {
+    let p = (f64::from(code) / 1023.0).powf(1.0 / 78.84375);
+    10_000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
+}
+
+/// A step of the eight bits the model works with is some 45 of the ten bits in PQ near black: it must neither lift black nor cut off what is dark.
+/// What is brighter gets the model's change, and so does all of an ordinary picture.
+#[test]
+fn the_model_s_steps_do_not_move_black_in_hdr() {
+    let Some(gpu) = Gpu::get() else { return };
+    let bridge = Bridge::new(&gpu.device).expect("our passes");
+    // The picture's grey levels, and what is made of them if the model answers so many steps more than it was shown.
+    let laid = |hdr: bool, level: &dyn Fn(u32) -> u32, steps: i32| {
+        let (format, bits) = if hdr { (24, 10) } else { (28, 8) };
+        let (seen, key, white) = (seen_as(format, hdr).unwrap(), key(SIZE, format, hdr), hdr.then_some(150.0));
+        let grey = |c: u32| c | c << bits | c << (2 * bits) | if hdr { 3 << 30 } else { 0xff00_0000 };
+        let picture = filled(&gpu, SIZE, seen, |x, _| grey(level(x)));
+        let [shown, out] = [PROXY, seen].map(|format| written(&gpu.device, SIZE, format).unwrap());
+        // SAFETY: an open list; all live until it has run.
+        gpu.run(|l| unsafe { encode(&bridge, &mut Outputs::new(l, view_generation()), (&picture, seen), &shown, key, white) });
+        let was = read(&gpu, &shown, SIZE);
+        let given = filled(&gpu, SIZE, PROXY, |x, y| (was[(y * SIZE[0] + x) as usize] & 255).saturating_add_signed(steps).min(255) * 0x1_0101 | 0xff00_0000);
+        // SAFETY: as above.
+        gpu.run(|l| unsafe { resolve(&bridge, &mut Outputs::new(l, view_generation()), (&picture, seen), [&shown, &given], &out, constants(key, white, true, 1.0)) });
+        read(&gpu, &out, SIZE)[..SIZE[0] as usize].iter().map(|t| t & ((1 << bits) - 1)).collect::<Vec<_>>()
+    };
+    let level = |x: u32| 4 * x;
+    for steps in [-4, -1, 1, 4] {
+        let now = laid(true, &level, steps);
+        assert_eq!(now[0], 0, "{steps} steps: black");
+        for (x, &now) in (1..).zip(&now[1..]) {
+            let was = level(x);
+            // One step: no more than a tenth or two of the light, a few codes.
+            assert!(steps.abs() > 1 || now.abs_diff(was) <= 8, "{steps} steps: {was} is {now}");
+            assert!(now > 0 && nits(now) < 2.0 * nits(was) + 0.01, "{steps} steps: {was} is {now}");
+            assert!(if steps < 0 { now <= was } else { now >= was }, "{steps} steps: {was} is {now}");
+        }
+    }
+    // At 2 and at 9 nits four steps are 213 and 309 as the model has them, and very nearly so here.
+    for (was, whole, less) in [(200, 213, 2), (300, 309, 1)] {
+        let now = laid(true, &|_| was, 4)[0];
+        assert!(now.abs_diff(whole) <= less, "{was} is {now}, not {whole}");
+    }
+    // An ordinary picture: the answer itself.
+    assert_eq!(laid(false, &|x| x, 4), (0..SIZE[0]).map(|x| x + 4).collect::<Vec<_>>());
+}
+
+/// What the model itself does to a night in HDR: unlit parts beside a few lights. `TEQUILA_NR_DIRECT`: Darner's file.
+#[test]
+#[ignore = "needs a card and a driver that have it, and the file"]
+fn the_model_leaves_the_black_of_an_hdr_night() {
+    let gpu = Gpu::get().expect("a card");
+    println!("NGX: {:?}", super::super::dlss::prepare(&gpu.device, &folders()));
+    let &(ngx, able) = CORE.get().expect("the driver's part");
+    let direct = std::env::var_os("TEQUILA_NR_DIRECT").map(|file| neural_direct::get(&gpu.device, Some(file.into())).expect("the library itself"));
+    let bridge = Bridge::new(&gpu.device).expect("our passes");
+    let (size, ten) = ([1280, 720], DXGI_FORMAT_R10G10B10A2_UNORM);
+    let key = Key { size, ..key(size, 24, true) };
+    let white = Some(150.0);
+    // Sixteen columns, each of one dark level with a fine grain, and a row of lamps above.
+    let level = |x: u32| x / 80 * 12;
+    let picture = filled(&gpu, size, ten, |x, y| {
+        let grain = (x.wrapping_mul(73) ^ y.wrapping_mul(151)).wrapping_mul(2_654_435_761) >> 30;
+        let code = if y < 200 && (x / 40 + y / 40) % 3 == 0 { 560 } else if level(x) == 0 { 0 } else { level(x) + grain };
+        code | code << 10 | code << 20 | 3 << 30
+    });
+    let [shown, given] = [(); 2].map(|()| written(&gpu.device, size, PROXY).unwrap());
+    let out = written(&gpu.device, size, ten).unwrap();
+    let depth = written(&gpu.device, size, DXGI_FORMAT_R32_FLOAT).unwrap();
+    let vectors = written(&gpu.device, size, DXGI_FORMAT_R16G16_FLOAT).unwrap();
+    let said = Said { render: size, vectors_size: size, vectors_scale: [1.0; 2], jitter: [0.0; 2], reset: true, planes: [0.1, 1000.0], fov: 1.0, inverted: true, vectors_jittered: false };
+    let inputs = Inputs { copies: Arc::new(Copies { depth, vectors, of: Default::default() }), said };
+    let mut feature = Err(String::new());
+    gpu.run(|l| feature = Feature::new(ngx, direct, l, size));
+    let features = [feature.map_err(|said| why_not(able, ngx, &said)).expect("the model")];
+    for n in 0..8 {
+        let mut done = Err(String::new());
+        // SAFETY: an open list; all live until it has run.
+        gpu.run(|l| unsafe {
+            let mut outputs = Outputs::new(l, view_generation());
+            encode(&bridge, &mut outputs, (&picture, ten), &shown, key, white);
+            done = passes(&features, &mut outputs, &shown, [&given, &given], size, &inputs, n == 0);
+            resolve(&bridge, &mut outputs, (&picture, ten), [&shown, &given], &out, constants(key, white, true, 1.0));
+        });
+        done.expect("a picture");
+    }
+    let [before, after] = [&picture, &out].map(|t| read(&gpu, t, size));
+    let [seen, answer] = [&shown, &given].map(|t| read(&gpu, t, size));
+    let mut found = Vec::new();
+    for column in 0..16u32 {
+        // The mean, how much of it is black, and the mean light, of green.
+        let of = |all: &[u32], bits: u32| {
+            let green: Vec<u32> = (300..720).flat_map(|y| (column * 80 + 8..column * 80 + 72).map(move |x| (y * 1280 + x) as usize)).map(|i| all[i] >> bits & ((1 << bits) - 1)).collect();
+            let mean = |f: &dyn Fn(u32) -> f64| green.iter().map(|&c| f(c)).sum::<f64>() / green.len() as f64;
+            (mean(&|c| f64::from(c)), mean(&|c| f64::from(u8::from(c == 0))), mean(&nits))
+        };
+        let (was, now) = (of(&before, 10), of(&after, 10));
+        println!("code {:5.1} ({:.4} nits) -> {:5.1} ({:.4} nits), {:.0}% clipped; the model: {:.2} -> {:.2} of 255", was.0, was.2, now.0, now.2, now.1 * 100.0, of(&seen, 8).0, of(&answer, 8).0);
+        found.push((was, now));
+    }
+    assert!(found[0].1.2 < 0.001, "black is {} nits", found[0].1.2);
+    assert!(found[1..].iter().all(|(_, now)| now.1 == 0.0), "dark parts are clipped");
+}
+
 /// What more passes take of the card, and that each goes on from the one before. `TEQUILA_NR_DIRECT`: Darner's file; `TEQUILA_NR_PASSES` (10).
 #[test]
 #[ignore = "needs a card and a driver that have it, and the file"]
@@ -296,7 +448,7 @@ fn several_passes_work_on_one_picture() {
             let mut done = Err(String::new());
             let begun = Instant::now();
             // SAFETY: an open list; all live until it has run.
-            gpu.run(|l| done = unsafe { passes(&features, l, &picture, [&last, &aside], size, &inputs, n == 0) });
+            gpu.run(|l| done = unsafe { passes(&features, &mut Outputs::new(l, view_generation()), &picture, [&last, &aside], size, &inputs, n == 0) });
             done.expect("a picture");
             if n >= 2 {
                 time += begun.elapsed() / 10;

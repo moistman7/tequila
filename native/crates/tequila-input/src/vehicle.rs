@@ -501,6 +501,23 @@ pub fn is_true_cinematic_camera_active() -> bool {
     }
 }
 
+unsafe fn scripted_camera_in(base: usize) -> bool {
+    // SAFETY: `.data` globals of build 1.0.2.1 (or test arena).
+    unsafe {
+        let director = |at: usize| ((base + at) as *const u64).read_unaligned();
+        let (dominant, gameplay) = (director(CAM_DOMINANT_DIRECTOR), director(CAM_GAMEPLAY_DIRECTOR));
+        ptr_ok(dominant) && ptr_ok(gameplay)
+            && ![gameplay, director(CAM_CINEMATIC_DIRECTOR), director(CAM_CINEMATIC_ALT_DIRECTOR)].contains(&dominant)
+    }
+}
+
+/// What is shown comes from neither the gameplay camera, which the mouse turns, nor the Cinematic Camera: a script's camera, as in a minigame.
+pub(crate) fn is_scripted_camera_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: `BASE` is set only for build 1.0.2.1.
+    base != 0 && in_play(base) && unsafe { scripted_camera_in(base) }
+}
+
 unsafe fn ecs_slot_with_size(
     ent_idx: usize,
     stride: usize,
@@ -914,12 +931,15 @@ mod tests {
         let other_ptr = other.as_ptr() as u64;
         unsafe {
             assert!(!cinematic_camera_active_in(base).0);
+            assert!(!scripted_camera_in(base));
             write_u64(&mut arena, CAM_GAMEPLAY_DIRECTOR, game_ptr);
             write_u64(&mut arena, CAM_CINEMATIC_DIRECTOR, cin_a_ptr);
             write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, cin_b_ptr);
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, game_ptr);
             assert!(!cinematic_camera_active_in(base).0);
+            assert!(!scripted_camera_in(base));
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, cin_a_ptr);
+            assert!(!scripted_camera_in(base));
             assert_eq!(cinematic_camera_active_in(base), (true, "cinematic_1470"));
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, cin_b_ptr);
             assert_eq!(cinematic_camera_active_in(base), (true, "cinematic_1478"));
@@ -929,6 +949,7 @@ mod tests {
             set_rs(&mut cin_b, 3);
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, other_ptr);
             assert_eq!(cinematic_camera_active_in(base), (true, "non_gameplay"));
+            assert!(scripted_camera_in(base));
         }
     }
 

@@ -183,6 +183,10 @@ pub struct MarketplaceMod {
     /// How many pictures it has. They come from `market-img:`, never from the
     /// source itself.
     pub pictures: usize,
+    /// The list gave none, and its own page was not looked at yet: the small one
+    /// can be asked for and may come from there.
+    #[serde(default)]
+    pub picture_on_page: bool,
     /// The source marks it as one for adults.
     pub adult: bool,
 }
@@ -262,6 +266,7 @@ impl StoredMod {
                 license: None,
                 page_url: None,
                 pictures: 0,
+                picture_on_page: false,
                 adult: false,
             },
             thumbnail: None,

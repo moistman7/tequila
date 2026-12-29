@@ -37,7 +37,8 @@ fn make(exe: &Path, out: &Path, name: &str) -> Result<(), String> {
     if hash.to_hex().as_str() != title::BUILD {
         return Err(format!("{} is not the build of the game this is for (its BLAKE3 is {hash}, not {})", exe.display(), title::BUILD));
     }
-    let made = program::make(&bytes, *hash.as_bytes(), name, &program::windows_has)?;
+    let fmp = std::env::var_os("TEQUILA_FMP_PAIR").is_some();
+    let made = program::make_with_mod_tls(&bytes, *hash.as_bytes(), name, &program::windows_has, fmp)?;
     println!("asks Windows for {} functions, us for {}", made.from_windows, made.from_us);
     if std::fs::read(out).is_ok_and(|there| there == made.bytes) {
         println!("{} is up to date", out.display());

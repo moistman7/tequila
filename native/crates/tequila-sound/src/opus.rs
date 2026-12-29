@@ -17,6 +17,15 @@ use crate::counts::{add, time};
 use crate::crew::{Haste, Job};
 use crate::{Sound, guard, lock, memory, program, sound};
 
+type OpusObserver = fn(u32, Option<&[u8]>);
+static OBSERVER: std::sync::OnceLock<OpusObserver> = std::sync::OnceLock::new();
+
+/// Observe compressed audio in stream order. None marks a stream boundary.
+/// The observer borrows bytes only until it returns. Decoding is unaffected.
+pub fn observe_opus(observer: OpusObserver) {
+    let _ = OBSERVER.set(observer);
+}
+
 const STREAMS: usize = 256;
 const SLOTS: usize = 128;
 /// The bytes a slot has for a packet, and for its samples: 20 ms in stereo.
@@ -166,6 +175,10 @@ impl Sound {
             // (One that is longer than its room, which none is, comes out as a bad one.)
             let bytes = (request.bytes as usize).saturating_sub(HEAD).min(PACKET);
             data.copy_from_nonoverlapping(request.packet.add(HEAD), bytes);
+            if let Some(observer) = OBSERVER.get().filter(|_| bytes > 0) {
+                // The slot has its own copy and is not yet visible to the decoder.
+                observer(at as u32, Some(std::slice::from_raw_parts(data, bytes)));
+            }
             let samples = block.add(SLOTS * PACKET + slot * SAMPLES).cast();
             let (drop, channels) = ((request.drop as usize).min(FRAMES), request.channels.clamp(1, 2) as usize);
             lock(&stream.decoding).packet = Some(Packet { data, bytes, samples, drop, channels });
@@ -243,6 +256,11 @@ impl Sound {
                 continue;
             }
             stream.way.store(NONE, Relaxed);
+            if matches!(state, STARTING | RESETTING | ENDING) {
+                if let Some(observer) = OBSERVER.get() {
+                    observer(at as u32, None);
+                }
+            }
             let at = at as i32;
             // SAFETY: the engine's own functions, with a stream of its table.
             unsafe {
@@ -486,6 +504,40 @@ mod tests {
             samples
         };
         packets.iter().map(one).collect()
+    }
+
+    #[test]
+    fn subtitle_observer_gets_only_opus_payload_and_stream_boundaries() {
+        use std::cell::RefCell;
+        thread_local! {
+            static EVENTS: RefCell<Option<Vec<(u32, Option<Vec<u8>>)>>> = const { RefCell::new(None) };
+        }
+        observe_opus(|id, bytes| {
+            EVENTS.with(|events| {
+                if let Some(list) = events.borrow_mut().as_mut() {
+                    list.push((id, bytes.map(<[u8]>::to_vec)));
+                }
+            });
+        });
+        EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+        let (sound, table) = (Sound::new(None), table());
+        let frames = packets(3, 2, 42);
+        let reference = linear(&frames, 2);
+        let stream = begin(&sound, &table);
+        results(&sound, &table);
+        let mut expected = vec![(stream as u32, None)];
+        for (frame, pcm) in frames.iter().zip(reference) {
+            give(&sound, &table, stream, frame, 0, 2);
+            expected.push((stream as u32, Some(frame[HEAD..].to_vec())));
+            work(&sound);
+            results(&sound, &table);
+            assert_eq!(samples(stream).unwrap(), pcm);
+        }
+        // SAFETY: this test owns the stream.
+        unsafe { set(stream, ENDING) };
+        results(&sound, &table);
+        expected.push((stream as u32, None));
+        EVENTS.with(|events| assert_eq!(events.borrow_mut().take().unwrap(), expected));
     }
 
     #[test]

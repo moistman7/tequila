@@ -470,6 +470,36 @@ mod tests {
         assert_eq!(sound.counts.in_place.load(std::sync::atomic::Ordering::Relaxed), 20);
     }
 
+    /// With "Low", two frames ahead: every wave that did not begin with a frame's first sample cost the mixer a frame.
+    #[test]
+    fn with_low_latency_the_mixer_decodes_nothing_while_the_threads_keep_up() {
+        let data = stream(20, 26);
+        let whole = linear(&data);
+        for begin in [0, 1, 0x80, 0x100, 0x180, 300, 511, 700, 5 * 512 + 0x100] {
+            // How many samples the engine's ring held after each step, and how many frames the mixer decoded.
+            let play = |fills: bool| {
+                let mut sound = Sound::new(None);
+                sound.voices = Voices::new(2 * wave::FRAME);
+                sound.voices.fills = fills;
+                let mut engine = Engine::new();
+                engine.queue(&sound, Request { begin, ..request(&data) });
+                let mut held = Vec::new();
+                while engine.object.state != OVER {
+                    engine.update(&sound);
+                    held.push(engine.object.held());
+                    engine.mix(256);
+                    work(&sound);
+                }
+                assert!(engine.heard == whole[begin as usize..], "from {begin}");
+                (held, sound.counts.in_place.load(std::sync::atomic::Ordering::Relaxed), sound.counts.frames.load(std::sync::atomic::Ordering::Relaxed))
+            };
+            let ((before, by_the_mixer, frames), (now, none, as_many)) = (play(false), play(true));
+            assert_eq!((by_the_mixer, none), ((begin % 512 != 0) as u64, 0), "from {begin}");
+            assert_eq!(frames, as_many);
+            assert_eq!(before, now, "from {begin}: the ring is as full as before in every step");
+        }
+    }
+
     #[test]
     fn what_cannot_be_played_does_not_hold_the_engine_up() {
         let sound = Sound::new(None);

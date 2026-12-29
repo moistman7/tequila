@@ -614,6 +614,10 @@ mod tests {
         assert!(UNCHECKED.iter().all(|u| code_at(u.fault, u.code) && code_at(u.reject, u.reject_code)));
         assert!(super::super::WIND_VECTOR_CODE.iter().all(|&(rva, code)| code_at(rva, code)));
         assert!(crate::engine::cutscene_bars::is_in(&image));
+        // Nothing ran, so the title has no table of a cutscene's states yet, and is not asked for one.
+        assert_eq!(super::super::cutscene_states_at(&image[super::super::CUTSCENE_STATES..][..32], super::super::CUTSCENE_STATES), Some(0xa9e_cae0));
+        assert!(!super::super::cutscenes_set_up());
+        assert_eq!(super::super::call(super::super::N::IsCutscenePlaying, &[]), None);
     }
 
     #[test]

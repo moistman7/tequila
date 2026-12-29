@@ -269,6 +269,8 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
                 // Walk the volume cascades from fine to coarse.
                 float4 v559 = asfloat(volumes.Load4((1200u + v557)));
                 precise float v565 = asfloat(volumes.Load((1292u + v557)));
+                // Every path through the walk needs the cascade count, once per step.
+                uint cascadeCount = volumes.Load((1836u + v557));
                 uint cascade = 0u;
                 uint v576 = asuint(mad(v565, probeZ, v559.z));
                 uint v577 = asuint(mad(v559.w, probeY, v559.y));
@@ -281,8 +283,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
                     if ((abs(v585) <= 1.0f) & ((abs(v582) <= 1.0f) & (abs(v579) <= 1.0f))) {
                         v601 = 0u;
                     } else {
-                        uint v594 = volumes.Load((1836u + ((dispatch.y >> 28u) & 12u)));
-                        uint v598 = select(((v594 + 0xffffffffu) > cascade), 0xffffffffu, 0u);
+                        uint v598 = select(((cascadeCount + 0xffffffffu) > cascade), 0xffffffffu, 0u);
                         v601 = v598;
                     }
                     if (0xffffffffu == v601) {
@@ -303,10 +304,9 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
                         v937 = 0xc47a0000u;
                         break;
                     } else {
-                        uint v607 = volumes.Load((1836u + ((dispatch.y >> 28u) & 12u)));
                         precise float v616 = max(max(asfloat((0x7fffffffu & v578)), asfloat((0x7fffffffu & v577))), asfloat((0x7fffffffu & v576)));
                         uint v619 = cascade;
-                        precise float v621 = select(((v607 + 0xffffffffu) == v619), v616, 0.0f);
+                        precise float v621 = select(((cascadeCount + 0xffffffffu) == v619), v616, 0.0f);
                         if (v621 >= 1.0f) {
                             v937 = 0xc47a0000u;
                             break;
@@ -316,6 +316,9 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
                         precise float v633 = float(v627.x);
                         precise float v636 = floor(mad(mad(0.5f, v582, 0.5f), v633, -0.5f));
                         precise float v639 = mad(mad(0.5f, v579, 0.5f), v633, -0.5f);
+                        // The atlas tile size (x) and the grid's extent (yz) are the same for
+                        // all eight corners, of which the last is never negative.
+                        uint3 grid = volumes.Load3((1416u + v557));
                         uint v642 = 0u;
                         uint best = 0u;
                         uint v644 = 0xc47a0000u;
@@ -333,7 +336,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
                                 v890 = best;
                                 v891 = v644;
                             } else {
-                                uint2 v661 = volumes.Load2((1420u + ((dispatch.y >> 28u) & 12u)));
+                                uint2 v661 = grid.yz;
                                 bool v668 = ((int(v661.y) <= int(v647)) | ((int(v661.x) <= int(v653)) | (int(v661.x) <= int(v650))));
                                 if (v668) {
                                     v890 = best;
@@ -380,7 +383,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
                                         uint v778 = select(v777, asuint((1.0f - v772)), asuint(v775));
                                         uint v782 = select(v777, asuint((1.0f - v775)), asuint(v772));
                                         float2 v784 = asfloat(volumes.Load2((1360u + v695)));
-                                        uint v788 = volumes.Load((1416u + v695));
+                                        uint v788 = grid.x;
                                         uint v798 = (v788 + 2u);
                                         precise float v801 = float(v788);
                                         precise float v804 = (v801 * mad(asfloat((v782 ^ (asuint((0.0f - v746)) & 0x80000000u))), 0.5f, 0.5f));

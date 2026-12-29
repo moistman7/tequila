@@ -115,7 +115,7 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) const PARTS: usize = 28;
+    pub(super) const PARTS: usize = 29;
 
     /// The parts for this frame. `begins`: the lines are due again; what is left of the last ones comes before them then.
     pub(super) fn parts(&self, begins: bool, spread: bool) -> impl Iterator<Item = usize> + use<> {
@@ -1151,6 +1151,7 @@ impl State {
             24 => crate::engine::jobs::lines().into_iter().for_each(|line| tracing::info!("{line}")),
             25 => clock::running().into_iter().for_each(|clock| ours(clock.line())),
             26 => self.say_unsaid(),
+            27 => other(crate::engine::object_room::line()),
             _ => {
                 let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
                 let panics = self.panics.load(Relaxed);

@@ -200,6 +200,9 @@ pub(super) struct List {
 /// No more memory than for so many orders is made ahead.
 const MOST: usize = 64;
 
+#[path = "uploads.rs"]
+pub(super) mod uploads;
+
 static LISTS: Table<160> = Table({
     let mut f = object::<List, 160>(none!(LIST: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15));
     f[8] = list_kind as Method; // 0x40

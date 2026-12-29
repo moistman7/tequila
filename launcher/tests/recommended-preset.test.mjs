@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { isUpscalerActive, parseResolution, recommendedPresetFor } from '../src/preset.js'
+import { allowsNative, isUpscalerActive, parseResolution, recommendedPresetFor, upscalerModeChoices } from '../src/preset.js'
 
 const GiB = 2 ** 30
 
@@ -28,6 +28,27 @@ test('parseResolution handles valid and edge cases', () => {
   ]) {
     assert.equal(parseResolution(bad), null, `input=${JSON.stringify(bad)}`)
   }
+})
+
+test('Native is offered where the game draws it', () => {
+  for (const size of ['default', '1280x720', '1920x1080', '2560x1440']) {
+    assert.ok(allowsNative('series-s', size, 'dlss', true), size)
+    assert.ok(allowsNative('series-s', size, 'default', true), size)
+    assert.ok(!allowsNative('series-s', size, 'default', false), size)
+    for (const other of ['fsr', 'xess', 'off']) assert.ok(!allowsNative('series-s', size, other, true), `${size} ${other}`)
+  }
+  for (const size of ['3440x1440', '3840x2160']) assert.ok(!allowsNative('series-s', size, 'dlss', true), size)
+  assert.ok(!allowsNative('series-s', 'default', 'dlss', true, true))
+  assert.ok(allowsNative('series-x', '3840x2160', 'fsr', false))
+})
+
+test('a saved upscaler mode is always among the choices', () => {
+  const all = ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance']
+  for (const native of [true, false]) {
+    for (const saved of all) assert.ok(upscalerModeChoices(all, saved, native).includes(saved), `${saved} ${native}`)
+  }
+  assert.deepEqual(upscalerModeChoices(all, 'quality', true), all)
+  assert.deepEqual(upscalerModeChoices(all, 'quality', false), all.slice(1))
 })
 
 test('isUpscalerActive normalizes case, whitespace, and native mode', () => {

@@ -232,8 +232,63 @@ fn leaves_bias_out() -> bool {
     !*KEPT.get_or_init(|| std::env::var("LARP_TITLE_MIP_BIAS").is_ok_and(|v| v.trim() == "1")) && ours_makes_it_large()
 }
 
+/// Dynamic floor (`2..=3`) for `lens_flares_screen_res_div_exponent` so BrightPass stays `<= 270px` tall
+/// at >1080p or with external upscalers (prevents oversized night starbursts without crushing flares to 135px
+/// at 1080p/4K with DLSS; Issue #129 by wbkepler, adapted from larp-more-better ce391be/fb6174f/9fc9098
+/// and neon-flamingo 534a9de/55dab14).
+pub(super) fn lens_flares_min_div((out_w, out_h): (u32, u32), external_upscaler: bool) -> u32 {
+    let (pw, ph) = if external_upscaler { (out_w, out_h) } else { (out_w * 2 / 3, out_h * 2 / 3) };
+    let mut div = 2u32;
+    while div < 3 && (ph >> div) > 270 {
+        div += 1;
+    }
+    while div > 2 && (pw.max(ph) >> div) < 128 {
+        div -= 1;
+    }
+    div
+}
+
+fn lens_flares_held_with(
+    chosen: Option<f64>,
+    own: f64,
+    output: Option<(u32, u32)>,
+    external_upscaler: bool,
+    allow_above_retail: bool,
+) -> Option<f64> {
+    if allow_above_retail {
+        return chosen;
+    }
+    let Some(size) = output else { return chosen };
+    let floor = f64::from(lens_flares_min_div(size, external_upscaler));
+    let want = chosen.unwrap_or(own);
+    if want < floor {
+        Some(floor)
+    } else {
+        chosen
+    }
+}
+
+pub(super) fn lens_flares_held(chosen: Option<f64>, own: f64, output: Option<(u32, u32)>) -> Option<f64> {
+    let allow = switch("LARP_LENS_FLARES_ABOVE_RETAIL", |n| std::env::var(n).is_ok_and(|v| v.trim() == "1"));
+    let external = ours_makes_it_large();
+    let res = lens_flares_held_with(chosen, own, output, external, allow);
+    if res != chosen && let Some(size) = output {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            let floor = res.unwrap_or_default();
+            let want = chosen.unwrap_or(own);
+            tracing::info!(
+                "settings: lens_flares_screen_res_div_exponent is held at {floor} (from {want}) for {}x{}: keeps night lens flares retail-sized (LARP_LENS_FLARES_ABOVE_RETAIL=1 lets it run)",
+                size.0,
+                size.1
+            );
+        }
+    }
+    res
+}
+
 /// What a change of the upscaler changes of the engine's own settings.
-pub(super) const BY_UPSCALER: [&str; 2] = ["taa", "manual_mip_bias"];
+pub(super) const BY_UPSCALER: [&str; 3] = ["taa", "manual_mip_bias", "lens_flares_screen_res_div_exponent"];
 
 #[cfg(test)]
 mod tests {
@@ -310,5 +365,35 @@ mod tests {
             assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == rule.key), "{}", rule.key);
         }
         assert!(BY_UPSCALER.iter().all(|key| larp_game::settings::SETTINGS.iter().any(|s| s.key == *key)));
+    }
+
+    #[test]
+    fn lens_flares_min_div_matches_issue_129_table() {
+        assert_eq!(lens_flares_min_div((1280, 720), true), 2);
+        assert_eq!(lens_flares_min_div((1920, 1080), true), 2);
+        assert_eq!(lens_flares_min_div((2560, 1440), true), 3);
+        assert_eq!(lens_flares_min_div((3440, 1440), true), 3);
+        assert_eq!(lens_flares_min_div((3840, 2160), true), 3);
+        assert_eq!(lens_flares_min_div((1920, 1080), false), 2);
+        assert_eq!(lens_flares_min_div((2560, 1440), false), 2);
+        assert_eq!(lens_flares_min_div((3840, 2160), false), 3);
+    }
+
+    #[test]
+    fn lens_flares_held_clamps_relaxes_and_respects_opt_out() {
+        // Engine default (own = 2.0) and explicit lower choices clamp up to min_div.
+        assert_eq!(lens_flares_held_with(None, 2.0, Some((2560, 1440)), true, false), Some(3.0));
+        assert_eq!(lens_flares_held_with(Some(0.0), 2.0, Some((3840, 2160)), true, false), Some(3.0));
+        assert_eq!(lens_flares_held_with(Some(1.0), 2.0, Some((1920, 1080)), true, false), Some(2.0));
+        assert_eq!(lens_flares_held_with(Some(2.0), 2.0, Some((1920, 1080)), true, false), Some(2.0));
+        // Coarser user choices are preserved.
+        assert_eq!(lens_flares_held_with(Some(4.0), 2.0, Some((3840, 2160)), true, false), Some(4.0));
+        // Turning off the external upscaler at 1440p relaxes the floor back to None.
+        assert_eq!(lens_flares_held_with(None, 2.0, Some((2560, 1440)), false, false), None);
+        // Opt-out disables the dynamic floor completely.
+        assert_eq!(lens_flares_held_with(Some(0.0), 2.0, Some((3840, 2160)), true, true), Some(0.0));
+        assert_eq!(lens_flares_held_with(None, 2.0, Some((3840, 2160)), true, true), None);
+        // Unknown output leaves the choice untouched.
+        assert_eq!(lens_flares_held_with(None, 2.0, None, true, false), None);
     }
 }

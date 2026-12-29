@@ -232,7 +232,7 @@ impl Field {
             };
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: a plain creation.
-            card::again(|| unsafe { self.device.CreateHeap(&desc, &mut heap) }, || {}).map_err(err("a field's memory"))?;
+            card::again(|| unsafe { self.device.CreateHeap(&desc, &mut heap) }, super::files_card::empties).map_err(err("a field's memory"))?;
             let heap = heap.ok_or("no memory for a field")?;
             card::stays(&self.device, &heap, true);
             Ok(heap)

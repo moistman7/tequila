@@ -103,6 +103,18 @@ const HASH_SCRIPT_LT: u32 = joaat("INPUT_SCRIPT_LT");
 const HASH_SCRIPT_RT: u32 = joaat("INPUT_SCRIPT_RT");
 // Drill-specific controls identified by @Strykus in PR #1084.
 const DEFAULT_DRILL_SIGNATURE: [u32; 3] = [0x296A_FCEA, 0xB291_5FE0, 0x597C_337F];
+/// The right stick as scripts read it.
+const SCRIPT_RIGHT_STICK: [u32; 2] = [joaat("INPUT_SCRIPT_RIGHT_AXIS_X"), joaat("INPUT_SCRIPT_RIGHT_AXIS_Y")];
+/// Controls on the triggers and the left stick that only scripted scenes and minigames read.
+const SCRIPTED_SCENE_HASHES: [u32; 7] = [
+    HASH_SCRIPT_LT,
+    HASH_SCRIPT_RT,
+    joaat("INPUT_MINIGAME_ACTION"),
+    joaat("INPUT_MINIGAME_LEFT_ACTION"),
+    joaat("INPUT_MINIGAME_MOVE_LR"),
+    joaat("INPUT_MINIGAME_MOVE_UD"),
+    joaat("INPUT_MINIGAME_RIGHT_ACTION"),
+];
 
 /// Button copy sources (`0x1020..=0x1028`) and analog combo sources (`0x2200..=0x2208`).
 /// Never overlaps `0x1040`/`0x1041` (cursor buttons).
@@ -496,6 +508,8 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static KBM_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
 static TRIGGER_CONTEXT: AtomicU8 = AtomicU8::new(TriggerContext::Idle as u8);
 static STICK_CONTEXT: AtomicU8 = AtomicU8::new(StickContext::Idle as u8);
+/// The control through which a scripted scene reads the right stick now (0: none).
+static SCENE_STICK: AtomicU32 = AtomicU32::new(0);
 static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static FORCE_RESCAN: AtomicBool = AtomicBool::new(false);
 static SLOT_USES_BUTTON: [AtomicBool; SLOT_COUNT] = [const { AtomicBool::new(false) }; SLOT_COUNT];
@@ -574,6 +588,12 @@ impl StickContext {
 
 pub(crate) fn right_stick_context(seat: impl FnOnce() -> crate::vehicle::Seat) -> StickContext {
     StickContext::resolve(STICK_CONTEXT.load(Ordering::Acquire), seat)
+}
+
+/// A scripted scene reads the right stick now, whether or not the gameplay camera's look is still on beside it.
+/// That alone does not say whose the mouse is: the look is meant for as long as the gameplay camera is the one shown.
+pub(crate) fn scene_reads_right_stick() -> bool {
+    SCENE_STICK.load(Ordering::Acquire) != 0
 }
 
 /// Publish literal routing and pressure together so a poll cannot mix two frames.
@@ -746,6 +766,12 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             if triggers != previous {
                 TRIGGER_CONTEXT.store(triggers as u8, Ordering::Release);
                 tracing::info!(?triggers, "native actions: trigger minigame context switched");
+            }
+            if SCENE_STICK.swap(scan.scene_stick, Ordering::Release) != scan.scene_stick {
+                tracing::info!(
+                    control_hash = format_args!("{:#010x}", scan.scene_stick),
+                    "native actions: right stick of a scripted scene changed"
+                );
             }
             if due_scan {
                 log_new_right_stick_controls(base as u64, &mut st.seen_right_stick_hashes);
@@ -1028,10 +1054,12 @@ struct MinigameScan {
     stick: (StickContext, Option<u16>),
     trigger_pair: bool,
     drill_marker: bool,
+    /// The hash of the control through which a scripted scene reads the right stick (0: none).
+    scene_stick: u32,
 }
 
 impl MinigameScan {
-    const IDLE: Self = Self { stick: (StickContext::Idle, None), trigger_pair: false, drill_marker: false };
+    const IDLE: Self = Self { stick: (StickContext::Idle, None), trigger_pair: false, drill_marker: false, scene_stick: 0 };
 
     fn triggers(&self, on_foot: bool, overlay_paused: bool, previous: TriggerContext) -> TriggerContext {
         // The drill marker can disappear during a squeeze. Keep confirmation alive
@@ -1102,6 +1130,9 @@ unsafe fn scan_minigame_active_in_map(
     let mut script_lt = false;
     let mut script_rt = false;
     let mut drill_marker = false;
+    let mut scripted_scene = false;
+    let mut script_stick = None;
+    let mut other_stick = None;
     let mut known = None;
     let mut any_camera_look = false;
     let mut radio = None;
@@ -1146,8 +1177,17 @@ unsafe fn scan_minigame_active_in_map(
                             script_lt |= key == LEFT_TRIGGER && hash == HASH_SCRIPT_LT;
                             script_rt |= key == RIGHT_TRIGGER && hash == HASH_SCRIPT_RT;
                             drill_marker |= DEFAULT_DRILL_SIGNATURE.contains(&hash);
+                            scripted_scene |= SCRIPTED_SCENE_HASHES.contains(&hash);
                         }
                         continue;
+                    }
+                    if controls_ptr != 0 && usize::from(ctl) < controls_count && !camera_look_ctls.contains(&ctl) {
+                        let hash = unsafe { control_hash(controls_ptr, usize::from(ctl)) };
+                        if SCRIPT_RIGHT_STICK.contains(&hash) {
+                            script_stick.get_or_insert(hash);
+                        } else if hash != RADIO_STICK_HASH {
+                            other_stick.get_or_insert(hash);
+                        }
                     }
                     if minigame_ctls.contains(&ctl) {
                         // Finish the same scan in case trigger records follow.
@@ -1179,7 +1219,9 @@ unsafe fn scan_minigame_active_in_map(
     } else {
         (StickContext::Idle, None)
     };
-    MinigameScan { stick, trigger_pair: script_lt && script_rt, drill_marker }
+    // Another control of the stick counts only beside one that says a scene is on: some are active in normal play, too.
+    let scene_stick = script_stick.or(other_stick.filter(|_| scripted_scene)).unwrap_or(0);
+    MinigameScan { stick, trigger_pair: script_lt && script_rt, drill_marker, scene_stick }
 }
 
 /// Logs each distinct active (`+0x41 == 1`) control hash bound to `RIGHT_X`/`RIGHT_Y`
@@ -2239,7 +2281,7 @@ mod tests {
     }
 
     // Each entry is (source, control hash, enabled, mapping active).
-    fn scan_trigger_sources<const N: usize>(sources: [(u32, u32, bool, bool); N], sticks: &[u16]) -> MinigameScan {
+    fn scan_trigger_sources<const N: usize>(sources: [(u32, u32, bool, bool); N], sticks: &[u16], looks: &[u16]) -> MinigameScan {
         #[repr(align(8))]
         struct Aligned<T>(T);
         assert!(N <= 16);
@@ -2263,7 +2305,7 @@ mod tests {
             group.0[rec + 0x10..rec + 0x18].copy_from_slice(&list.to_le_bytes());
         }
         // SAFETY: the group, lists, mappings and controls above stay live during the scan.
-        unsafe { scan_minigame_active_in_map(1, group.0.as_ptr() as u64, N, controls.0.as_ptr() as u64, sticks, &[]) }
+        unsafe { scan_minigame_active_in_map(1, group.0.as_ptr() as u64, N, controls.0.as_ptr() as u64, sticks, looks) }
     }
 
 
@@ -2276,7 +2318,7 @@ mod tests {
                 (RIGHT_X, 0, true, true),
                 (LEFT_TRIGGER, HASH_SCRIPT_LT, lt_enabled, true),
                 (RIGHT_TRIGGER, rt_hash, true, rt_active),
-            ], &[0])
+            ], &[0], &[])
         };
         let both = scan(true, true, HASH_SCRIPT_RT);
         assert_eq!(both.stick, (StickContext::Minigame, Some(0)));
@@ -2288,22 +2330,52 @@ mod tests {
 
 
     #[test]
+    fn a_scripted_scene_reads_the_right_stick_beside_the_camera_look() {
+        assert_eq!(SCRIPT_RIGHT_STICK, [0xa6b7_69e9, 0x27a5_ebc0]);
+        assert!(DEFAULT_DRILL_SIGNATURE.iter().all(|hash| SCRIPTED_SCENE_HASHES.contains(hash)));
+        let look = joaat("INPUT_LOOK_LR");
+        // The look is the control 0 throughout, and stays on.
+        let scan = |stick, enabled, active, trigger| {
+            let scan = scan_trigger_sources([
+                (RIGHT_X, look, true, true),
+                (RIGHT_Y, stick, enabled, active),
+                (RIGHT_TRIGGER, trigger, true, true),
+            ], &[], &[0]);
+            assert_eq!(scan.stick, (StickContext::Idle, None), "the camera look hides it from the other way");
+            scan.scene_stick
+        };
+        let (attack, other) = (joaat("INPUT_ATTACK"), 0xd234_fbfa);
+        for stick in SCRIPT_RIGHT_STICK {
+            assert_eq!(scan(stick, true, true, attack), stick);
+            assert_eq!(scan(stick, false, true, HASH_SCRIPT_RT), 0);
+            assert_eq!(scan(stick, true, false, HASH_SCRIPT_RT), 0);
+        }
+        assert_eq!(scan(other, true, true, attack), 0, "normal play");
+        assert_eq!(scan(RADIO_STICK_HASH, true, true, HASH_SCRIPT_RT), 0);
+        for marker in SCRIPTED_SCENE_HASHES {
+            assert_eq!(scan(other, true, true, marker), other);
+        }
+        let look_only = [(RIGHT_X, look, true, true), (RIGHT_TRIGGER, HASH_SCRIPT_RT, true, true)];
+        assert_eq!(scan_trigger_sources(look_only, &[], &[0]).scene_stick, 0);
+    }
+
+    #[test]
     fn workouts_stay_digital_until_an_enabled_active_drill_marker_follows_the_pair() {
         use TriggerContext::*;
         let lt = (LEFT_TRIGGER, HASH_SCRIPT_LT, true, true);
         let rt = (RIGHT_TRIGGER, HASH_SCRIPT_RT, true, true);
-        let gym = scan_trigger_sources([lt, rt], &[]);
+        let gym = scan_trigger_sources([lt, rt], &[], &[]);
         assert_eq!(gym.triggers(true, false, Idle), Digital);
         for hash in [0x296A_FCEA, 0xB291_5FE0, 0x597C_337F] {
             for source in [LEFT_TRIGGER, RIGHT_TRIGGER, LEFT_X, LEFT_Y] {
-                let scan = |enabled, active| scan_trigger_sources([lt, rt, (source, hash, enabled, active)], &[]);
+                let scan = |enabled, active| scan_trigger_sources([lt, rt, (source, hash, enabled, active)], &[], &[]);
                 assert_eq!(scan(false, true).triggers(true, false, Digital), Digital);
                 assert_eq!(scan(true, false).triggers(true, false, Digital), Digital);
                 let drill = scan(true, true);
                 assert_eq!(drill.triggers(true, false, Digital), Drill);
                 assert_eq!(drill.stick, (StickContext::Idle, None));
             }
-            let unrelated = scan_trigger_sources([lt, rt, (RIGHT_X, hash, true, true)], &[2]);
+            let unrelated = scan_trigger_sources([lt, rt, (RIGHT_X, hash, true, true)], &[2], &[]);
             assert_eq!(unrelated.triggers(true, false, Idle), Digital);
             assert_eq!(unrelated.stick, (StickContext::Minigame, Some(2)));
         }
@@ -2316,25 +2388,25 @@ mod tests {
         let lt = (LEFT_TRIGGER, HASH_SCRIPT_LT, true, true);
         let rt = (RIGHT_TRIGGER, HASH_SCRIPT_RT, true, true);
         let marker = (LEFT_Y, DEFAULT_DRILL_SIGNATURE[0], true, true);
-        let paired = scan_trigger_sources([lt, rt], &[]);
-        let drill = scan_trigger_sources([marker, lt, rt], &[]);
+        let paired = scan_trigger_sources([lt, rt], &[], &[]);
+        let drill = scan_trigger_sources([marker, lt, rt], &[], &[]);
         let confirmed = drill.triggers(true, false, Idle);
         assert_eq!(confirmed, Drill);
         assert_eq!(paired.triggers(true, false, confirmed), Drill);
 
         // A panel of ours or a pause preserves drill confirmation even when
         // the drill marker is absent while paused and on resume.
-        let paused_empty = scan_trigger_sources([], &[]).triggers(true, true, confirmed);
+        let paused_empty = scan_trigger_sources([], &[], &[]).triggers(true, true, confirmed);
         assert_eq!(paused_empty, Drill);
         assert_eq!(paired.triggers(true, false, paused_empty), Drill);
         // Leaving the world (or entering a seat) while paused still clears it,
         // as does resuming after the trigger pair has ended.
         assert_eq!(paired.triggers(false, true, confirmed), Idle);
-        assert_eq!(scan_trigger_sources([marker, lt], &[]).triggers(true, false, paused_empty), Idle);
+        assert_eq!(scan_trigger_sources([marker, lt], &[], &[]).triggers(true, false, paused_empty), Idle);
 
         for reset in [
-            scan_trigger_sources([marker, lt], &[]).triggers(true, false, confirmed),
-            scan_trigger_sources([marker, rt], &[]).triggers(true, false, confirmed),
+            scan_trigger_sources([marker, lt], &[], &[]).triggers(true, false, confirmed),
+            scan_trigger_sources([marker, rt], &[], &[]).triggers(true, false, confirmed),
             drill.triggers(false, false, confirmed),
         ] {
             assert_eq!(reset, Idle);

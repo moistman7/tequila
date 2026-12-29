@@ -52,6 +52,30 @@ fn only_an_exact_one_opts_in() {
 }
 
 #[test]
+fn an_unknown_word_leaves_the_choice_to_the_settings_file() {
+    let says = |value: &str| overrides(OsStr::new(value));
+    for counts in ["1", "0", "off", " no ", "FALSE"] {
+        assert!(says(counts), "{counts}");
+    }
+    for ignored in ["", "full", "lite", "on", "true", "2"] {
+        assert!(!says(ignored), "{ignored}");
+    }
+}
+
+#[test]
+fn steady_rays_have_a_way_back() {
+    for off in ["0", "off", " 0 "] {
+        assert_eq!(steady_flag(Some(off)), 0);
+    }
+    for on in [None, Some(""), Some("1")] {
+        assert_eq!(steady_flag(on), STEADY_SAMPLES);
+    }
+    // Not one of the flags the passes know already, nor the history of the half-size occlusion.
+    let taken = AO_SR_HISTORY | (15 << AO_HISTORY_SHIFT) | ((SUN_CLOUDS_BOUND << 1) - 1);
+    assert_eq!(STEADY_SAMPLES & taken, 0);
+}
+
+#[test]
 fn a_file_sets_every_parameter() {
     let text = "\u{feff}# showcase\n[pt]\nmode = \"Sweep\"\nENABLE_SUN = on\nsun_spp=9 ; note\nsun_radius_deg = 1.5\n\
                 sun_override = zero\nenable_gi = 0\ngi_spp = 2\ngi_radius = 8\ngi_strength = 0.25\n\
@@ -626,4 +650,13 @@ fn no_profile_does_not_install_or_record_tracing() {
     assert!(!super::bindless_hit_scene_needed());
     assert!(!super::sun::needed());
     assert!(super::guide_scene(0).is_none());
+}
+
+#[test]
+fn only_a_zero_turns_the_pass_recording_optimizations_off() {
+    use super::switches::gpu_opt_asked;
+    assert!(!gpu_opt_asked(Some("0")) && !gpu_opt_asked(Some(" 0 ")));
+    for on in [None, Some(""), Some("1")] {
+        assert!(gpu_opt_asked(on), "{on:?}");
+    }
 }

@@ -137,6 +137,8 @@ pub(super) struct Generated {
     behind: Vec<(By, u64)>,
     /// The frame's depth and movements for what is made beside the next one, which has its own copied in the meantime.
     inputs: Option<Arc<Copies>>,
+    /// Consecutive plain presents without work for the NR-only queue.
+    idle: u32,
     /// The queue that gathered the last frame.
     gathered: Option<By>,
     /// The last list of a frame that was shown as it is: neural rendering may have been in it.
@@ -158,6 +160,18 @@ pub(super) struct Generated {
 }
 
 impl Generated {
+    pub(super) fn trim_idle(&mut self, short: bool) {
+        if self.each != 0 || self.inputs.is_none() {
+            return;
+        }
+        self.idle = self.idle.saturating_add(1);
+        // Ignore a cut or a screenshot. The gather, compute and window lists
+        // each own their resources until their own fence passes.
+        if short && self.idle >= 12 {
+            (self.pictures, self.inputs, self.frame) = (Default::default(), None, None);
+        }
+    }
+
     pub(super) fn on(&self) -> bool {
         self.each > 0
     }
@@ -166,6 +180,25 @@ impl Generated {
     pub(super) fn made(&self) -> u64 {
         self.made
     }
+}
+
+#[test]
+fn pressure_trims_idle_neural_copies_but_never_active_generation() {
+    let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+    let texture = || generate::texture(&gpu.device, &generate::plain([32, 16], DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE)).unwrap();
+    let copies = Arc::new(Copies::for_tests(texture(), texture()));
+    let mut generated = Generated { inputs: Some(copies.clone()), each: 1, ..Default::default() };
+    for _ in 0..30 {
+        generated.trim_idle(true);
+    }
+    generated.each = 0;
+    for _ in 1..12 {
+        generated.trim_idle(true);
+    }
+    generated.trim_idle(false);
+    assert_eq!(Arc::strong_count(&copies), 2);
+    generated.trim_idle(true);
+    assert_eq!(Arc::strong_count(&copies), 1);
 }
 
 /// What the engine shows, for [`State::generates`].
@@ -305,7 +338,11 @@ impl State {
             match &now.2 {
                 Ok(0) if g.told.is_some() => tracing::info!("frame generation: off"),
                 Ok(0) => {}
-                Ok(n) => tracing::info!("frame generation: on, {}x by {} ({}x was asked for)", n + 1, who.name(), count + 1),
+                Ok(n) => {
+                    // (No screen shows more than that, whatever is generated.)
+                    let screen = self.chain.as_ref().and_then(|c| refresh::mode_of(c.window)).map_or(String::new(), |(_, hertz)| format!("; the screen shows {hertz} pictures a second"));
+                    tracing::info!("frame generation: on, {}x by {} ({}x was asked for){screen}", n + 1, who.name(), count + 1);
+                }
                 Err(why) => tracing::warn!("frame generation: off, {}x was asked for: {why}", count + 1),
             }
             g.told = Some(now);
@@ -637,6 +674,7 @@ impl State {
         let over = of.over.map(|(t, format, _)| ([t.title.width as u32, t.title.height], *format));
         let key = (of.size, of.format, each, over);
         let g = &mut self.generated;
+        g.idle = 0;
         g.set = if beside { 1 - g.set } else { 0 };
         if !beside {
             g.pictures[1] = None;
@@ -664,6 +702,7 @@ impl State {
 
     /// The same up to the present. The window's turn is the caller's.
     fn draws(&mut self, one: One) -> Result<Option<Ready>, String> {
+        self.recover_present()?;
         self.waits_for_what_it_shows()?;
         let Some(frame) = &self.generated.frame else { return Ok(None) };
         let chain = self.chain.as_ref().ok_or("there is no window")?;
@@ -694,7 +733,7 @@ impl State {
         self.air.all[n].keeps.push(Box::new(pictures.clone()));
         self.air.fly(n, self.presents.as_ref().unwrap_or(&self.queue), whose)?;
         self.generated.read[set] = self.air.last[whose as usize];
-        self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
+        self.sheets.sent(self.air.n);
         // (Reflex counts the engine's frames: the first picture shown of each is its present.)
         let first = !frame.begun;
         // (The second goes out at a time of its own, whatever the card is at: it says nothing of what the next frame needs.)

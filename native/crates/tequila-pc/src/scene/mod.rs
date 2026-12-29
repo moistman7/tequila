@@ -27,6 +27,12 @@
 //! the player, does not mind where they are, and says so in the log: a picture
 //! from then shows their view. It goes on with its steps, but the title does
 //! not end under their hands: not before a minute without a touch.
+//!
+//! Frames under their hands measure nothing: a `measure` does not end while
+//! they have the controls, and once they have left them it begins again, with
+//! the `ready` and `wait` steps right before it. `LARP_SCENE_RESETTLE=0`: it
+//! ends in its time all the same, and only one that is still going on begins
+//! again, by itself.
 
 pub mod bench;
 mod camera;
@@ -353,13 +359,15 @@ struct Scene {
     touched: fn() -> Option<Duration>,
     /// They have them.
     theirs: bool,
+    /// A measure they touched is thrown away and begins again, with what settles the world before it.
+    resettles: bool,
     bench: Option<bench::Bench>,
 }
 
 impl Scene {
     fn new(steps: Vec<Step>, shots: &Path, pictures: Box<dyn Pictures>, ms: fn() -> u128, touched: fn() -> Option<Duration>) -> Self {
         let shots = shots.to_path_buf();
-        Scene { steps, next: 0, doing: Doing::World(0), ready: 0, shots, pictures, ms, hold: Hold::default(), went: false, place: None, clock: None, strayed: false, returns: false, touched, theirs: false, bench: None }
+        Scene { steps, next: 0, doing: Doing::World(0), ready: 0, shots, pictures, ms, hold: Hold::default(), went: false, place: None, clock: None, strayed: false, returns: false, touched, theirs: false, resettles: true, bench: None }
     }
 
     /// The scene is over, and nobody plays.
@@ -416,6 +424,11 @@ impl Scene {
             return;
         }
         match self.doing {
+            Doing::Wait { .. } | Doing::Ready { .. } | Doing::Measure { .. } if let Some((from, name)) = self.spoilt() => {
+                tracing::info!("scene: measure {name}: the player had the controls, so it settles and begins again, {}", stamp(frame));
+                self.next = from;
+                self.doing = Doing::Next;
+            }
             Doing::Wait { .. } | Doing::Ready { .. } | Doing::Measure { .. } if self.place.is_some() => self.next -= 1,
             Doing::Next | Doing::Wait { .. } | Doing::Ready { .. } | Doing::Measure { .. } => {}
             // (A `go` under way is done first, and a picture.)
@@ -429,6 +442,14 @@ impl Scene {
         }
         self.returns = true;
         self.doing = Doing::Go(Box::new(Go::new(stop, self.ms)));
+    }
+
+    /// The step under way is a measure or settles the world for one: the first of the steps that do, and the measure's name.
+    fn spoilt(&self) -> Option<(usize, &str)> {
+        let settles = |step: &Step| matches!(step, Step::Wait(_) | Step::Ready(_));
+        let at = self.next.checked_sub(1).filter(|_| self.resettles)?;
+        let Step::Measure(name, _) = self.steps.get(at..)?.iter().find(|step| !settles(step))? else { return None };
+        Some((at - self.steps[..at].iter().rev().take_while(|step| settles(step)).count(), name))
     }
 
     fn step(&mut self, frame: u32, world: &dyn World) -> Option<End> {
@@ -536,7 +557,8 @@ impl Scene {
                     self.doing = Doing::Next;
                 }
                 Doing::Measure { name, ms, until_ms } => {
-                    if (self.ms)() < *until_ms {
+                    // (Under their hands it does not end: [`Self::come_back`] begins it again.)
+                    if (self.ms)() < *until_ms || self.resettles && self.theirs {
                         return None;
                     }
                     let times = latest(&crate::render::frames::last_minute(), *ms as f32);
@@ -679,6 +701,7 @@ pub fn install(base: usize, info: &larp_pe::ImageInfo, fallback: &Path) {
     );
     let mut scene = Scene::new(steps, &shots, Box::new(Screen), process_ms, tequila_input::untouched_for);
     scene.bench = bench;
+    scene.resettles = !std::env::var("LARP_SCENE_RESETTLE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
     *SCENE.lock().unwrap_or_else(|e| e.into_inner()) = Some(scene);
 }
 
@@ -961,6 +984,72 @@ mod tests {
         assert_eq!((end, asked.lock().unwrap().len()), (Some(End::Done), 1));
         assert_eq!(did, ["clock 12:0", "go 10 20", "from 1 2 3", "title cameras"]);
         assert!((400..500).contains(&ticks), "{ticks}");
+    }
+
+    /// Runs a scene the player touches once, `at` ms after the wait before its measure begins. Gives how long it took from that wait on, and what of the
+    /// measure's own steps the scene began: `r`eady, `w`ait, `m`easure.
+    fn touched_once(text: &str, at: u128, resettles: bool) -> (u128, String) {
+        let (mut scene, _) = scene(text, 1, false);
+        scene.resettles = resettles;
+        let world = Fake::default();
+        let (mut began, mut did, mut last) = (None, String::new(), (0, ' '));
+        for frame in 0..10_000 {
+            NOW_MS.with(|c| c.set(c.get() + 100));
+            if began.is_some_and(|began| now() == began + at) {
+                TOUCH_MS.with(|c| c.set(Some(now())));
+            }
+            let end = scene.tick(frame, true, &world);
+            let (what, until) = match scene.doing {
+                Doing::Ready { until_ms, .. } => ('r', until_ms),
+                Doing::Wait { until_ms } => ('w', until_ms),
+                Doing::Measure { until_ms, .. } => ('m', until_ms),
+                _ => (' ', 0),
+            };
+            if what == 'w' {
+                began = began.or(Some(now()));
+            }
+            if what != ' ' && last != (until, what) {
+                did.push(what);
+            }
+            last = (until, what);
+            if let Some(end) = end {
+                assert_eq!(end, End::Done);
+                return (now() - began.unwrap(), did);
+            }
+        }
+        panic!("the scene never ended");
+    }
+
+    #[test]
+    fn a_measure_the_player_touched_settles_and_begins_again() {
+        for text in ["go dock 10 20 3\nwait 6\nmeasure a 5\nclock 6:00", "wait 6\nmeasure a 5\nclock 6:00"] {
+            // Nobody touches it.
+            assert_eq!(touched_once(text, 1_000_000, true), (11_000, "wm".into()), "{text}");
+            // While it settles; the measure they would have been in is not taken.
+            let (ms, did) = touched_once(text, 3_000, true);
+            assert!(did.ends_with("wm") && ms >= 3_000 + 10_000 + 11_000, "{text}: {did} {ms}");
+            // While it measures: it would have been over three seconds later, under their hands.
+            let (ms, did) = touched_once(text, 8_000, true);
+            assert_eq!(did, "wmwm", "{text}");
+            assert!(ms >= 8_000 + 10_000 + 11_000, "{text}: {ms}");
+            // As it was.
+            assert_eq!(touched_once(text, 8_000, false), (11_000, "wm".into()), "{text}");
+        }
+    }
+
+    #[test]
+    fn what_settles_the_world_for_a_measure_is_right_before_it() {
+        let (mut scene, _) = scene("wait 9\nclock 6:00\nready 2\nwait 1\nmeasure a 5\nwait 3\nshot b", 1, false);
+        let mut of = |next| {
+            scene.next = next;
+            scene.spoilt().map(|(from, name)| (from, name.to_owned()))
+        };
+        let a = Some((2, "a".to_owned()));
+        // The wait before the clock is another step's; the one after the measure settles a picture.
+        assert_eq!([0, 1, 3, 4, 5, 6].map(&mut of), [None, None, a.clone(), a.clone(), a, None]);
+        scene.resettles = false;
+        scene.next = 5;
+        assert_eq!(scene.spoilt(), None);
     }
 
     #[test]

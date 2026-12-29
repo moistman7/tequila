@@ -45,6 +45,8 @@ const PROBE_CLAMP: usize = 0x06B4_DC88;
 // `apps/larp/src/gi_ultra.rs` repairs). Each row's +0x00 is its Screen Probes spacing.
 const GI_ROWS: usize = Q3 - 3 * 0x100;
 const GI_ROW: usize = 0x100;
+// A row's three switches for the half grid, one for each kind of surface (`apps/larp/src/gi_ultra.rs` clears them).
+const HALF_GRID: usize = 0x20;
 // 250 ms worker ticks a spacing mismatch must last before it is reported (2 s), so a
 // renderer reset caught between the tier write and the Screen Probes reset never counts.
 const SPACING_STRIKES: u32 = 8;
@@ -417,6 +419,20 @@ fn spacing_strike(drifting: bool, strikes: &AtomicU32, said: &AtomicBool) -> boo
     strikes.fetch_add(1, Relaxed) + 1 >= SPACING_STRIKES && !said.swap(true, Relaxed)
 }
 
+/// Whether the running tier traces its reflections on half the grid, so that they have to be made larger. Full-detail
+/// reflections take the half grid from the tiers below Ultra: enlarged all the same, they break apart.
+///
+/// # Safety
+/// `base` is the mapped title image.
+unsafe fn half_grid_traced(base: usize) -> bool {
+    let tier: i32 = unsafe { read(base, GI_TIER) };
+    match usize::try_from(tier) {
+        // SAFETY: a row of the title's own table.
+        Ok(row @ 0..=3) => unsafe { read::<[u8; 12]>(base, GI_ROWS + row * GI_ROW + HALF_GRID) != [0; 12] },
+        _ => true,
+    }
+}
+
 unsafe fn sync_upscale(base: usize) {
     // Beer RR: the title's upscale store is patched off; its reflections stay full resolution.
     if crate::rrtitle::armed() {
@@ -425,8 +441,7 @@ unsafe fn sync_upscale(base: usize) {
     }
     if UPSCALE_OK.load(Relaxed) {
         unsafe {
-            let tier: i32 = read(base, GI_TIER);
-            write(base, SR_UPSCALE, u8::from(tier != 3));
+            write(base, SR_UPSCALE, u8::from(half_grid_traced(base)));
         }
     }
 }
@@ -825,6 +840,28 @@ fn preset_log_name(which: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflections_are_enlarged_only_where_the_running_tier_halves_them() {
+        const HALVED: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+        // The part of the title's data from the table to the running tier's number.
+        let mut data = vec![0u8; GI_TIER + 4 - GI_ROWS];
+        let base = (data.as_mut_ptr() as usize).wrapping_sub(GI_ROWS);
+        let traced = |data: &mut Vec<u8>, tier: i32| {
+            data[GI_TIER - GI_ROWS..].copy_from_slice(&tier.to_le_bytes());
+            // SAFETY: the rows and the tier lie in `data`.
+            unsafe { half_grid_traced(base) }
+        };
+        for row in 0..3 {
+            data[row * GI_ROW + HALF_GRID..][..12].copy_from_slice(&HALVED);
+        }
+        // The title's own table: all but Ultra.
+        assert_eq!([0, 1, 2, 3].map(|tier| traced(&mut data, tier)), [true, true, true, false]);
+        // Full-detail reflections: none.
+        (0..3).for_each(|row| data[row * GI_ROW + HALF_GRID..][..12].fill(0));
+        assert_eq!([0, 1, 2, 3].map(|tier| traced(&mut data, tier)), [false; 4]);
+        assert!(traced(&mut data, 4) && traced(&mut data, -1));
+    }
 
     #[test]
     fn preset_log_name_covers_all_parsed_modes() {

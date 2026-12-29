@@ -8,7 +8,7 @@
 //!
 //! `LARP_TRUEKEYS=0`: it is not loaded, and ours stay on. `1`: ours are off, whatever is found. Its log, `truekeys.log`, is in the game's folder.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_modman::truekeys::{asked, stand_in};
@@ -73,7 +73,7 @@ fn after_truekeys_lookup(_rcx: usize, _cookie: usize) {
 /// before any game threads run) so that when TrueKeys finishes patching the pad call sites
 /// on its first lookup call, [`tequila_input::refresh_truekeys_pad_calls`] snapshots them
 /// safely on the same thread.
-fn hook_lookup_after(base: usize) {
+pub(super) fn hook_lookup_after(base: usize) {
     if !lookup_turned(base) {
         return;
     }
@@ -99,7 +99,11 @@ pub(crate) fn begin(game: &Path, size_of_image: u32) {
     if let Some(name) = as_mod.filter(|_| !turned_before) {
         tracing::warn!(mod_name = %name, "TrueKeys: loaded from the mods folder, but it did not start (its truekeys.log may say why)");
     }
-    match (step(asked, off(), turned_before, found.is_some()), found) {
+    let step = step(asked, off(), turned_before, found.is_some());
+    if turned_before || step == Step::Load {
+        warn_without_pictures(game);
+    }
+    match (step, found) {
         (Step::Nothing, _) | (Step::Load, None) => {}
         (Step::LeftOut(why), _) => tracing::info!("TrueKeys: not loaded ({why})"),
         (Step::Yield(why), _) => {
@@ -134,9 +138,29 @@ pub(crate) fn begin(game: &Path, size_of_image: u32) {
 
 /// `LARP_NO_MODS=1`, or a mods folder's `all-off.txt`.
 fn off() -> bool {
+    larp_modman::env_off() || mods_dirs().iter().any(|dir| larp_modman::is_all_off(dir))
+}
+
+fn mods_dirs() -> Vec<PathBuf> {
     let named = std::env::var_os("LARP_MODS_DIR").filter(|dir| !dir.is_empty()).map(Into::into);
     let program = std::env::current_exe().ok();
-    larp_modman::env_off() || super::dirs_of(named, program.as_deref().and_then(Path::parent)).iter().any(|dir| larp_modman::is_all_off(dir))
+    super::dirs_of(named, program.as_deref().and_then(Path::parent))
+}
+
+/// Its pictures for the prompts, which its installer puts beside its settings.
+const PICTURES: &str = "input_icons_truekeys.gfx";
+
+/// Says so in the log if its pictures are nowhere it may have them: for the copy in the game's folder and for one from a mods folder.
+pub(super) fn warn_without_pictures(game: &Path) {
+    let dirs = mods_dirs();
+    if pictures_missing(std::iter::once(game).chain(dirs.iter().map(|dir| &**dir))) {
+        tracing::warn!("TrueKeys: {PICTURES} is neither in {} nor in a mods folder: button prompts will be empty. Install TrueKeys again", game.display());
+    }
+}
+
+/// Without its pictures it still asks the game for them by their numbers, and every prompt of a key is empty.
+fn pictures_missing<'a>(mut dirs: impl Iterator<Item = &'a Path>) -> bool {
+    !dirs.any(|dir| dir.join(PICTURES).is_file())
 }
 
 fn load(path: &Path, base: usize, size_of_image: u32) -> Result<(), u32> {
@@ -204,6 +228,20 @@ mod tests {
         for name in ["native_input.dll", "truekeys-helper.dll", "vicehook.dll"] {
             assert!(!is_its_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn its_pictures_are_looked_for_where_it_looks() {
+        let folder = std::env::temp_dir().join(format!("tequila-truekeys-pictures-{}", std::process::id()));
+        let (game, mods) = (folder.join("game"), folder.join("mods"));
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&mods).unwrap();
+        let missing = || pictures_missing([&*game, &*mods].into_iter());
+        let before = missing();
+        std::fs::write(mods.join(PICTURES), b"GFX").unwrap();
+        let after = missing();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(before && !after);
     }
 
     /// Windows says so if it cannot be loaded, and what it was about to be told goes back.

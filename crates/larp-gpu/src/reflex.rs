@@ -649,13 +649,8 @@ fn int8_proxy() -> bool {
     // a requested proxy that failed to load must never change native pacing.
     static INT8_FG: OnceLock<bool> = OnceLock::new();
     *INT8_FG.get_or_init(|| {
-        let enabled = match std::env::var("LARP_DLSS_INT8_FG").as_deref().map(str::trim) {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty()),
-        };
         // SAFETY: a terminated module name. We only test the returned handle.
-        enabled && !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
+        crate::streamline::dlss_int8_fg() && !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
             windows::core::w!("dlssg_sm86.dll").as_ptr()
         ) }.is_null()
     })

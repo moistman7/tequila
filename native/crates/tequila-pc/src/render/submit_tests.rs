@@ -30,6 +30,44 @@ fn copied_warns_for_a_dropped_submission_and_a_returned_pair() {
 }
 
 #[test]
+fn deferred_end_dependencies_cover_both_words_and_compute_batches() {
+    let Some(mut b) = Bench::new() else { return };
+    let s = Arc::get_mut(&mut b.s).unwrap();
+    s.options.fences = true;
+    s.defer_fences = true;
+    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let last = {
+        let mut end = lock(&s.end);
+        unsafe { s.cards[LAST].queue.Wait(&gate, 1) }.unwrap();
+        end.n = s.signals_last(&mut end);
+        end.n
+    };
+    let memory = AtomicU64::new(0);
+    let address = memory.as_ptr() as u64;
+    let done = Arc::<Word>::default();
+    s.go(1, vec![Order::Write { address, value: 7 }]);
+    s.signal(1, &done, 1);
+    unsafe { s.cards[1].done.SetEventOnCompletion(1, HANDLE::default()) }.unwrap();
+    s.land();
+    let before = (memory.load(Acquire), done.now());
+    unsafe { gate.Signal(1) }.unwrap();
+    assert_eq!(before, (0, 0));
+    b.until("the end", || done.now() == 1);
+    assert_eq!(memory.load(Acquire), 7);
+    // Even an already completed end can travel with a write. No further signal is needed.
+    let s = Arc::get_mut(&mut b.s).unwrap();
+    assert_eq!(s.dependency(&lock(&s.end)), last);
+    s.defer_fences = false;
+    assert_eq!(s.dependency(&lock(&s.end)), 0);
+    s.defer_fences = true;
+    s.go(1, vec![Order::Write { address, value: 8 }]);
+    s.signal(1, &done, 2);
+    b.until("the next batch", || done.now() == 2);
+    assert_eq!(memory.load(Acquire), 8);
+    b.quiet();
+}
+
+#[test]
 fn repeated_word_wakes_keep_one_fence_wait_until_any_queue_advances() {
     let mut wait = FenceWait::default();
     let mut done = [0; CARDS];
@@ -320,6 +358,7 @@ fn a_missing_tail_needs_a_wait_before_an_independent_list() {
     let textures = Textures::new(&b.gpu.device).unwrap();
     let shape = Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 1, format: 53, samples: 1, flags: DEPTH | UNORDERED };
     let tex = Arc::new(textures.make(shape).unwrap());
+    textures.give_twins(&tex);
     let mut first = b.s.open(false).unwrap();
     let mut t = Tracker::default();
     t.state(&tex, Range::whole(&tex), true, true);

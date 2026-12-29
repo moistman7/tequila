@@ -4,6 +4,8 @@
 //! context ([`super::engine`]), compares it with what its list has, and sets what differs. The engine's bits say only which of its tables
 //! changed; everything else is read again each time, so nothing can be forgotten because a bit was missed.
 //! `LARP_PC_RECORDER_STATE_DEDUP=0` replays the list's setters for every draw and dispatch, including root arguments.
+//! `LARP_PC_RECORD_OPT=0` uses the general descriptor walk for transient tables and searches each entry's overlap copies separately.
+//! `LARP_PC_RECORDER_OPT=0` restores the general transient word walk, indirect address queries and locked padding diagnostics.
 //!
 //! **Lists.** A list of ours is one of the things a list of the engine's has its queue do (its *token*: the engine goes on taking, closing and
 //! publishing those; [`super::submit`]). Before the engine puts a wait or a write into its list, ours is ended ([`Recorder::end`]): what is
@@ -62,10 +64,41 @@ const PIECE: u64 = 64 << 10;
 const NOTHING: u64 = 1 << 20;
 /// No slot, no place, no value.
 const NONE: u32 = u32::MAX;
+const PADDED_CONSTANTS: &str = "constants that are read past their end";
+const EXAMPLES: u64 = 6;
 /// The engine's layout of what shaders write.
 const WRITTEN: u32 = 3;
 /// The pixel program of the distant windows' lights (`PS_DistantWindowEmissivesDeferred`), whose draws the card counts.
 const WINDOWS: u64 = 0xa09d_cf11_2c93_45a7;
+
+// VK #4360. Only the indirect window mask reads both the culler's arguments and its visible windows.
+fn window_fence(pixel: Option<u64>, enabled: impl FnOnce() -> bool) -> bool {
+    pixel == Some(WINDOWS) && enabled()
+}
+
+fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_WINDOW_FENCE"))
+}
+
+/// The cutter reads the counts as a compute SRV before ExecuteIndirect. The trace
+/// also reads the culled tiles. Waits::add folds this into a covering title barrier.
+const LAMP_TILES: Wait = Wait {
+    sync: [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, (D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0) as u32],
+    access: [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, (D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0) as u32],
+};
+
+fn lamp_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_LAMP_TILE_FENCE"))
+}
+
+/// The helper dispatches read title buffers outside the ordinary argument walk.
+fn track_helper_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_TRACK_HELPER_READS"))
+}
+
 /// Bytes that are written down of what a program that is looked at reads.
 const LOOKED: u64 = 4096;
 /// Entries of a table whose layout does not say how many it has.
@@ -333,6 +366,7 @@ pub(crate) struct Renderer {
     pub(crate) counts: Counts,
     pub(super) ready_written: super::hooks::Ready,
     whys: Mutex<HashMap<String, u64>>,
+    padded_constants: AtomicU64,
 }
 
 /// Makes the numbers since the start ([`Counts`], for all recorders) and those a recorder has counted since it gave its own in ([`Tally`]). A line
@@ -427,12 +461,26 @@ impl Renderer {
                 views.born(object);
             }
         }));
+        let of = Arc::downgrade(&views);
+        textures.on_rest(Box::new(move |object| {
+            if let Some(views) = of.upgrade() {
+                views.rested(object);
+            }
+        }));
         let of = Arc::downgrade(&space);
         textures.on_leaving(Box::new(move |address, len| {
             if let Some(space) = of.upgrade() {
                 space.no_longer(address, len);
             }
         }));
+        let of = Arc::downgrade(&views);
+        textures.on_twins(Box::new(move |object| {
+            if let Some(views) = of.upgrade() {
+                views.twins_turned(object);
+            }
+        }));
+        let of = Arc::downgrade(&views);
+        textures.on_outlived(Box::new(move |these| of.upgrade().map_or(0, |views| views.outlived(these))));
         let (of, all) = (Arc::downgrade(&views), lists.clone());
         textures.on_want_of_room(Box::new(move |these| {
             all.still(&mut || {
@@ -440,6 +488,13 @@ impl Renderer {
                     views.let_go_of(these);
                 }
             })
+        }));
+        let rays = Rays::new(device, space.mapper())?;
+        let of = Arc::downgrade(&views);
+        rays.on_change(Box::new(move |change| {
+            if let Some(views) = of.upgrade() {
+                views.structure_changed(change);
+            }
         }));
         let fast_lookup = super::dlss_inputs::says("LARP_PC_REC_FAST_LOOKUP");
         let inline = std::env::var("LARP_PC_REC_INLINE_RUN").or_else(|_| std::env::var("LARP_PC_RECORDER_INLINE_RUNS"));
@@ -454,7 +509,7 @@ impl Renderer {
             nothing: Mapped::new(device, NOTHING)?,
             kept: Kept::new(space.clone()),
             buffers: Arc::new(super::hooks::buffers(space.clone())),
-            rays: Rays::new(device, space.mapper())?,
+            rays,
             estimate: Estimate::default(),
             parts: Parts::new(device)?,
             shelf: Default::default(),
@@ -484,19 +539,25 @@ impl Renderer {
             counts: Counts::default(),
             ready_written: Default::default(),
             whys: Mutex::default(),
+            padded_constants: AtomicU64::new(0),
         })
     }
 
     /// The texture of an object, if something was done with it so far or is now (`written`: shaders are to write it).
     pub(crate) fn texture(&self, object: usize, written: bool) -> Option<Arc<Tex>> {
         let there = self.textures.get(object);
-        if there.is_some() || !written {
+        if !written {
             return there;
         }
-        match resources::what(object) {
-            Some(What::Texture { desc, .. }) if Shape::of(&desc).drawn() => self.textures.of(object, &desc),
-            _ => None,
-        }
+        let tex = match there {
+            Some(tex) => tex,
+            None => match resources::what(object) {
+                Some(What::Texture { desc, .. }) if Shape::of(&desc).drawn() => self.textures.of(object, &desc)?,
+                _ => return None,
+            },
+        };
+        self.textures.to_write(object, &tex);
+        Some(tex)
     }
 
     /// The texture of the API object `object` is one the card writes: what is in it is in ours, and not in the title's memory.
@@ -531,7 +592,7 @@ impl Renderer {
     #[cold]
     pub(crate) fn why_of(&self, why: &str, what: impl FnOnce() -> String) {
         // Format examples after dropping the lock. Looking up a record can itself report a warning.
-        if self.count_why(why) <= 6 {
+        if self.count_why(why) <= EXAMPLES {
             tracing::info!(what = what(), why, "PC renderer: for example");
         }
     }
@@ -612,6 +673,9 @@ impl Renderer {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
         let mut whys: Vec<(String, u64)> = self.whys.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect();
+        if let Some((_, count)) = whys.iter_mut().find(|(why, _)| why == PADDED_CONSTANTS) {
+            *count += n(&self.padded_constants).saturating_sub(EXAMPLES);
+        }
         whys.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         whys.truncate(16);
         format!(
@@ -766,6 +830,22 @@ fn names_entry(entries: &mut &[(u8, u32)], key: (u8, u32), scan: bool) -> bool {
         *entries = rest;
     }
     false
+}
+
+/// Copies follow Plan::slot_entries in order. Both consumers visit increasing entries,
+/// sometimes skipping a slot. Keep the first match even for duplicate entries.
+#[inline]
+fn copy_at(copies: &[(u32, u32)], next: &mut usize, entry: u32, scan: bool) -> Option<u32> {
+    if !scan {
+        return copies.iter().find(|c| c.0 == entry).map(|c| c.1);
+    }
+    while let Some(&(e, slot)) = copies.get(*next) {
+        if e >= entry {
+            return (e == entry).then_some(slot);
+        }
+        *next += 1;
+    }
+    None
 }
 
 /// Plans can be shared between programs and a title slot can move between tables.
@@ -1006,6 +1086,8 @@ pub(crate) struct Recorder {
     static_cbv: bool,
     dedup: bool,
     opt2: bool,
+    record_opt: bool,
+    recorder_opt: bool,
     open: Option<Open>,
     /// The engine's list that has ours run.
     token: usize,
@@ -1217,6 +1299,8 @@ impl Recorder {
             static_cbv: super::rootsig::static_cbv(),
             dedup: super::dlss_inputs::says("LARP_PC_RECORDER_STATE_DEDUP"),
             opt2: opt2(),
+            record_opt: super::dlss_inputs::says("LARP_PC_RECORD_OPT"),
+            recorder_opt: super::dlss_inputs::says("LARP_PC_RECORDER_OPT"),
             open: None,
             token: 0,
             number: 0,
@@ -1415,13 +1499,34 @@ impl Recorder {
             self.hdr_upload = None;
         }
         if std::mem::replace(&mut self.went, r.views.went()) != self.went || new_frame {
-            // Retain storage for long descriptor keys, never their frame-local slots.
-            self.spare_keys.extend(self.copies.drain().map(|(key, _)| key));
-            self.short_copies.clear();
+            self.forget_copies();
         }
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
         self.tracker.open_list(!self.compute_queue && lean());
         true
+    }
+
+    fn forget_copies(&mut self) {
+        // Retain storage for long descriptor keys, never their frame-local slots.
+        self.spare_keys.extend(self.copies.drain().map(|(key, _)| key));
+        self.short_copies.clear();
+    }
+
+    /// Something went from under the views, or came, in the middle of the list ([`Views::twins_turned`]): what was copied of them for it, and what the
+    /// list has set by them, is made anew for what comes.
+    #[cold]
+    fn views_turned(&mut self) {
+        self.went = self.r.views.went();
+        self.forget_copies();
+        self.runs.clear();
+        self.checked = None;
+        self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
+        // Forgetting an address does not end a static CBV's execution interval.
+        self.release_for_write(None);
+        // (Whoever is recording has said which pipe it is by now: that stays.)
+        let active = self.active;
+        self.reset_list_state();
+        self.active = active;
     }
 
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for. Every texture is at home behind it.
@@ -1548,7 +1653,7 @@ impl Recorder {
     pub(crate) unsafe fn aside(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         // (Which of them it writes nobody says.)
         // SAFETY: the caller's.
-        unsafe { self.aside_with(textures, None, f) }
+        unsafe { self.aside_with(textures, None, &[], f) }
     }
 
     /// The same for work that reads some and writes others, and nothing else that anybody but the recording of a frame's own lists is at: the end of the
@@ -1559,11 +1664,18 @@ impl Recorder {
     #[track_caller]
     pub(super) unsafe fn aside_at(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         // SAFETY: the caller's.
-        unsafe { self.aside_with(&[reads, writes].concat(), Some((reads, writes)), f) }
+        unsafe { self.aside_reading(reads, writes, &[], f) }
+    }
+
+    /// As `aside_at`, with (GPU address, length) pairs for root SRVs read by this list.
+    #[track_caller]
+    pub(super) unsafe fn aside_reading(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], buffers: &[(u64, u64)], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.aside_with(&[reads, writes].concat(), Some((reads, writes)), buffers, f) }
     }
 
     #[track_caller]
-    unsafe fn aside_with(&mut self, textures: &[Arc<Tex>], says: Option<(&[Arc<Tex>], &[Arc<Tex>])>, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+    unsafe fn aside_with(&mut self, textures: &[Arc<Tex>], says: Option<(&[Arc<Tex>], &[Arc<Tex>])>, buffers: &[(u64, u64)], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         self.end();
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
@@ -1584,6 +1696,11 @@ impl Recorder {
             let (reads, writes) = says.unwrap_or((textures, textures));
             reads.iter().for_each(|t| touch.reads(t.id, By::Ours));
             touch.writes.extend(writes.iter().map(|t| t.id));
+            if !buffers.is_empty() && track_helper_reads() {
+                for &(va, len) in buffers {
+                    touch.bytes(va, len, false);
+                }
+            }
         }
         self.release_for_write(None);
         let Some(list) = commands(&self.open, None) else { return false };
@@ -1861,10 +1978,20 @@ impl Recorder {
         if self.compute_queue || !waits::exact() { self.tracker.memory() } else { self.tracker.wait(w) }
     }
 
+    /// [`Renderer::texture`], for a barrier. What shaders write in place of a depth texture may be made just now, by us or by somebody else, and the
+    /// list may have copies of views from before that.
+    fn texture_for(&mut self, object: usize, written: bool) -> Option<Arc<Tex>> {
+        let tex = self.r.texture(object, written)?;
+        if written && tex.has_beside() && self.open.is_some() && self.went != self.r.views.went() {
+            self.views_turned();
+        }
+        Some(tex)
+    }
+
     /// One texture barrier of the engine's: its layouts before and after, the texture, the part.
     pub(crate) fn texture_barrier(&mut self, layouts: [u32; 2], object: usize, sub: [u32; 6]) {
         let after = layouts[1];
-        if let Some(tex) = self.r.texture(object, after == WRITTEN) {
+        if let Some(tex) = self.texture_for(object, after == WRITTEN) {
             // (Targets become ones when they are bound.)
             let target = matches!(after, 2 | 4);
             // Between halves of a split, enter keeps the pending changes instead of rebuilding them.
@@ -1875,7 +2002,7 @@ impl Recorder {
 
     /// The engine wants a texture in a state for the first time in its segment (`written`: shaders write it).
     pub(crate) fn first_use(&mut self, object: usize, range: [u16; 3], written: bool) {
-        if let Some(tex) = self.r.texture(object, written) {
+        if let Some(tex) = self.texture_for(object, written) {
             self.tracker.state(&tex, Range::of_engine(range, &tex), written, self.open.is_some() || self.tracker.carried());
         }
     }
@@ -1979,7 +2106,7 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if matches!(work, Work::Indirect { .. }) && self.hashes()[2] == Some(WINDOWS) {
+            if matches!(work, Work::Indirect { .. }) && window_fence(self.hashes()[2], window_fence_enabled) {
                 self.wait(Wait::WINDOWS);
             }
             let Some(cmd) = commands(&self.open, list) else { return };
@@ -2060,6 +2187,33 @@ impl Recorder {
             let i = pipe.roots(self.ctx)?.table_at(slot)?;
             let record = self.cell(usize::from(pipe != Pipe::Graphics), i, entry).record;
             (record != 0).then_some(record)
+        }
+    }
+
+    /// The record and already resolved heap slot, including a borrowed ready-table view.
+    /// Unlike record_at, distinguish an empty entry from a missing table or an out-of-range index.
+    ///
+    /// # Safety
+    /// As [`Self::says`].
+    pub(super) unsafe fn bound_entry(&mut self, pipe: Pipe, slot: u8, entry: u32) -> Option<(u64, u32)> {
+        // SAFETY: the caller's, for the current layout and its cells.
+        unsafe {
+            let roots = pipe.roots(self.ctx)?;
+            let i = roots.table_at(slot)?;
+            let n = usize::from(pipe != Pipe::Graphics);
+            let table = &self.tables[n][i];
+            let layout = roots.layout(i)?;
+            let size = layout.size();
+            if table.layout != layout.address() || (size != 0 && entry >= size) {
+                return None;
+            }
+            if table.ready != 0 {
+                table.place(entry)?;
+            } else {
+                table.cells.get(entry as usize)?;
+            }
+            let cell = self.cell(n, i, entry);
+            Some((cell.record, cell.slot))
         }
     }
 
@@ -2173,7 +2327,13 @@ impl Recorder {
             if clock::running().is_some() || crash::on() {
                 self.mark_dispatch(object);
             }
-            let mut parts = parts::of(&made.plan, self.hashes()[0], indirect.is_none().then_some(groups[0]));
+            let hash = self.hashes()[0];
+            if indirect.is_some() && hash.is_some_and(raw_shadows::lamp_trace) && lamp_fence_enabled() {
+                // Both stages are legal on a compute queue. Queue this before either
+                // emit_said below, including when no cutting is needed.
+                self.tracker.wait(LAMP_TILES);
+            }
+            let mut parts = parts::of(&made.plan, hash, indirect.is_none().then_some(groups[0]));
             let (mut cut, mut pairs) = (None, 0);
             if (parts > 1 || made.paired)
                 && let Some(address) = indirect
@@ -2308,7 +2468,7 @@ impl Recorder {
         for &entry in entries {
             // SAFETY: the caller's.
             let Some(Says::Unordered { resource, desc }) = (unsafe { self.says(pipe, 1, entry) }) else { continue };
-            let Some(tex) = self.r.textures.get(resource.object).filter(|t| t.twins[0].is_some()) else { continue };
+            let Some(tex) = self.r.textures.get(resource.object).filter(|t| t.has_beside()) else { continue };
             let Some((_, part)) = tex.view(desc.as_ref(), true) else { continue };
             let all = counted && texels != 0 && [tex.title.width as u32, tex.title.height].iter().zip(groups).all(|(&size, n)| u64::from(n) * u64::from(texels) >= u64::from(size));
             // Unknown coverage is conservative if a future plan names more.
@@ -2358,9 +2518,21 @@ impl Recorder {
         let r = self.shared();
         let address = r.space.title_address(address);
         self.reach("arguments of the card's", address, 12);
-        let (buffer, at) = r.space.place(address)?;
-        // SAFETY: a live buffer; the caller's list.
-        let cut = unsafe { r.parts.cut(commands(&self.open, list)?, buffer.GetGPUVirtualAddress() + at, pairs) };
+        let from = if self.recorder_opt {
+            // The window and shown allocation both retain the resource's VA.
+            r.space.buffer_place(address)?.3
+        } else {
+            let (buffer, at) = r.space.place(address)?;
+            // SAFETY: a live buffer; the caller's list.
+            unsafe { buffer.GetGPUVirtualAddress() + at }
+        };
+        // Split lamp shadow and reflection dispatches bypass indirect(). The cutter reads
+        // the original uint3, even though ExecuteIndirect reads only our private copy.
+        if let Some(touch) = self.touch() && track_helper_reads() {
+            touch.bytes(from, 12, false);
+        }
+        // SAFETY: the caller's list and the same live argument buffer.
+        let cut = unsafe { r.parts.cut(commands(&self.open, list)?, from, pairs) };
         self.tracker.cut_arguments();
         self.state = 0;
         self.sets[1].anew(0);
@@ -2372,12 +2544,17 @@ impl Recorder {
         let r = self.shared();
         let address = r.space.title_address(address);
         self.reach("arguments of the card's", address, 20);
-        let Some((buffer, at)) = r.space.place(address) else {
+        let place = if self.recorder_opt && self.has_touch() {
+            r.space.buffer_place(address).map(|(buffer, at, _, va)| (buffer, at, Some(va)))
+        } else {
+            r.space.place(address).map(|(buffer, at)| (buffer, at, None))
+        };
+        let Some((buffer, at, va)) = place else {
             r.why("arguments of the card's outside the space");
             return false;
         };
         if let Some(touch) = self.touch() {
-            touch.bytes(r.space.va(address), 20, false);
+            touch.bytes(va.unwrap_or_else(|| r.space.va(address)), 20, false);
         }
         let Some(cmd) = commands(&self.open, list) else { return false };
         // SAFETY: a live buffer, a signature of ours; the caller's list.
@@ -3078,7 +3255,10 @@ impl Recorder {
         }
         (t.dirty, t.layout, t.ready) = (false, layout.address(), ready);
         t.words.clear();
-        t.cells.clear();
+        let reuse = self.recorder_opt && ready == 0;
+        if !reuse {
+            t.cells.clear();
+        }
         if ready != 0 {
             // SAFETY: variables of the engine's.
             let (first, delta) = unsafe { (get::<u64>(r.engine.views), get::<u64>(r.engine.views_delta)) };
@@ -3099,12 +3279,19 @@ impl Recorder {
             if ready != 0 {
                 return;
             }
+            if reuse {
+                // Only record is live until transient_cell replaces the entire
+                // cell. A hole must resolve to EMPTY even after a layout change.
+                for c in &mut t.cells {
+                    c.record = 0;
+                    c.known = false;
+                }
+            }
             let (counts, mut lines) = layout.lines();
             for (kind, count) in counts.into_iter().enumerate() {
                 for line in lines.by_ref().take(count) {
                     let record = r.engine.record(self.ctx, pipe, kind, line);
                     if let Some(c) = t.cells.get_mut(line.entry as usize) {
-                        // resize already initialized every other field, including holes.
                         c.record = record;
                         c.known = false;
                     }
@@ -3136,7 +3323,13 @@ impl Recorder {
             let (va, size) = self.r.views.bytes(slot);
             return Cell { record, slot, va, size, ..EMPTY };
         }
-        let Some(&c) = t.cells.get(entry as usize) else { return EMPTY };
+        // SAFETY: the caller's transient table.
+        unsafe { self.transient_cell(n, i, entry) }
+    }
+
+    #[inline]
+    unsafe fn transient_cell(&mut self, n: usize, i: usize, entry: u32) -> Cell {
+        let Some(&c) = self.tables[n][i].cells.get(entry as usize) else { return EMPTY };
         if c.known {
             return c;
         }
@@ -3146,6 +3339,7 @@ impl Recorder {
         c
     }
 
+    #[inline]
     unsafe fn look_up(&mut self, record: u64) -> Cell {
         if record == 0 {
             return EMPTY;
@@ -3156,6 +3350,12 @@ impl Recorder {
             let (va, size) = r.views.bytes(slot);
             return Cell { record, slot, va, size, ..EMPTY };
         }
+        // SAFETY: the caller's record, outside the persistent heap.
+        unsafe { self.look_up_bytes(record) }
+    }
+
+    unsafe fn look_up_bytes(&mut self, record: u64) -> Cell {
+        let r = self.shared();
         // Darner d0f9160 (GPL-3.0-or-later). Use one snapshot of the 32-byte record for
         // both decisions. Native's raw decoder also handles translated buffer addresses.
         // SAFETY: the caller's record, as for constants_at and raw_bytes.
@@ -3207,11 +3407,18 @@ impl Recorder {
         if self.r.views.optimize() && t.run != NONE {
             return t.place(entry).map_or(NULL, |place| self.r.views.of(place));
         }
-        // SAFETY: the caller's.
-        let c = unsafe { self.cell(n, i, entry) };
+        // SAFETY: the caller's. Inline the transient lookup after testing run.
+        let c = unsafe {
+            if self.recorder_opt && t.run == NONE { self.transient_cell(n, i, entry) } else { self.cell(n, i, entry) }
+        };
         if c.slot != NONE {
             return c.slot;
         }
+        // SAFETY: the caller's resolved cell has no slot yet.
+        unsafe { self.make_slot(n, i, entry, c) }
+    }
+
+    unsafe fn make_slot(&mut self, n: usize, i: usize, entry: u32, c: Cell) -> u32 {
         // SAFETY: the engine's record of this draw.
         let slot = unsafe {
             match if c.record != 0 && c.va != 0 { Views::constants_at(c.record) } else { None } {
@@ -3357,7 +3564,11 @@ impl Recorder {
             to.add(size as usize).write_bytes(0, (all - size) as usize);
             self.tally.beside += 1;
             self.tally.beside_bytes += u64::from(all);
-            self.r.why_of("constants that are read past their end", || format!("{size} bytes at {address:#x}, read up to {end}"));
+            // Keep the warning and first six examples. Subsequent successful
+            // extensions need only a counter, folded into the report in line().
+            if !self.recorder_opt || self.r.padded_constants.fetch_add(1, Relaxed) < EXAMPLES {
+                self.r.why_of(PADDED_CONSTANTS, || format!("{size} bytes at {address:#x}, read up to {end}"));
+            }
             let va = self.r.views.tables.va + at;
             self.longer.insert((address, size, all), va);
             va
@@ -3422,12 +3633,14 @@ impl Recorder {
         }
         let program = touch.program;
         let r = self.shared();
-        let notes = |touch: &mut Touch, entry: u32, slot: u32| {
+        let scan = self.record_opt;
+        let mut next = 0;
+        let mut notes = |touch: &mut Touch, entry: u32, slot: u32| {
             let [number, half] = numbers.map(|all| all.binary_search_by_key(&entry, |a| a.1).is_ok());
             let named = number || half;
             let by = if half { By::Half(program) } else { By::Word(program) };
             match r.views.texture_in(slot) {
-                _ if copies.iter().any(|c| c.0 == entry) => {}
+                _ if copy_at(copies, &mut next, entry, scan).is_some() => {}
                 0 => {
                     let (va, len, unordered) = r.views.bytes_in(slot);
                     touch.bytes(va, len, unordered && named);
@@ -3458,6 +3671,20 @@ impl Recorder {
             }
             notes(touch, e, slot);
         }
+    }
+
+    /// Resolving entries may itself allocate from room(). Reserve the upload
+    /// only once all words have been resolved, in entry order.
+    #[inline]
+    unsafe fn upload_words(&mut self, n: usize, i: usize, packed: bool, whose: Option<usize>, words: &[u32]) -> u64 {
+        let (at, to) = self.room(words.len().max(1) as u64 * 4, 16);
+        // SAFETY: one table fits in a piece, and the words are in local scratch.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        self.tally.table_words += words.len() as u64;
+        if let Some(whose) = whose {
+            self.tables[n][i].words.push((packed, whose, at));
+        }
+        at
     }
 
     /// Where the words of table `i` lie in the tables' buffer, for a program that wants them so.
@@ -3521,6 +3748,27 @@ impl Recorder {
         if reusable && let Some(&(.., at)) = self.tables[n][i].words.iter().find(|w| w.0 == packed && w.1 == whose) {
             return at;
         }
+        // Small transient tables with no overrides can keep their words on
+        // the stack and leave the copy/half/number searches out of this loop.
+        if self.recorder_opt && self.record_opt && run == NONE && !special && reusable
+            && self.tables[n][i].cells.len() <= 16
+        {
+            let mut words = [0; 16];
+            let count = self.tables[n][i].cells.len();
+            // SAFETY: the caller's transient cells and the upload reserved below.
+            unsafe {
+                for (e, word) in words[..count].iter_mut().enumerate() {
+                    let c = self.transient_cell(n, i, e as u32);
+                    *word = if c.short != 0 {
+                        c.short
+                    } else {
+                        let slot = if c.slot != NONE { c.slot } else { self.make_slot(n, i, e as u32, c) };
+                        r.views.word(slot, packed)
+                    };
+                }
+                return self.upload_words(n, i, packed, Some(whose), &words[..count]);
+            }
+        }
         // SAFETY: the caller's.
         unsafe {
             let last = numbers.last().into_iter().chain(halves.last()).map(|e| e.1 + 1).max().unwrap_or(0);
@@ -3543,14 +3791,23 @@ impl Recorder {
             // Ordinary entries of a ready table need just the current
             // lender's word. Avoid building a Cell and resolving it twice.
             let direct = run != NONE && r.views.optimize2();
+            // A transient cell keeps its resolved slot until the table is rebuilt.
+            // Ready tables can change in place, so keep every original lookup there.
+            let transient = self.record_opt && run == NONE;
+            let mut next = 0;
             for e in 0..count {
-                let cell = if direct { None } else { Some(self.cell(n, i, e)) };
-                let word = if let Some(&(_, to)) = self.word_copies.iter().find(|c| c.0 == e) {
+                let cell = if transient { Some(self.transient_cell(n, i, e)) } else if direct { None } else { Some(self.cell(n, i, e)) };
+                let slot = |rec: &mut Self| match cell {
+                    Some(c) if transient && c.slot != NONE => c.slot,
+                    Some(c) if transient => rec.make_slot(n, i, e, c),
+                    _ => rec.slot_of(n, i, e),
+                };
+                let word = if let Some(to) = copy_at(&self.word_copies, &mut next, e, self.record_opt) {
                     r.views.slot_word(to, packed)
                 } else if names_entry(&mut halves, (title_slot, e), r.word_scan) {
                     let record = cell.map_or_else(|| self.slot_record(n, i, e), |c| c.record);
                     let twin = self.ring_slots(1);
-                    if record != 0 && r.views.twin(twin, record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(self.slot_of(n, i, e), packed) }
+                    if record != 0 && r.views.twin(twin, record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(slot(self), packed) }
                 } else if names_entry(&mut numbers, (title_slot, e), r.word_scan) {
                     let c = cell.unwrap_or_else(|| self.cell(n, i, e));
                     let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
@@ -3559,25 +3816,19 @@ impl Recorder {
                         r.views.copied(slot, va, size);
                         slot
                     } else {
-                        r.views.slot_word(self.slot_of(n, i, e), packed)
+                        r.views.slot_word(slot(self), packed)
                     }
                 } else if let Some(c) = cell && c.short != 0 {
                     c.short
                 } else {
-                    let slot = self.slot_of(n, i, e);
-                    r.views.word(slot, packed)
+                    r.views.word(slot(self), packed)
                 };
                 words.push(word);
             }
-            let (at, to) = self.room(u64::from(count.max(1)) * 4, 16);
-            std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
+            let at = self.upload_words(n, i, packed, reusable.then_some(whose), &words);
             if r.word_scratch {
                 words.clear();
                 self.word_scratch = words;
-            }
-            self.tally.table_words += u64::from(count);
-            if reusable {
-                self.tables[n][i].words.push((packed, whose, at));
             }
             at
         }

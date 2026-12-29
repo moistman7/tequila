@@ -71,6 +71,15 @@ fn mode() -> Mode {
     [Mode::Off, Mode::Driver, Mode::Files, Mode::Whole][usize::from(MODE.load(Relaxed)).min(3)]
 }
 
+/// Whether working-set trimming is enabled (`ram_trim != off`).
+pub(crate) fn enabled() -> bool {
+    mode() != Mode::Off
+}
+
+fn may_trim_drivers(world: bool, mode: Mode) -> bool {
+    !world && mode != Mode::Off
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Why {
     /// The PC has little memory left.
@@ -195,6 +204,27 @@ fn files(all: bool) -> Vec<Stretch> {
     list
 }
 
+/// Takes all of the driver's files with programs out of this process' memory, at once. Nothing is lost: Windows keeps the pages for as long as nobody
+/// else wants the room, and they are read again where the driver looks. How many bytes of them are open. (Only while no pipeline is being made: the driver
+/// holds a lock while it reads.)
+pub(crate) fn the_drivers() -> u64 {
+    if !may_trim_drivers(crate::render::frames::world_drawn(), mode()) {
+        return 0;
+    }
+    const PIECE: usize = 64 << 20;
+    let mut open = 0;
+    for s in files(false).iter().filter(|s| s.driver) {
+        for at in (s.at..s.at + s.bytes).step_by(PIECE) {
+            // SAFETY: of pages that are not held this takes them out of the working set, and says that they were not held. If they are gone by now it only
+            // fails.
+            unsafe { VirtualUnlock(at as *const _, PIECE.min(s.at + s.bytes - at)) };
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        open += s.bytes as u64;
+    }
+    open
+}
+
 /// The PC's memory and what is free of it.
 fn memory() -> Option<(u64, u64)> {
     // SAFETY: a question with a structure that says how large it is.
@@ -295,6 +325,17 @@ mod tests {
         assert_eq!(runs([1, 1, 0, 1 | 1 << 22, 1, 1 | 1 << 23, 1, 1].into_iter()), [(0, 2), (4, 1), (6, 2)]);
         assert!(of_the_driver(r"\Device\HarddiskVolume3\Users\a\AppData\Local\NVIDIA\DXCache\12ab.nvph") && !of_the_driver(r"\Device\HarddiskVolume3\a\render.pack"));
         assert_eq!(["driver-cache", "soft", "whole", "off", "what"].map(Mode::named), [Some(Mode::Driver), Some(Mode::Files), Some(Mode::Whole), Some(Mode::Off), None]);
+    }
+
+    #[test]
+    fn driver_cache_trim_skips_in_world_and_when_off() {
+        assert!(!may_trim_drivers(false, Mode::Off));
+        assert!(!may_trim_drivers(true, Mode::Driver));
+        assert!(!may_trim_drivers(true, Mode::Files));
+        assert!(!may_trim_drivers(true, Mode::Whole));
+        assert!(may_trim_drivers(false, Mode::Driver));
+        assert!(may_trim_drivers(false, Mode::Files));
+        assert!(may_trim_drivers(false, Mode::Whole));
     }
 
     #[test]

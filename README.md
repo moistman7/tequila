@@ -2,7 +2,7 @@
 
 **[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
-**Tequila v0.8.0** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
+**Tequila v0.8.2** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
 
 > **GPU support: NVIDIA RTX recommended.** AMD Radeon and Intel Arc are supported since v0.8 as **early support**: it does not work on every card yet.
 
@@ -15,6 +15,15 @@
 - **Support development:** [Buy Me a Coffee](https://buymeacoffee.com/recompdev)
 
 ---
+
+## What's New in v0.8.2
+
+- **Mod Manager V2 & one-click VISE 1.2.0:** package-based installs, updates, undo/rollback, collections, paginated mod sources, Liquid Glass UI alignment, and an off-by-default SHA-256-verified VISE 1.2.0 switch under **Mods → Installed**.
+- **Debug tab & launcher upgrades:** searchable list of ~1,689 `LARP_*`/`TEQUILA_*` variables, Ray Tracing toggle, Total FPS Cap, configurable performance overlay hotkey, Clear Shader Cache, VIrage v1.0.0 headless benchmark runtime, and complete Simplified Chinese and Vietnamese translations.
+- **XeSS / XeMFG & DLSS 5 Force On:** opt-in XeSS frame generation (XeMFG and DLSS INT8), `Off / On / Force on` for DLSS 5 neural rendering, and improved 3x/4x frame generation pacing on RTX 20 and 30 cards.
+- **Visual & GPU fixes:** RTX 50 dark sky/cloud/fog blocks fixed, AMD RDNA 2 daytime and nighttime shadow fixes, Path Tracing accuracy and stability updates, Full-detail reflections, water Ray Reconstruction guides, 16× anisotropic filtering, milder night lens-flare floor, smoother 10 m tree LOD crossfade, and car-bumper shadow trail fix.
+- **Faster Startup, CPU & VRAM stability:** Faster Startup in Native (by Zlizz3R, MIT), hybrid Intel E-core fixes, stale driver-cache self-healing, preserved `D3DSCache` when truncated, severe-fragmentation file-texture heap compaction, opt-in idle 4K interface target release, and broad GPU/RT/PT/CPU/streaming optimizations.
+- **New controller prompts & haptics:** redrawn PlayStation and keyboard/mouse button prompts (Kole & AeroWeak), opt-in DualSense USB haptics/touchpad map/background pads, and Xbox impulse trigger controls.
 
 ## What's New in v0.8
 
@@ -70,7 +79,7 @@ Hotfix, no shader rebuild: your shader cache is kept.
 
 - **Smoother:** fewer frame hitches (deferred list translation off by default), distant building lights and road textures stream in on time, and the driver shader cache is trimmed while RAM is tight.
 - **Cleaner launcher:** new launcher and in-game overlay design, Unbounded display type, no outlines, new F9 frame-time graph, new background art. F10 now works with the mouse.
-- **Launcher in 14 languages:** pick one in Appearance → Language, or leave it on Auto.
+- **Launcher in 15 languages:** pick one in Appearance → Language, or leave it on Auto.
 - **Share settings:** export your graphics and launch options to a file and import a friend's; PS5 Pro preset beside Series S / X.
 - **Visual fixes:** black squares in the sky and with DLSS below Native, flickering textures on RTX 50, moving light on foliage at night, weather stuck on one cycle.
 - **Stability & frame generation:** gym crash/hang fixed, scope/binocular FPS drop fixed, XeSS Frame Generation with proper pacing, DLSS 5 no longer paused by the phone, overlay windows no longer taken for the game window.

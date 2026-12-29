@@ -36,6 +36,7 @@ pub(in crate::render) unsafe fn register(base: usize) -> Result<(), String> {
         tracing::warn!(why, "Native PT unavailable");
         return Ok(());
     }
+    frontdoor::hooks_tried();
     if flags_instruction(base) != Some([0xb9, 0x46, 0, 0x55, 0]) {
         tracing::warn!("Native PT unavailable on this title image");
         return Ok(());

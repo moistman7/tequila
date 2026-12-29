@@ -74,14 +74,20 @@ void main(uint3 id : SV_DispatchThreadID) {
             PtTally(TALLY_TEMPORAL_REUSED);
             uint seed = pt_hash(at ^ pt_hash(pt_serial ^ 0x2f1c6d35u));
             uint count = min(peer.count, PT_GI_COUNT_LIMIT - 1u);
-            bool disturbed = old.weight > 0.0 && InDisturbedLight(old);
-            if (disturbed || peer.age >= PT_GI_OLD) count = min(count, PT_GI_UNSURE_LIMIT);
+            // Rechecking visibility only tests the path to the bounce, not
+            // whether the previous beam still illuminates it. Give changed
+            // cells at most one frame of history, including a newly lit hit.
+            bool disturbed = (old.weight > 0.0 && InDisturbedLight(old))
+                          || (fresh.weight > 0.0 && InDisturbedLight(fresh));
+            if (disturbed) count = peer.age == 0u ? 1u : 0u;
+            else if (peer.age >= PT_GI_OLD) count = min(count, PT_GI_UNSURE_LIMIT);
 
             float jacobian = PtShift(peer, r, old);
             if (old.weight > 0.0 && !(jacobian > 0.0)) PtTally(TALLY_JACOBIAN_REJECT);
             float old_target = old.weight > 0.0 && jacobian > 0.0 ? pt_luma(PtSampleLight(r, old)) : 0.0;
-            if (disturbed && old_target > 0.0 && !PtSampleVisible(r, old)) {
+            if (disturbed && count > 0u && old_target > 0.0 && !PtSampleVisible(r, old)) {
                 old_target = 0.0;
+                count = 0u;
                 PtTally(TALLY_TEMPORAL_OCCLUDED);
             }
             float fresh_target = pt_luma(PtSampleLight(r, fresh));

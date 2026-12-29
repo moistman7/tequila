@@ -9,6 +9,7 @@ pub mod config;
 pub mod large_pages;
 pub mod logging;
 pub mod pad;
+pub mod pgo;
 pub mod phase;
 pub mod policy;
 pub mod ram_hooks;

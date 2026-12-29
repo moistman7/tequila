@@ -310,7 +310,7 @@ impl Model {
                     0
                 };
         }
-        if nvidia && enabled && s.neural_rendering == "on" && !cfg!(target_os = "linux") {
+        if nvidia && enabled && matches!(s.neural_rendering.as_str(), "on" | crate::settings::NR_FORCE) && !cfg!(target_os = "linux") {
             let nr = match s.neural_rendering_scale.as_str() {
                 "25%" => 0.25,
                 "50%" => 0.5,
@@ -444,5 +444,27 @@ mod tests {
         assert_eq!(cost, m.costs(&fsr, 8192, adapter(false)).fg);
         assert_eq!(cost, m.fg[0] + m.alternate_generator);
         assert_eq!(m.costs(&settings, 8192, adapter(true)).fg, m.fg[2]);
+    }
+
+    #[test]
+    fn forced_neural_rendering_has_the_same_vram_cost_as_on() {
+        let on = Settings {
+            upscaler: "dlss".into(),
+            resolution: "2560x1440".into(),
+            neural_rendering: "on".into(),
+            ..Settings::default()
+        };
+        let forced = Settings {
+            neural_rendering: crate::settings::NR_FORCE.into(),
+            ..on.clone()
+        };
+        let off = Settings {
+            neural_rendering: "off".into(),
+            ..on.clone()
+        };
+        let m = model();
+        assert_eq!(m.costs(&off, 12288, adapter(true)).neural, 0);
+        assert!(m.costs(&on, 12288, adapter(true)).neural > 0);
+        assert_eq!(m.costs(&forced, 12288, adapter(true)).neural, m.costs(&on, 12288, adapter(true)).neural);
     }
 }

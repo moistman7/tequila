@@ -252,6 +252,9 @@ fn set(exactly: Option<u32>) -> Result<(u32, u32), Refused> {
         if let Err(Refused(why, _)) = good(close(all), "NvAPI_DRS_DestroySession") {
             tracing::warn!("PC renderer: could not close NVIDIA profile session: {why}");
         }
+        if exactly.is_none() {
+            super::startup_profiles::begin(driver.0);
+        }
         done
     }
 }

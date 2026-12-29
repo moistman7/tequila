@@ -25,6 +25,8 @@ mod parts;
 mod prepare;
 #[cfg(feature = "native-pack")]
 mod programs;
+#[cfg(feature = "native-pack")]
+mod modpacks;
 mod rr;
 mod saves;
 mod window;
@@ -457,6 +459,44 @@ struct Native<'a> {
     options: card::Options,
 }
 
+// The standalone FasterMP host looks for the original game file in the
+// command line or LARP_GAME_EXE. Native's own exe is a different file.
+// Follow the loader's first-copy-wins order, including its working directory.
+fn configure_fastermp(
+    child: &mut Command,
+    game: &Path,
+    root: &Path,
+    native: &Path,
+    log: &Path,
+    named: Option<PathBuf>,
+    disabled: bool,
+) -> std::io::Result<()> {
+    child.env_remove("TEQUILA_FMP_PAIR");
+    if disabled {
+        return Ok(());
+    }
+    let extra = named.filter(|p| !p.as_os_str().is_empty()).map(|p| native.join(p));
+    let dirs: Vec<_> = extra.into_iter().chain([root.join("mods"), native.join("mods")]).collect();
+    if dirs.iter().any(|d| larp_modman::is_all_off(d)) {
+        return Ok(());
+    }
+    let first = |file: &str| dirs.iter().find(|dir| dir.join(file).is_file());
+    match (first("sixm_host.dll"), first("sixm.dll")) {
+        (None, None) => {}
+        (Some(host), Some(client)) if host == client => {
+            let folder = std::path::absolute(host)?;
+            child.env("LARP_GAME_EXE", std::path::absolute(game)?)
+                .env("LARP_MODS", &folder)
+                .env("TEQUILA_FMP_PAIR", &folder)
+                .env("SIXM_CLIENT_DLL", folder.join("sixm.dll"))
+                .env("SIXM_HOST_LOG", std::path::absolute(log)?.with_file_name("sixm-host.log"));
+            println!("native         FasterMP: passing original game path and mods folder to Native");
+        }
+        _ => println!("native         FasterMP: put sixm_host.dll and sixm.dll together in one active mods folder; check for older copies"),
+    }
+    Ok(())
+}
+
 impl Native<'_> {
     fn go(&self, standalone: bool) -> Result<Start> {
         let (game, folder, config) = (self.run.game, self.folder, self.config);
@@ -543,18 +583,27 @@ impl Native<'_> {
                 }
             }
         }
+        #[cfg(feature = "native-pack")]
+        let overlays=modpacks::prepare(self.beside,folder,preflight::kind(&job.card));
+        #[cfg(not(feature = "native-pack"))]
+        let overlays=String::new();
         if standalone {
             println!("native         shader preparation finished");
             return Ok(Start::Over(0));
         }
-        self.play(&program, &job, later, luid)
+        self.play(&program, &job, later, luid, &overlays)
     }
 
     /// The game's Windows program, from the player's copy of the game.
     fn make_program(&self, program: &Path) -> Result<()> {
         use std::os::windows::process::CommandExt;
+        let name = program_name(program, env!("TEQUILA_BUILD_ID"));
         let mut maker = Command::new(self.folder.join(parts::MAKER));
-        maker.arg("pc-program").args([self.run.game, program]).arg(env!("TEQUILA_BUILD_ID"));
+        configure_fastermp(
+            &mut maker, self.run.game, self.beside, self.folder, &self.logs.log,
+            std::env::var_os("LARP_MODS_DIR").map(PathBuf::from), larp_modman::env_off(),
+        )?;
+        maker.arg("pc-program").args([self.run.game, program]).arg(&name);
         let made = maker.stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW).output().context("making the game's Windows program")?;
         if !made.status.success() {
             bail!("the game's Windows program was not made: {} {}", made.status, String::from_utf8_lossy(&made.stderr).trim());
@@ -596,9 +645,14 @@ impl Native<'_> {
         }
     }
 
-    fn play(&self, program: &Path, job: &prepare::Job, later: Option<bool>, luid: u64) -> Result<Start> {
+    fn play(&self, program: &Path, job: &prepare::Job, later: Option<bool>, luid: u64, overlays: &str) -> Result<Start> {
         let mut run = Command::new(program);
         self.around(&mut run, luid);
+        run.env("TEQUILA_MOD_OVERLAYS",overlays);
+        configure_fastermp(
+            &mut run, self.run.game, self.beside, self.folder, &self.logs.log,
+            std::env::var_os("LARP_MODS_DIR").map(PathBuf::from), larp_modman::env_off(),
+        )?;
         // (What it was started by is settled. Left there, its menu could not choose another one for the next start.)
         run.args(self.run.arguments).env_remove(ENGINE);
         if later.is_some() && std::env::var_os("LARP_PC_RENDER_PREPARE").is_none() {
@@ -860,6 +914,81 @@ fn classic_arguments(own: Vec<OsString>, game: PathBuf) -> Vec<OsString> {
     [program, "run".into(), game.into(), "--execute".into(), "--".into()].into_iter().chain(own).collect()
 }
 
+/// Reads an existing `.pcdata` `Kept::name` string from `program` if it is readable and carries a valid
+/// `<build_id> <16-hex>` stamp. Missing, quarantined, or legacy unstamped programs return `None` so a fresh
+/// per-install stamp is generated rather than sharing one global PE hash across every user.
+fn read_stamped_program_name(program: &Path, build_id: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(program).ok()?;
+    let read_at = |file: &mut std::fs::File, at: u64, buf: &mut [u8]| -> std::io::Result<()> {
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(buf)
+    };
+    let mut dos = [0u8; 0x40];
+    read_at(&mut file, 0, &mut dos).ok()?;
+    let pe = u64::from(u32::from_le_bytes(dos[0x3c..].try_into().ok()?));
+    if !dos.starts_with(b"MZ") || pe < 0x40 {
+        return None;
+    }
+    let mut coff = [0u8; 24];
+    read_at(&mut file, pe, &mut coff).ok()?;
+    if !coff.starts_with(b"PE\0\0") {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes([coff[6], coff[7]])).min(96);
+    let opt_size = u64::from(u16::from_le_bytes([coff[20], coff[21]]));
+    let mut sections = vec![0u8; count * 40];
+    read_at(&mut file, pe + 24 + opt_size, &mut sections).ok()?;
+    let pcdata = sections.chunks_exact(40).find(|s| s.starts_with(b".pcdata\0"))?;
+    let pcdata_rva = u32::from_le_bytes(pcdata[12..16].try_into().ok()?);
+    let pcdata_raw_size = u32::from_le_bytes(pcdata[16..20].try_into().ok()?);
+    let pcdata_raw_offset = u32::from_le_bytes(pcdata[20..24].try_into().ok()?);
+
+    let mut kept = [0u8; 72];
+    read_at(&mut file, u64::from(pcdata_raw_offset), &mut kept).ok()?;
+    if !kept.starts_with(b"HUSTLER2") {
+        return None;
+    }
+    let name_rva = u32::from_le_bytes(kept[64..68].try_into().ok()?);
+    let delta = name_rva.checked_sub(pcdata_rva)?;
+    if delta >= pcdata_raw_size {
+        return None;
+    }
+    let max_len = u64::from(pcdata_raw_size - delta).min(256);
+    file.seek(SeekFrom::Start(u64::from(pcdata_raw_offset) + u64::from(delta))).ok()?;
+    let mut raw = Vec::new();
+    file.take(max_len).read_to_end(&mut raw).ok()?;
+    let end = raw.iter().position(|&b| b == 0)?;
+    let name = std::str::from_utf8(&raw[..end]).ok()?;
+    let stamp = name.strip_prefix(build_id)?.strip_prefix(' ')?;
+    let valid = stamp.len() == 16 && stamp.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    valid.then(|| name.to_owned())
+}
+
+fn fresh_program_name(build_id: &str, program: &Path) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(build_id.as_bytes());
+    hasher.update(program.to_string_lossy().as_bytes());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    hasher.update(&now.to_le_bytes());
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let local = 0u8;
+    hasher.update(&(&raw const local as usize).to_le_bytes());
+    let digest = hasher.finalize();
+    let stamp: String = digest.as_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{build_id} {stamp}")
+}
+
+/// Returns the `.pcdata` version label for `program`: reuses an existing readable `<build_id> <16-hex>` stamp
+/// so `tequila-native pc-program` avoids rewriting `native\tequila.exe` across launches, or creates a fresh
+/// per-install stamp if missing, older, unstamped, or quarantined/unreadable.
+fn program_name(program: &Path, build_id: &str) -> String {
+    read_stamped_program_name(program, build_id).unwrap_or_else(|| fresh_program_name(build_id, program))
+}
+
 /// Whole or not at all: under another name first, then in the place of what is there.
 fn put(to: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut part = to.as_os_str().to_owned();
@@ -977,6 +1106,68 @@ mod tests {
     }
 
     #[test]
+    fn fastermp_uses_the_first_active_pair_only() {
+        let at = Scratch::new("fmp-order");
+        let native = at.0.join("native");
+        let root_mods = at.0.join("mods");
+        let inner = native.join("mods");
+        let custom = native.join("more mods");
+        let game = at.0.join("game files").join(GAME);
+        for dir in [&root_mods, &inner, &custom] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let pair = |named: Option<&str>, disabled| {
+            let mut child = Command::new("unused");
+            configure_fastermp(&mut child, &game, &at.0, &native, &at.0.join("native.log"), named.map(PathBuf::from), disabled).unwrap();
+            let env = |name| child.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name)).and_then(|(_, v)| v.map(PathBuf::from));
+            let mods = env("LARP_MODS");
+            assert_eq!(env("TEQUILA_FMP_PAIR"), mods);
+            assert_eq!(env("SIXM_CLIENT_DLL"), mods.as_ref().map(|d| d.join("sixm.dll")));
+            assert_eq!(env("SIXM_HOST_LOG"), mods.as_ref().map(|_| at.0.join("sixm-host.log")));
+            assert_eq!(env("LARP_GAME_EXE"), mods.as_ref().map(|_| game.clone()));
+            mods
+        };
+        assert_eq!(pair(None, false), None);
+        for file in ["sixm_host.dll", "sixm.dll"] { std::fs::write(inner.join(file), []).unwrap(); }
+        assert_eq!(pair(None, false), Some(inner.clone()));
+        std::fs::write(root_mods.join("sixm_host.dll"), []).unwrap();
+        assert_eq!(pair(None, false), None);
+        std::fs::write(root_mods.join("sixm.dll"), []).unwrap();
+        assert_eq!(pair(None, false), Some(root_mods));
+        for file in ["sixm_host.dll", "sixm.dll"] { std::fs::write(custom.join(file), []).unwrap(); }
+        assert_eq!(pair(Some("more mods"), false), Some(custom));
+        assert_eq!(pair(None, true), None);
+        std::fs::write(inner.join(larp_modman::OFF_MARKER), []).unwrap();
+        assert_eq!(pair(None, false), None);
+    }
+
+    #[test]
+    fn fastermp_child_receives_both_paths() {
+        const MARKER: &str = "TEQUILA_TEST_FMP_ROOT";
+        if let Some(at) = std::env::var_os(MARKER).map(PathBuf::from) {
+            assert_eq!(std::env::var_os("LARP_GAME_EXE").unwrap(), at.join("Joc cu spații").join(GAME).as_os_str());
+            assert_eq!(std::env::var_os("LARP_MODS").unwrap(), at.join("mods").as_os_str());
+            assert_eq!(std::env::var_os("SIXM_CLIENT_DLL").unwrap(), at.join("mods").join("sixm.dll").as_os_str());
+            assert_eq!(std::env::var_os("SIXM_HOST_LOG").unwrap(), at.join("logs").join("sixm-host.log").as_os_str());
+            assert_eq!(std::env::var_os("TEQUILA_FMP_PAIR").unwrap(), at.join("mods").as_os_str());
+            assert_eq!(std::env::current_dir().unwrap(), at.join("native"));
+            println!("FMP child paths OK");
+            return;
+        }
+        let at = Scratch::new("fmp child");
+        let native = at.0.join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::create_dir_all(at.0.join("mods")).unwrap();
+        for file in ["sixm_host.dll", "sixm.dll"] { std::fs::write(at.0.join("mods").join(file), []).unwrap(); }
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "native::tests::fastermp_child_receives_both_paths", "--nocapture"])
+            .env(MARKER, &at.0).current_dir(&native);
+        configure_fastermp(&mut child, &at.0.join("Joc cu spații").join(GAME), &at.0, &native, &at.0.join("logs").join("tequila-native.log"), None, false).unwrap();
+        let output = child.output().unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("FMP child paths OK"), "{output:?}");
+    }
+
+    #[test]
     fn the_games_program_gets_the_folders_and_what_the_command_line_said() {
         let at = Scratch::new("around");
         std::fs::create_dir_all(at.0.join("dlss")).unwrap();
@@ -1055,5 +1246,45 @@ mod tests {
         let mut left: Vec<_> = std::fs::read_dir(&at.0).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, ["n-again.log", "n-againx.log", "n.log", "other-again2.log"]);
+    }
+
+    #[test]
+    fn program_name_rotates_when_missing_or_unstamped_and_stays_stable_when_present() {
+        let at = Scratch::new("program-name");
+        let exe = at.0.join("tequila.exe");
+        let a = program_name(&exe, "0.7.2-test");
+        let b = program_name(&exe, "0.7.2-test");
+        assert!(a.starts_with("0.7.2-test "));
+        assert_eq!(a.len(), "0.7.2-test ".len() + 16);
+        assert_ne!(a, b);
+
+        // Build a synthetic minimal PE with `.pcdata` carrying either a legacy unstamped label or `a`.
+        let make_pe = |label: &str| {
+            let mut pe = vec![0u8; 0x400];
+            pe[0..2].copy_from_slice(b"MZ");
+            pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+            pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+            pe[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes());
+            let sec = 0x80 + 24 + 0xF0;
+            pe[sec..sec + 8].copy_from_slice(b".pcdata\0");
+            pe[sec + 8..sec + 12].copy_from_slice(&0x100u32.to_le_bytes());
+            pe[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+            pe[sec + 16..sec + 20].copy_from_slice(&0x100u32.to_le_bytes());
+            pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+            pe[0x200..0x208].copy_from_slice(b"HUSTLER2");
+            let name_rva = 0x1000u32 + 72;
+            pe[0x200 + 64..0x200 + 68].copy_from_slice(&name_rva.to_le_bytes());
+            let bytes = label.as_bytes();
+            pe[0x248..0x248 + bytes.len()].copy_from_slice(bytes);
+            pe
+        };
+
+        std::fs::write(&exe, make_pe("0.7.2-test")).unwrap();
+        assert_ne!(program_name(&exe, "0.7.2-test"), "0.7.2-test");
+
+        std::fs::write(&exe, make_pe(&a)).unwrap();
+        assert_eq!(program_name(&exe, "0.7.2-test"), a);
+        assert_ne!(program_name(&exe, "0.7.3-test"), a);
     }
 }

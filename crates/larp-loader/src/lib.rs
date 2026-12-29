@@ -49,7 +49,7 @@ pub use crash::{
     report_unhandled_crashes,
 };
 pub use frame_batch_take::{enable_frame_batch_take, frame_batch_waits};
-pub use parachute_guard::enable_parachute_guard;
+pub use parachute_guard::{enable_parachute_guard, enable_script_list_guard};
 pub use script_guard::enable_script_guard;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace};

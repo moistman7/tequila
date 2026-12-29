@@ -123,6 +123,8 @@ struct Resource {
     open: AtomicU32,
     /// Which one it is of those that have had this place. (Not 0: that is nobody.)
     turn: AtomicU16,
+    /// Only a texture published by the desktop COPY path needs a direct SRV update.
+    desktop_copy: std::sync::atomic::AtomicBool,
     /// Whether anybody has the address, and how ([`Way`]); and the places in the engine's code that asked first, the nearest first.
     asked: AtomicU8,
     by: [AtomicU32; 3],
@@ -225,7 +227,7 @@ pub(super) fn make(of: Of, hears: Option<&Arc<dyn Hears>>) -> usize {
         let before = (*(&raw const (*place).turn)).load(Relaxed);
         let turn = AtomicU16::new(before.checked_add(1).unwrap_or(1));
         let asked = AtomicU8::new(Way::Made as u8);
-        place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), turn, asked, by: Default::default(), hears });
+        place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), turn, desktop_copy: Default::default(), asked, by: Default::default(), hears });
         &*place
     };
     made.tell(|h, object| h.made(object, address, drawn));
@@ -242,6 +244,19 @@ fn at<'a>(api: usize) -> Option<&'a Resource> {
 #[inline]
 pub(crate) fn what(api: usize) -> Option<What> {
     at(api).map(Resource::what)
+}
+
+/// Only private, committed allocations have a known non-aliased extent.
+pub(super) fn owned(api: usize, heap: u32) -> Option<What> {
+    let r = at(api)?;
+    (r.of._memory.is_some() && r.of.heap[0] == heap).then(|| r.what())
+}
+
+pub(super) fn publish(api: usize) {
+    if let Some(r) = at(api).filter(|r| r.filled()) {
+        r.tell(|h, object| h.written(object, r.of.address));
+        r.desktop_copy.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Where the memory of the object at `api` begins, for our own functions in the engine's place that only make views of it: the title does not get
@@ -267,6 +282,13 @@ pub(crate) struct Name {
 }
 
 impl Name {
+    /// Resolve once while the resource is live. A recycled object starts unmarked.
+    #[inline]
+    pub(super) fn for_view(api: usize) -> (Name, bool) {
+        let Some(r) = at(api) else { return (Name { object: api, turn: 0 }, false) };
+        (Name { object: api, turn: r.turn.load(Relaxed) }, r.desktop_copy.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// The name of the object that is at `api` now.
     #[inline]
     pub(crate) fn of(api: usize) -> Name {

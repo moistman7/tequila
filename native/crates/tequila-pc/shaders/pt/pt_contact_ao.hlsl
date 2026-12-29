@@ -1,4 +1,5 @@
 #include "pt_common.hlsli"
+#include "pt_contact_filter.hlsli"
 
 Texture2D<float4>   in_stock : register(t2);
 RWTexture2D<float4> gi_out   : register(u0);
@@ -26,42 +27,32 @@ bool Occluded(float3 origin, float3 dir, float reach) {
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
-[RootSignature(PT_ROOT)]
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint2 px = id.xy;
-    if (any(px >= size)) return;
-    float4 stock = in_stock.Load(int3(px, 0));
-    float depth = DepthAt(px);
-    gi_out[px] = stock;
-    if (IsSky(depth) || LeftOfDivider(px)) return;
-    if (gi_override == OVERRIDE_ZERO) {
-        gi_out[px] = float4(0.0, 0.0, 0.0, stock.a);
-        return;
-    }
-    if (gi_override != 0u) return;
+float Contact(uint2 px, float depth, out float4 surface) {
+    surface = 0.0;
+    if (IsSky(depth) || LeftOfDivider(px)) return 1.0;
+    if (gi_override != 0u) return gi_override == OVERRIDE_ZERO ? 0.0 : 1.0;
     float z = LinearZ(depth);
     float3 P = Position(px, z);
     float strength = gi_strength * (1.0 - smoothstep(CONTACT_FADE_START, CONTACT_FADE_END, length(P)));
-    if (!(strength > 0.0)) return;
+    if (!(strength > 0.0)) return 1.0;
     float3 Ns = DecodeTitleNormal(in_normal.Load(int3(px, 0)).yzw);
+    surface = float4(Ns, z);
     float3 Ng = GeometricNormal(px, z, P, Ns);
     float3 origin = BiasedOrigin(P, Ng, z);
     float3 t, bt;
     Basis(Ns, t, bt);
     uint state = SeedPixel(px, frame_index ^ 0x9E3779B9u);
-    uint seed_x = NextUint(state);
-    uint2 seeds = uint2(seed_x, NextUint(state));
+    uint2 seeds;
+    uint first = SequenceStart(px, clamp(spp, 1u, 8u), state, seeds);
     uint samples = clamp(spp, 1u, 8u);
     uint hits = 0u;
     for (uint i = 0u; i < samples; ++i) {
-        float3 dir = CosineHemisphere(Ns, t, bt, OwenSobol2(i, seeds));
+        float3 dir = CosineHemisphere(Ns, t, bt, OwenSobol2(first + i, seeds));
         float reach = Reach((float(i) + ToUnit(NextUint(state))) / float(samples));
         if (dot(dir, Ng) > 0.0 && Occluded(origin, dir, reach)) ++hits;
     }
     float open = 1.0 - float(hits) / float(samples);
     float kept = max(lerp(1.0, MultiBounce(open, bounce_albedo), strength), CONTACT_FLOOR);
-    gi_out[px] = float4(stock.rgb * kept, stock.a);
     if (Counts(px)) {
         uint counts[STAT_WORDS] = (uint[STAT_WORDS])0;
         counts[STAT_HIT] = hits;
@@ -69,4 +60,18 @@ void main(uint3 id : SV_DispatchThreadID) {
         counts[STAT_TOTAL] = samples;
         AddCounts(counts);
     }
+    return kept;
+}
+
+[RootSignature(PT_ROOT)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint2 px = id.xy;
+    float4 surface = 0.0;
+    float kept = 1.0;
+    if (all(px < size)) kept = Contact(px, DepthAt(px), surface);
+    kept = FilterContact(surface, float4(0.0, 0.0, 0.0, kept)).w;
+    if (any(px >= size)) return;
+    float4 stock = in_stock.Load(int3(px, 0));
+    gi_out[px] = float4(stock.rgb * kept, stock.a);
 }

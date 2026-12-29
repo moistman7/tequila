@@ -6,6 +6,7 @@
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
 
 use crate::feedback::Motors;
 use crate::pad_camera::PadConnection;
@@ -89,6 +90,24 @@ pub(crate) fn start(map: Option<&str>) {
     }
 }
 
+/// How long a thread that reads pads sleeps while there is none: then it only looks for one that comes. From VK v0.9.2 `gameinput/sdl.rs`
+/// (GPL-3.0-or-later).
+const IDLE: Duration = Duration::from_millis(16);
+
+/// How long such a thread sleeps: `busy` while a pad is there (`any`), else [`IDLE`]. `LARP_PAD_IDLE_POLL=0`: always `busy`.
+pub(crate) fn period(busy: Duration, any: bool) -> Duration {
+    static RESTS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| rests(std::env::var("LARP_PAD_IDLE_POLL").ok().as_deref()));
+    period_of(busy, any, *RESTS)
+}
+
+fn rests(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+fn period_of(busy: Duration, any: bool, rests: bool) -> Duration {
+    if any || !rests { busy } else { busy.max(IDLE) }
+}
+
 /// Whether there is a pad that is not Sony's (or one of Sony's that SDL reads).
 pub(crate) fn connected() -> bool {
     xinput::connected() || sdl::active() && sdl::pads().iter().any(Option::is_some) || OURSELVES.load(Relaxed) && !others().is_empty()
@@ -147,15 +166,25 @@ pub(crate) fn clear_host_rumble(place: usize) {
 
 /// Turns the motors of the pad in a place. This can take a while.
 pub(crate) fn rumble(place: usize, motors: Motors) {
-    if impulse::grip(place, motors) {
-        // (It turns all four motors of this pad.)
+    tell(motors, || impulse::grip(place, motors), |motors| {
+        if sdl::active() {
+            sdl::rumble(place, motors);
+        } else {
+            // (The others have none that we know how to turn, and are not in Windows' places.)
+            xinput::rumble(place, motors);
+        }
+    });
+}
+
+/// `host` turns the motors unless they are `taken` by [`impulse`], which turns all four of its pad. Taken while the host was being told, it has to let go
+/// again: SDL repeats a level until it hears of another, and it would hear of none.
+fn tell(motors: Motors, taken: impl Fn() -> bool, mut host: impl FnMut(Motors)) {
+    if taken() {
         return;
     }
-    if sdl::active() {
-        sdl::rumble(place, motors);
-    } else {
-        // (The others have none that we know how to turn, and are not in Windows' places.)
-        xinput::rumble(place, motors);
+    host(motors);
+    if motors != Motors::NONE && taken() {
+        host(Motors::NONE);
     }
 }
 
@@ -172,6 +201,29 @@ mod tests {
         assert_eq!(places, [Some(pad(B)), Some(pad(A)), Some(pad(X)), None]);
         fill(&mut places, vec![pad(Y), pad(Y)]);
         assert_eq!(places[3], Some(pad(Y)));
+    }
+
+    #[test]
+    fn motors_taken_while_the_host_is_told_are_let_go_again() {
+        let motors = crate::feedback::Feedback::FIRST.motors(1, 2);
+        let told = |answers: [bool; 2]| {
+            let (asked, mut told) = (std::cell::Cell::new(0), Vec::new());
+            tell(motors, || answers[asked.replace(asked.get() + 1)], |motors| told.push(motors));
+            told
+        };
+        assert_eq!(told([true, true]), []);
+        assert_eq!(told([false, false]), [motors]);
+        assert_eq!(told([false, true]), [motors, Motors::NONE]);
+    }
+
+    #[test]
+    fn without_a_pad_the_threads_rest_unless_told_not_to() {
+        for busy in [1, 4].map(Duration::from_millis) {
+            assert_eq!(period_of(busy, true, true), busy, "a pad is read as often as before");
+            assert_eq!(period_of(busy, false, true), Duration::from_millis(16));
+            assert_eq!([period_of(busy, true, false), period_of(busy, false, false)], [busy; 2]);
+        }
+        assert_eq!([None, Some(""), Some("1"), Some("0"), Some(" 0 ")].map(rests), [true, true, true, false, false]);
     }
 
     #[test]

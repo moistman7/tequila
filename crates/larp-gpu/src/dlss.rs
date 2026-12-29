@@ -3487,8 +3487,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     return;
                 }
                 let brief = last.missed_briefly(rr_brief_miss(), dispatch);
-                if (brief || !reset && menu::enabled(stale_gap)) && let Some(color) = color_res.as_ref() {
-                    // SAFETY: the list holds the color input throughout dispatch.
+                if (brief || !reset && menu::enabled(stale_gap)) && let Some(title) = color_res.as_ref() {
+                    // The clean copy, as DLSS reads it: this pass keeps no history, but the title's
+                    // bloom takes what an endless texel becomes here for light.
+                    let clean = (color != title_inputs.0).then_some(color);
+                    // SAFETY: a pooled copy, alive: the list holds it until it has run.
+                    let clean = clean.and_then(|raw| unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned());
+                    let color = clean.as_ref().unwrap_or(title);
+                    // SAFETY: the list holds either texture throughout dispatch.
                     let own = unsafe { color.GetDesc() }.Format;
                     let format = if crate::rr::typeless(own.0 as u32) {
                         crate::resource::view_format(title_color).map_or(own, |f| DXGI_FORMAT(f as i32))

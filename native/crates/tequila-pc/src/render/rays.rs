@@ -26,12 +26,20 @@ use super::card::Radeon;
 use super::fast::{Map, Sum};
 use super::field::{ALIGN, Field};
 use super::mapper::Mapper;
+use super::reaper::Reaper;
+use super::scenes::Change;
 use super::views::Mapped;
 use crate::d3d::err;
 use crate::title::get;
 
 mod numbers;
 pub(super) mod room;
+
+/// Roll back batch-local input sharing, binding and build command optimizations together.
+pub(super) fn rt_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_OPT"))
+}
 
 pub(super) fn cpu_opt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -349,7 +357,7 @@ pub(super) fn enabled(value: &str) -> bool {
     ["1", "on", "true", "yes"].iter().any(|on| value.trim().eq_ignore_ascii_case(on))
 }
 
-fn pipeline(device: &ID3D12Device, signature: &ID3D12RootSignature, code: &[u8]) -> Result<ID3D12PipelineState, String> {
+pub(super) fn pipeline(device: &ID3D12Device, signature: &ID3D12RootSignature, code: &[u8]) -> Result<ID3D12PipelineState, String> {
     let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
@@ -371,6 +379,9 @@ pub(crate) struct Counts {
     /// Those the engine wanted brought up to date, but there was nothing the same to start from.
     pub(super) anew: AtomicU64,
     pub(super) of_files: AtomicU64,
+    /// Matching metadata alone cannot prove that the source bytes stayed the same.
+    pub(super) repeated_files: AtomicU64,
+    pub(super) indices_reused: [AtomicU64; 2],
     pub(super) of_instances: AtomicU64,
     pub(super) instances: AtomicU64,
     pub(super) made_small: AtomicU64,
@@ -394,6 +405,8 @@ pub(crate) struct Counts {
     refused: AtomicU64,
     /// Programs that were given one that has memory, but was never built: they get the one with nothing in it.
     pub(super) early: AtomicU64,
+    /// The engine's room for the corners of moving objects.
+    pub(super) corners: room::Fill,
 }
 
 /// Batches that wait behind the one being freed, at the most.
@@ -470,10 +483,12 @@ pub(crate) struct Rays {
     frame: AtomicU64,
     /// Buffers given up, and in which frame: lists in flight may still use them.
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
-    /// `None`: they are freed where the frame ends (`LARP_PC_RAYS_ASYNC_DROP=0`).
+    reaper: Option<Arc<Reaper>>,
+    /// Keep the original four-batch worker for rollback and startup failure.
     drops: Option<Drops<ID3D12Resource>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
+    tell: std::sync::OnceLock<Box<dyn Fn(Change) + Send + Sync>>,
     pub(super) counts: Counts,
 }
 
@@ -485,6 +500,9 @@ unsafe impl Sync for Rays {}
 impl Drop for Rays {
     fn drop(&mut self) {
         // This runs before any field goes, the device among them: no buffer is left to the thread after it.
+        if let Some(reaper) = &self.reaper {
+            reaper.flush();
+        }
         if let Some(drops) = self.drops.take() {
             drops.finish();
         }
@@ -562,7 +580,7 @@ pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
     emit(list, &[memory, structures]);
 }
 
-fn emit(list: &ID3D12GraphicsCommandList7, all: &[D3D12_GLOBAL_BARRIER]) {
+pub(super) fn emit(list: &ID3D12GraphicsCommandList7, all: &[D3D12_GLOBAL_BARRIER]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
         NumBarriers: all.len() as u32,
@@ -673,6 +691,7 @@ impl Rays {
         let nothing = if builds { empty(device, &own, &queue, &structures, mapper)? } else { structures.va + structures.take(NOBODY)? };
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
+        let reaper = if async_drop { Reaper::shared() } else { None };
         Ok(Rays {
             device: own,
             nothing,
@@ -692,8 +711,10 @@ impl Rays {
             programs,
             frame: AtomicU64::new(0),
             old: Mutex::default(),
-            drops: if async_drop { Drops::new() } else { None },
+            drops: if async_drop && reaper.is_none() { Drops::new() } else { None },
+            reaper,
             past: Mutex::default(),
+            tell: Default::default(),
             counts: Counts::default(),
         })
     }
@@ -885,8 +906,23 @@ impl Rays {
         text
     }
 
+    /// Who wants to hear of structures of instances.
+    pub(super) fn on_change(&self, tell: Box<dyn Fn(Change) + Send + Sync>) {
+        let _ = self.tell.set(tell);
+    }
+
+    fn tells(&self, change: Change) {
+        if let Some(tell) = self.tell.get() {
+            tell(change);
+        }
+    }
+
+    /// (Never called with `taken` locked.)
     fn leaves(&self, at: u64, t: &Taken, now: u64) {
         self.counts.given_back.fetch_add(1, Relaxed);
+        if t.built.is_some() && !t.geometry {
+            self.tells(Change::Left(self.structures.va + at));
+        }
         // (From here on no structure of instances is built with it.)
         self.places.put((at / ALIGN) as u32, NOWHERE);
         if let Some((place, bytes)) = t.beside {
@@ -916,27 +952,41 @@ impl Rays {
         self.inspect(|taken| taken.get(&(address - self.structures.va)).map(|t| (t.len, t.built)))
     }
 
+    /// For diagnostics: what lies at an address where no structure's memory begins.
+    pub(super) fn whereabouts(&self, address: u64) -> String {
+        if !self.holds(address) {
+            return format!("{address:#x}, not among the structures");
+        }
+        let at = address - self.structures.va;
+        if let Some((from, len)) = self.inspect(|taken| taken.iter().map(|(from, t)| (*from, t.len)).find(|&(from, len)| (from..from + len).contains(&at))) {
+            return format!("{address:#x}, {} bytes into one of {len}", at - from);
+        }
+        let dealt = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, len)| (from..from + len).contains(&at));
+        format!("{address:#x}, {}", if dealt { "in a stretch of the engine's, dealt out to nobody" } else { "given back or never dealt out" })
+    }
+
     /// Get both ends under one guard. A compaction must see the built source and the destination together.
     pub(super) fn compaction(&self, from: u64, to: u64) -> Option<(Built, u64)> {
         let base = self.structures.va;
         self.inspect(|taken| Some((taken.get(&from.checked_sub(base)?)?.built?, taken.get(&to.checked_sub(base)?)?.len)))
     }
 
-    /// An in-place BLAS update with unchanged metadata needs neither a new allocation
-    /// nor a write to the mapped offset table. Check both under the same guard.
-    pub(super) fn updated(&self, address: u64, built: Built, beside: u64) -> u32 {
+    /// A rebuild or refit with unchanged metadata needs neither a new allocation nor a
+    /// write to the mapped offset table. Recheck the kind and size under the same guard.
+    /// This only reuses storage. The GPU still builds and writes the new contents.
+    pub(super) fn updated(&self, address: u64, built: Built, beside: u64, top: bool) -> u32 {
         let at = address.wrapping_sub(self.structures.va);
         let place = self.inspect(|taken| {
             let t = taken.get(&at)?;
             let (place, bytes) = t.beside?;
-            (t.geometry && t.built == Some(built) && serves(bytes, beside)).then_some(place as u32)
+            (t.geometry != top && t.built == Some(built) && serves(bytes, beside)).then_some(place as u32)
         });
         if let Some(place) = place {
             self.notes("built", at, built.flags.into());
             return place;
         }
         // Re-lookup under the writer lock, including on a previous allocation failure.
-        self.built(address, built, beside, false)
+        self.built(address, built, beside, top)
     }
 
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more, for it is one of
@@ -973,12 +1023,20 @@ impl Rays {
         if let Some((place, bytes)) = fresh.flatten() {
             self.pool.leave(place, bytes, now);
         }
+        let was_top = t.built.is_some() && !t.geometry;
         t.built = Some(built);
         t.geometry = !varies;
         let place = t.beside.map(|(place, _)| place as u32);
         // (One of instances may lie where one of geometry was that an old instance still names. To such a list it is no structure: a builder that was
         // given it, or the very one it builds, has every ray miss everything.)
         self.places.put((at / ALIGN) as u32, if varies { NOWHERE } else { place.unwrap_or(UNKEPT) });
+        // (Whoever hears of it writes views, and takes locks of its own.)
+        drop(taken);
+        if varies {
+            self.tells(Change::Built(address));
+        } else if was_top {
+            self.tells(Change::Replaced(address));
+        }
         place.unwrap_or(NOWHERE)
     }
 
@@ -1002,6 +1060,10 @@ impl Rays {
             (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
         }
         self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
+        drop(taken);
+        if source.built.is_some() && !source.geometry {
+            self.tells(Change::Built(self.structures.va + to));
+        }
     }
 
     /// For a structure of instances: where in the pool it is said where each one's triangles are.
@@ -1023,6 +1085,15 @@ impl Rays {
         // (The lock goes at the end of the statement. Recorders that give a buffer up do not wait until others are freed.)
         let done: Vec<_> = self.old.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |(since, _)| *since + super::field::FRAMES <= now).map(|(_, buffer)| buffer).collect();
         if done.is_empty() {
+            return;
+        }
+        if let Some(reaper) = &self.reaper && !super::card::short() {
+            let back = reaper.buffers(done);
+            if !back.is_empty() {
+                // These have already aged through FRAMES. Retry on the next
+                // sweep, without another grace period or a synchronous release.
+                self.old.lock().unwrap_or_else(|e| e.into_inner()).extend(back.into_iter().map(|buffer| (0, buffer)));
+            }
             return;
         }
         match &self.drops {
@@ -1072,7 +1143,8 @@ impl Rays {
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; \
-             build calls: {} compute context, {} graphics with async off, {} captured, {} without a compute queue, {} eligible for async",
+             build calls: {} compute context, {} graphics with async off, {} captured, {} without a compute queue, {} eligible for async{}; \
+             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1101,6 +1173,10 @@ impl Rays {
             n(&c.listed),
             n(&c.no_queue),
             n(&c.eligible),
+            c.corners.line(),
+            n(&c.repeated_files),
+            n(&c.indices_reused[0]),
+            n(&c.indices_reused[1]),
         )
     }
 }
@@ -1123,7 +1199,7 @@ fn recording_workers_share_the_same_built_structure_and_compaction_room() {
         for _ in 0..8 {
             scope.spawn(|| {
                 for _ in 0..256 {
-                    assert_eq!(r.updated(a, built, 1024), beside);
+                    assert_eq!(r.updated(a, built, 1024, false), beside);
                     assert_eq!(r.compaction(a, b), Some((built, 2048)));
                     assert_eq!(r.beside(a), Some(u64::from(beside)));
                 }
@@ -1131,9 +1207,21 @@ fn recording_workers_share_the_same_built_structure_and_compaction_room() {
         }
     });
     let changed = Built { sum: 43, ..built };
-    assert_eq!(r.updated(a, changed, 512), beside);
+    assert_eq!(r.updated(a, changed, 512, false), beside);
     assert_eq!(r.at(a), Some((4096, Some(changed))));
-    assert_ne!(r.updated(a, changed, 8192), beside);
+    assert_ne!(r.updated(a, changed, 8192, false), beside);
+    // A TLAS needs a private instance table, but must never publish it as geometry.
+    let instances = r.updated(a, changed, 8192, true);
+    let offset = ((a - r.structures.va) / ALIGN * 4) as usize;
+    // SAFETY: the test owns this mapping and all recording workers have joined.
+    let entry = || unsafe { ((r.places.cpu + offset) as *const u32).read() };
+    assert_eq!(entry(), NOWHERE);
+    assert_eq!(r.updated(a, changed, 8188, true), instances);
+    let larger = r.updated(a, changed, 16384, true);
+    assert_ne!(larger, instances);
+    assert_eq!(entry(), NOWHERE);
+    assert_eq!(r.updated(a, changed, 16384, false), larger);
+    assert_eq!(entry(), larger);
     assert!(r.given_back(a, "test"));
     assert!(r.compaction(a, b).is_none());
     assert!(r.given_back(b, "test"));
@@ -1326,6 +1414,35 @@ mod vector_tests {
                 instances(&input, &table, &[145, 12, answers, base as u32, (base >> 32) as u32, entries], 145, 4 + 145, 16 * 145);
             }
         }
+    }
+}
+
+#[test]
+fn inline_build_barriers_cover_unpacking_and_the_position_pass() {
+    for compute in [false, true] {
+        let b = scoped(Edge::BeforeBuild, compute);
+        // ALL_SHADING on a direct list includes compute, but has its own bit.
+        let mut before = b.SyncBefore;
+        if before & D3D12_BARRIER_SYNC_ALL_SHADING == D3D12_BARRIER_SYNC_ALL_SHADING {
+            before |= D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        }
+        for (dispatch, copy) in [(true, false), (false, true), (true, true)] {
+            let u = scoped(Edge::Unpacked { dispatch, copy }, compute);
+            assert_eq!(before & u.SyncBefore, u.SyncBefore);
+            assert_eq!(b.SyncAfter & u.SyncAfter, u.SyncAfter);
+            assert_eq!(b.AccessBefore & u.AccessBefore, u.AccessBefore);
+            assert_eq!(b.AccessAfter & u.AccessAfter, u.AccessAfter);
+        }
+        // Positions reads the same SRVs as the BLAS and writes a separate UAV.
+        // Both must finish before the next scratch use or a shader reading the pool.
+        let done = scoped(Edge::Built, compute);
+        let stages = D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+        let access = D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+        assert_eq!(done.SyncBefore & stages, stages);
+        assert_eq!(done.AccessBefore & access, access);
+        let readers = if compute { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
+        assert_eq!(done.SyncAfter & readers, readers);
+        assert_eq!(done.AccessAfter & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
     }
 }
 

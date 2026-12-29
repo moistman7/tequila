@@ -141,6 +141,8 @@ pub struct Voice {
     /// begun: both for the engine's thread alone.
     places: AtomicU8,
     seen: AtomicBool,
+    /// The engine has taken nothing yet since the voice was begun, and is to find [`super::LOW`] samples when it does.
+    fresh: AtomicBool,
 }
 
 impl Voice {
@@ -152,18 +154,26 @@ impl Voice {
             ordered: AtomicBool::new(false),
             places: AtomicU8::new(0),
             seen: AtomicBool::new(false),
+            fresh: AtomicBool::new(false),
         }
     }
 
     /// There is something to decode, and less than `most` ahead already.
+    ///
+    /// A wave seldom begins with a frame's first sample, so the two frames of "Low" are less than the mixer wants in hand, and it decoded the third
+    /// one itself, for nearly every sound. A voice just begun gets that frame here instead.
     fn wants(&self, most: usize) -> bool {
-        self.left.load(Acquire) && self.ahead.len() + FRAME <= most.min(self.ahead.room())
+        let (ahead, room) = (self.ahead.len(), self.ahead.room());
+        let begins = ahead < super::LOW && self.fresh.load(Relaxed);
+        self.left.load(Acquire) && ahead + FRAME <= if begins { room } else { most.min(room) }
     }
 }
 
 pub struct Voices {
     /// So many samples of each are decoded ahead unless the player chose otherwise.
     usual: usize,
+    /// A voice just begun is filled up to what the mixer wants in hand (`LARP_PC_AUDIO_OPT=0`: only as far as any other).
+    pub(super) fills: bool,
     all: Vec<Voice>,
     free: Mutex<Vec<usize>>,
 }
@@ -172,7 +182,7 @@ impl Voices {
     /// Each with `usual` samples decoded ahead, and room for as many as the player may choose while they play.
     pub fn new(usual: usize) -> Voices {
         let room = ahead_with(Latency::Safe, usual);
-        Voices { usual, all: (0..VOICES).map(|_| Voice::new(room)).collect(), free: Mutex::new((0..VOICES).rev().collect()) }
+        Voices { usual, fills: choice::optimized(), all: (0..VOICES).map(|_| Voice::new(room)).collect(), free: Mutex::new((0..VOICES).rev().collect()) }
     }
 
     /// How many samples are to be decoded ahead now.
@@ -205,6 +215,7 @@ impl Sound {
             decoding.follows = false;
             voice.ahead.clear();
             voice.seen.store(false, Relaxed);
+            voice.fresh.store(self.voices.fills, Relaxed);
             add(&self.counts.voices, 1);
             add(&self.counts.running, 1);
             if let Some(record) = &self.record {
@@ -299,6 +310,9 @@ impl Sound {
         };
         let count = voice.ahead.len().min(most);
         voice.ahead.take(count, give);
+        if count > 0 {
+            voice.fresh.store(false, Relaxed);
+        }
         self.order_voice(at);
         count
     }

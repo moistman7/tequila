@@ -2961,6 +2961,9 @@ fn checked_device(
             crate::aftermath::enable();
             crate::nvprofile::apply();
         });
+    } else if usage == HostUse::Gameplay && crate::streamline::xemfg_wanted() {
+        // XeMFG standalone runs on any card, once the player asks for it.
+        crate::streamline::load_mfg_unlocker();
     }
     // SAFETY: a hardware adapter and feature buffers of the indicated sizes.
     unsafe {

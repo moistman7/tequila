@@ -1,6 +1,10 @@
 //! The small panel, in Darner's look (its `overlay/painted/`): one thin strip over a shade, flush in its corner so that the game's own HUD stays free:
 //! how many frames a second, how long one takes and the slowest hundredth of the last minute's, how busy the card and the processor are, and the
 //! memory of both.
+//!
+//! Its labels never change and most of its figures seldom do, so a word that was drawn is kept ([`Pen`]; `LARP_PC_OVERLAY_OPT=0`: each is drawn anew).
+use std::sync::{Arc, OnceLock};
+
 use windows_sys::Win32::Graphics::Gdi::*;
 
 use super::super::page::Colour;
@@ -194,22 +198,52 @@ struct Mask {
 }
 
 /// Draws words larger than they are wanted and makes them smaller: Windows fits small letters to the texels, which leaves holes in words.
-pub(super) struct Pen(Canvas);
+pub(super) struct Pen {
+    canvas: Canvas,
+    /// The words drawn so far, by their text, their size and whether they are figures.
+    drawn: Vec<(String, u32, bool, Arc<Mask>)>,
+    keeps: bool,
+}
+
+/// `LARP_PC_OVERLAY_OPT` is not 0.
+fn keeps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_OVERLAY_OPT").is_ok_and(|v| v.trim() == "0"))
+}
 
 impl Pen {
     const ROOM: [u32; 2] = [4096, 512];
+    /// So many words are kept (a few hundred bytes to some thousand each); then it begins anew.
+    const MOST: usize = 256;
 
     pub(super) fn new() -> Result<Pen, String> {
-        Ok(Pen(Canvas::new(Self::ROOM.map(|n| n as usize))?))
+        Ok(Pen { canvas: Canvas::new(Self::ROOM.map(|n| n as usize))?, drawn: Vec::new(), keeps: keeps() })
     }
 
-    fn write(&mut self, text: &str, size: f32, figure: bool) -> Mask {
+    fn write(&mut self, text: &str, size: f32, figure: bool) -> Arc<Mask> {
         let size = size.round().max(1.0) as u32;
+        if !self.keeps {
+            return Arc::new(self.draw(text, size, figure));
+        }
+        if let Some((.., mask)) = self.drawn.iter().find(|d| (d.0.as_str(), d.1, d.2) == (text, size, figure)) {
+            return mask.clone();
+        }
+        let mask = Arc::new(self.draw(text, size, figure));
+        if self.drawn.len() >= Self::MOST {
+            self.drawn.clear();
+        }
+        self.drawn.push((text.to_owned(), size, figure, mask.clone()));
+        mask
+    }
+
+    fn draw(&mut self, text: &str, size: u32, figure: bool) -> Mask {
         let times = (Self::ROOM[1] / (size * 2)).clamp(1, 4);
         let (name, weight) = if figure { ("Bahnschrift SemiBold Condensed\0", FW_SEMIBOLD) } else { ("Verdana\0", FW_NORMAL) };
         let (name, text) = (wide(name), wide(text));
-        self.0.texels().fill(0);
-        let dc = self.0.dc();
+        // (Only the rows that are read below.)
+        let rows = if self.keeps { (size * 3 / 2).min(Self::ROOM[1] / times) * times } else { Self::ROOM[1] };
+        self.canvas.texels()[..(rows * Self::ROOM[0]) as usize].fill(0);
+        let dc = self.canvas.dc();
         // SAFETY: the canvas's own; the letters are made and let go here; texts are as long as is said, or end with a nought.
         let wide = unsafe {
             let (set, precision, clip) = (DEFAULT_CHARSET as u32, OUT_TT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32);
@@ -226,7 +260,7 @@ impl Pen {
         // (A little room for what reaches beyond the text's own.)
         let [w, h] = [(wide.div_ceil(times) + 4).min(Self::ROOM[0] / times), (size * 3 / 2).min(Self::ROOM[1] / times)];
         let mut sums = vec![0u32; (w * h) as usize];
-        for (y, row) in self.0.texels().chunks_exact(Self::ROOM[0] as usize).take((h * times) as usize).enumerate() {
+        for (y, row) in self.canvas.texels().chunks_exact(Self::ROOM[0] as usize).take((h * times) as usize).enumerate() {
             for (x, &t) in row[..(w * times) as usize].iter().enumerate() {
                 let covers = (t & 255).max(t >> 8 & 255).max(t >> 16 & 255);
                 sums[y / times as usize * w as usize + x / times as usize] += covers;
@@ -286,5 +320,26 @@ mod tests {
         assert!(texels.iter().filter(|&&t| t == u32::MAX).count() > 50, "the figures are white");
         let (large, _) = said.paint(&mut pen, 1080, 2.0, 0.45, &[[0; 3]; 4]);
         assert_eq!(large[1], 64);
+    }
+
+    #[test]
+    fn a_word_is_drawn_once_and_the_strip_looks_the_same() {
+        let look = Look::default();
+        let pen = |keeps| Pen { keeps, ..Pen::new().unwrap() };
+        let (mut kept, mut anew) = (pen(true), pen(false));
+        // (Large before small: nothing of a word may be left under the next one.)
+        for (scale, frame) in [(2.5, 16.7), (1.0, 16.7), (1.0, 8.3), (1.0, 16.7), (0.5, 111.0)] {
+            let said = Said::of(&Few { frame: Some(frame), ..few() }, &look);
+            let of = |pen: &mut Pen| said.paint(pen, 1440, scale, 0.45, look.colours());
+            assert!(of(&mut kept) == of(&mut anew), "{scale} {frame}");
+        }
+        assert!(anew.drawn.is_empty());
+        let first = kept.write("VRAM", 14.0, false);
+        assert!(Arc::ptr_eq(&first, &kept.write("VRAM", 14.2, false)), "the same height in texels");
+        assert!(!Arc::ptr_eq(&first, &kept.write("VRAM", 14.0, true)) && !Arc::ptr_eq(&first, &kept.write("VRAM", 15.0, false)));
+        for n in 0..2 * Pen::MOST {
+            kept.write(&n.to_string(), 8.0, true);
+            assert!(kept.drawn.len() <= Pen::MOST);
+        }
     }
 }

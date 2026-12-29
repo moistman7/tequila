@@ -127,7 +127,7 @@ const BUILTIN_CATALOG: [StaticEntry; 55] = [
 
 /// The names in the other languages: `unlocked` and its heading, then
 /// `id\tname\tdescription`, as [`Catalog::apply_tsv`] reads them.
-const NAMES: [(&str, &str); 11] = [
+const NAMES: [(&str, &str); 12] = [
     ("cs", include_str!("names/cs.tsv")),
     ("de", include_str!("names/de.tsv")),
     ("es", include_str!("names/es.tsv")),
@@ -137,6 +137,7 @@ const NAMES: [(&str, &str); 11] = [
     ("pt", include_str!("names/pt-BR.tsv")),
     ("ru", include_str!("names/ru.tsv")),
     ("tr", include_str!("names/tr.tsv")),
+    ("vi", include_str!("names/vi.tsv")),
     ("zh", include_str!("names/zh-CN.tsv")),
     ("zh-TW", include_str!("names/zh-TW.tsv")),
 ];

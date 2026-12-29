@@ -8,6 +8,10 @@
 //! `coroq-hle/src/modules/media/realtime_host.rs`, GPL-3.0-or-later). COROQ leaves the mixer out too unless it is asked for; here it has been in
 //! since before that choice, and stays.
 //!
+//! What is under "Pro Audio" goes before every thread of the game's, whatever its priority. With up to 16 logical processors only the first of the
+//! threads that decode goes there, so that a burst of sounds never takes three cores from the engine's main and recording threads at once; the others
+//! keep their usual priority (`LARP_PC_AUDIO_OPT=0`: all of them go).
+//!
 //! From Tequila's `larp-hle/src/modules/audio/scheduling.rs` (GPL-3.0-or-later).
 use std::cell::Cell;
 
@@ -50,17 +54,28 @@ fn join(rank: Option<AVRT_PRIORITY>) -> windows::core::Result<()> {
     Ok(())
 }
 
-/// Whether a thread that decodes goes under "Pro Audio": if it is asked for, unless a priority was (`asked`).
-fn decoder_joins(realtime: bool, asked: bool) -> bool {
-    realtime && !asked
+/// Up to so many logical processors (eight cores with two each) there is room for one decoder under "Pro Audio" beside the mixer.
+const FEW: usize = 16;
+
+/// How many of the threads that decode may go under "Pro Audio".
+fn decoders_there(processors: usize, optimized: bool) -> usize {
+    if optimized && processors <= FEW { 1 } else { usize::MAX }
 }
 
-/// The calling thread is one of those that decode, and begins. `asked`: its priority was asked for by a variable.
-pub fn decoder_is_here(asked: bool) {
-    if !decoder_joins(crate::choice::realtime(), asked) {
+/// Whether the thread `n` (from 1) of those that decode goes under "Pro Audio": if it is asked for, unless a priority was (`asked`), and `most` do.
+fn decoder_joins(realtime: bool, asked: bool, n: usize, most: usize) -> bool {
+    realtime && !asked && n <= most
+}
+
+/// The calling thread is number `n` (from 1) of those that decode, and begins. `asked`: its priority was asked for by a variable.
+pub fn decoder_is_here(n: usize, asked: bool) {
+    let processors = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let most = decoders_there(processors, crate::choice::optimized());
+    if !decoder_joins(crate::choice::realtime(), asked, n, most) {
         return;
     }
     match join(Some(AVRT_PRIORITY_HIGH)) {
+        Ok(()) if most == 1 => once!(info, "sound: one decoding thread is under Windows' Pro Audio, for {processors} processors (LARP_AUDIO_REALTIME)"),
         Ok(()) => once!(info, "sound: the decoding threads are under Windows' Pro Audio (LARP_AUDIO_REALTIME)"),
         Err(e) => once!(warn, "sound: a decoding thread keeps its own priority, Windows has no Pro Audio for it: {e}"),
     }
@@ -111,13 +126,21 @@ mod tests {
 
     #[test]
     fn decoders_go_there_only_if_that_is_asked_for() {
-        assert_eq!([(false, false), (false, true), (true, true), (true, false)].map(|(on, asked)| decoder_joins(on, asked)), [false, false, false, true]);
+        assert_eq!([(false, false), (false, true), (true, true), (true, false)].map(|(on, asked)| decoder_joins(on, asked, 1, 1)), [false, false, false, true]);
         std::thread::spawn(|| {
             join(Some(AVRT_PRIORITY_HIGH)).unwrap();
-            decoder_is_here(false);
+            decoder_is_here(1, false);
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn on_few_processors_only_one_decoder_goes_before_the_game() {
+        let go = |processors, optimized| (1..=3).filter(|&n| decoder_joins(true, false, n, decoders_there(processors, optimized))).count();
+        // Six and eight cores, with one and two threads each; then more; then as before.
+        assert_eq!([6, 8, 12, 16, 24, 32].map(|processors| go(processors, true)), [1, 1, 1, 1, 3, 3]);
+        assert_eq!([6, 16, 32].map(|processors| go(processors, false)), [3; 3]);
     }
 
     #[test]

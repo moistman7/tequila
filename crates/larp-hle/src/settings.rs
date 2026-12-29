@@ -236,6 +236,14 @@ pub fn first_person_fov() -> Option<f32> {
     (degrees != 0).then_some(f32::from(degrees))
 }
 
+/// Read once by `apps/larp`, before the title starts.
+static FULL_REFLECTIONS: AtomicBool = AtomicBool::new(false);
+
+/// Whether reflections are asked for at full detail at every quality level.
+pub fn full_reflections() -> bool {
+    FULL_REFLECTIONS.load(Ordering::Relaxed)
+}
+
 // The menu writes only the choice. The weather thread owns all game memory changes.
 static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
 static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
@@ -383,8 +391,8 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         },
         // Off, HDR10 or RenoDX HDR, by the words `larp_gpu::hdr` reads too.
         Target::Hdr => larp_gpu::hdr::parse_mode(text).map(|mode| f64::from(mode as u8)),
-        Target::RayReconstruction if matches!(text.trim().to_ascii_lowercase().as_str(), "2" | "force" | "force on") => Some(2.0),
-        Target::RayReconstruction | Target::ScreenEffect(_) => {
+        Target::RayReconstruction | Target::NeuralRendering if matches!(text.trim().to_ascii_lowercase().as_str(), "2" | "force" | "force on") => Some(2.0),
+        Target::RayReconstruction | Target::NeuralRendering | Target::ScreenEffect(_) | Target::FullReflections => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -407,7 +415,6 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         // `perf_alerts` is settings.ini only, like `frame_warp`: no
         // launch variable, nothing in the shader cache's key.
         Target::FirstPersonFov
-        | Target::NeuralRendering
         | Target::NeuralRenderingScale
         | Target::NrLevel(_)
         | Target::RainFix
@@ -460,7 +467,10 @@ fn ours(target: Target, value: Option<f64>) {
         }
         // Read once, before the replacement shaders open ([`prepare_beer`]).
         Target::BeerRr => larp_gpu::rrraw::ask_beer(value == Some(1.0)),
-        Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
+        Target::NeuralRendering => {
+            larp_gpu::dlss::nr::ask_force(value == Some(2.0));
+            larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0));
+        }
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::NrLevel(of) => {
             use larp_game::settings::NrLevel;
@@ -478,6 +488,7 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32));
         }
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
@@ -560,6 +571,7 @@ fn ours_status(def: &Setting) -> String {
         Target::FirstPerson
         | Target::FirstPersonFov
         | Target::ScreenEffect(_)
+        | Target::FullReflections
         | Target::DrawScale
         | Target::PanelScale
         | Target::PanelOpacity
@@ -1055,6 +1067,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1105,6 +1118,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1344,6 +1358,48 @@ fn title_mip_bias_left_out(key: &str, written: Option<f64>, title: Option<f64>, 
     key == "manual_mip_bias" && written.is_none() && title.is_some_and(|t| t < 0.0) && left_out()
 }
 
+/// Dynamic floor (`2..=3`) for `lens_flares_screen_res_div_exponent` so BrightPass stays `<= 270px` tall
+/// at >1080p or with external upscalers (prevents oversized night starbursts without crushing flares to 135px
+/// at 1080p/4K with DLSS; Issue #129 by wbkepler, adapted from larp-more-better ce391be/fb6174f/9fc9098
+/// and neon-flamingo 534a9de/55dab14).
+fn lens_flares_min_div((out_w, out_h): (u32, u32), external_upscaler: bool) -> u32 {
+    let (pw, ph) = if external_upscaler { (out_w, out_h) } else { (out_w * 2 / 3, out_h * 2 / 3) };
+    let mut div = 2u32;
+    while div < 3 && (ph >> div) > 270 {
+        div += 1;
+    }
+    while div > 2 && (pw.max(ph) >> div) < 128 {
+        div -= 1;
+    }
+    div
+}
+
+fn clamp_lens_flares(
+    key: &str,
+    written: Option<f64>,
+    title: Option<f64>,
+    output: Option<(u32, u32)>,
+    external_upscaler: bool,
+    allow_above_retail: bool,
+) -> Option<f64> {
+    if key != "lens_flares_screen_res_div_exponent" || allow_above_retail {
+        return written;
+    }
+    let Some(size) = output else { return written };
+    let Some(want) = written.or(title) else { return written };
+    let floor = f64::from(lens_flares_min_div(size, external_upscaler));
+    if want < floor {
+        Some(floor)
+    } else {
+        written
+    }
+}
+
+fn run_output_size() -> Option<(u32, u32)> {
+    let guard = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    (guard.size.0 > 0 && guard.size.1 > 0).then_some(guard.size)
+}
+
 fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
     if title_mip_bias_left_out(key, written, title, larp_gpu::dlss::leaves_out_mip_bias) {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -1351,6 +1407,28 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
             tracing::info!(title, "settings: manual_mip_bias held at 0 under our upscalers (LARP_TITLE_MIP_BIAS=1 keeps the title's)")
         });
         return Some(0.0);
+    }
+    if key == "lens_flares_screen_res_div_exponent" {
+        static LENS_FLARES_FREE: OnceLock<bool> = OnceLock::new();
+        let allow = *LENS_FLARES_FREE
+            .get_or_init(|| std::env::var("LARP_LENS_FLARES_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
+        let output = run_output_size();
+        let res = clamp_lens_flares(key, written, title, output, larp_gpu::dlss::external_requested(), allow);
+        if res != written && let Some((w, h)) = output {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            let want = written.or(title).unwrap_or_default();
+            let clamped = res.unwrap_or_default();
+            SAID.call_once(|| {
+                tracing::info!(
+                    floor = clamped,
+                    want,
+                    width = w,
+                    height = h,
+                    "settings: lens_flares_screen_res_div_exponent held at {clamped} (from {want}) for {w}x{h} (LARP_LENS_FLARES_ABOVE_RETAIL=1 lets it run)"
+                );
+            });
+        }
+        return res;
     }
     if let Some(step) = tex_upgrades::floor(key, written, title) {
         return Some(step);
@@ -1587,7 +1665,38 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
+    // Apply OutputSize and settle RUN_OUTPUT before evaluating options so resolution-aware floors (e.g. lens flares) see it on pass 1.
     for o in &mut s.opts {
+        if !matches!(o.def.target, Target::OutputSize { .. }) {
+            continue;
+        }
+        // SAFETY: the caller's block.
+        let Some(was) = (unsafe { get(block, o.def.target) }) else {
+            continue;
+        };
+        let explicit = o.written();
+        if first || o.title.is_none() || explicit.is_none() {
+            o.title = Some(was);
+        }
+        if let Some(v) = explicit {
+            // SAFETY: as above, and writable (the caller).
+            unsafe { put(block, o.def.target, v) };
+            if first {
+                ours.push(format!(
+                    "{} {} (the title's {})",
+                    o.def.key,
+                    o.number(v),
+                    o.number(was)
+                ));
+            }
+        }
+    }
+    // SAFETY: the caller's block, writable.
+    unsafe { ui_layout(block, first) };
+    for o in &mut s.opts {
+        if matches!(o.def.target, Target::OutputSize { .. }) {
+            continue;
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -1647,8 +1756,6 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
-    // SAFETY: the caller's block, writable.
-    unsafe { ui_layout(block, first) };
     if HDR_STEP.load(Ordering::Acquire) == STEP_GIVEN {
         if let Some(at) = black_level_at() {
             // SAFETY: the caller's block, writable; a field of the table.
@@ -2986,10 +3093,20 @@ mod tests {
         assert_eq!(def.key, "neural_rendering");
         assert_eq!(def.target.layer_default(), Some("off"));
         assert_eq!(def.choices[0].text, "off");
+        assert_eq!(def.choices[2].text, larp_game::settings::NR_FORCE);
+        assert_eq!(def.env, Some("LARP_NEURAL_RENDERING"));
         assert_eq!(parse(def, "default"), Some(None));
         assert_eq!(parse(def, "off"), Some(Some(0)));
         assert_eq!(parse(def, "on"), Some(Some(1)));
+        assert_eq!(parse(def, "force on"), Some(Some(2)));
+        assert_eq!(parse(def, "2"), Some(Some(2)));
         assert_eq!(parse(def, "unknown"), None);
+        assert_eq!(env_value(def, "off"), Some(0.0));
+        assert_eq!(env_value(def, "on"), Some(1.0));
+        assert_eq!(env_value(def, "force on"), Some(2.0));
+        assert_eq!(env_value(def, "force"), Some(2.0));
+        assert_eq!(env_value(def, "2"), Some(2.0));
+        assert_eq!(env_value(def, "maybe"), None);
     }
 
     #[test]
@@ -3162,5 +3279,35 @@ mod tests {
         assert_eq!(effective_block_value_with("async_compute_enabled", None, Some(1.0), true), Some(0.0));
         assert_eq!(effective_block_value_with("async_compute_enabled", Some(1.0), Some(1.0), true), Some(0.0));
         assert_eq!(effective_block_value_with("async_compute_enabled", Some(0.0), Some(1.0), true), Some(0.0));
+    }
+
+    #[test]
+    fn lens_flares_min_div_matches_issue_129_table() {
+        assert_eq!(lens_flares_min_div((1280, 720), true), 2);
+        assert_eq!(lens_flares_min_div((1920, 1080), true), 2);
+        assert_eq!(lens_flares_min_div((2560, 1440), true), 3);
+        assert_eq!(lens_flares_min_div((3440, 1440), true), 3);
+        assert_eq!(lens_flares_min_div((3840, 2160), true), 3);
+        assert_eq!(lens_flares_min_div((1920, 1080), false), 2);
+        assert_eq!(lens_flares_min_div((2560, 1440), false), 2);
+        assert_eq!(lens_flares_min_div((3840, 2160), false), 3);
+    }
+
+    #[test]
+    fn clamp_lens_flares_enforces_floor_relaxes_and_respects_opt_out() {
+        let key = "lens_flares_screen_res_div_exponent";
+        // Clamps engine default (None + title=2.0) and explicit lower choices up to min_div.
+        assert_eq!(clamp_lens_flares(key, None, Some(2.0), Some((2560, 1440)), true, false), Some(3.0));
+        assert_eq!(clamp_lens_flares(key, Some(0.0), Some(2.0), Some((3840, 2160)), true, false), Some(3.0));
+        assert_eq!(clamp_lens_flares(key, Some(1.0), Some(2.0), Some((1920, 1080)), true, false), Some(2.0));
+        // Preserves coarser user values.
+        assert_eq!(clamp_lens_flares(key, Some(4.0), Some(2.0), Some((3840, 2160)), true, false), Some(4.0));
+        // Relaxes cleanly when external upscaler is off at 1440p.
+        assert_eq!(clamp_lens_flares(key, None, Some(2.0), Some((2560, 1440)), false, false), None);
+        // Opt-out disables the dynamic floor completely.
+        assert_eq!(clamp_lens_flares(key, Some(0.0), Some(2.0), Some((3840, 2160)), true, true), Some(0.0));
+        assert_eq!(clamp_lens_flares(key, None, Some(2.0), Some((3840, 2160)), true, true), None);
+        // Unknown output passes through unchanged.
+        assert_eq!(clamp_lens_flares(key, None, Some(2.0), None, true, false), None);
     }
 }

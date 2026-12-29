@@ -2,7 +2,7 @@
 //! buttons no Xbox pad has. Looked for in `LARP_SDL_PATH`'s folder, beside the program and in the folder above. Without it the pads come from
 //! [`crate::xinput`], [`crate::generic`] and [`crate::stadia`]. (Darner's `gameinput/sdl.rs`, GPL-3.0-or-later.)
 //!
-//! One thread owns SDL: every [`TICK`] it updates the pads, opens those that came and closes those that went, writes what each reads into a
+//! One thread owns SDL: every [`TICK`] (more seldom while it has no pad: [`pads::period`]) it updates the pads, opens those that came and closes those that went, writes what each reads into a
 //! snapshot, and turns the motors. The game's thread only reads the snapshot. SDL's video part is not started, so it shows no window.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -66,7 +66,7 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The thread's period: a snapshot is at most this much older than SDL's state.
+/// The thread's period while it has a pad: a snapshot is at most this much older than SDL's state.
 const TICK: Duration = Duration::from_millis(1);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
 /// that holds until the next. A speed is sent for this long and sent again
@@ -236,7 +236,9 @@ api! {
 /// (`LARP_GENERIC_PADS=0`), as where XInput reads the pads
 /// ([`crate::stadia`], [`crate::generic`]). `kind` is SDL's `SDL_GamepadType`:
 /// 2 and 3 the Xbox pads, 4 to 6 the PlayStation ones; any other is an
-/// other controller.
+/// other controller. A PlayStation pad without a vendor can be the one that our own
+/// reader has open (`sony_open`). A paired pad that sleeps is listed by Windows too, but not
+/// open: nobody else reads this one then.
 #[cfg(test)]
 fn left_out(kind: c_int, vendor: u16, product: u16, generic: bool, stadia: bool, playstation: bool) -> Option<&'static str> {
     left_out_with(kind, vendor, product, generic, stadia, playstation, false)
@@ -249,11 +251,11 @@ fn left_out_with(
     generic: bool,
     stadia: bool,
     playstation: bool,
-    sony_hid_present: bool,
+    sony_open: bool,
 ) -> Option<&'static str> {
     if playstation
         && (playstation::Sony::of(vendor, product).is_some()
-            || (vendor == 0 && create_back(kind) && sony_hid_present))
+            || (vendor == 0 && create_back(kind) && sony_open))
     {
         return Some("read by our own PlayStation reader");
     }
@@ -548,6 +550,21 @@ impl Raw {
     }
 }
 
+/// What it goes by which pads are left out. They are decided anew when it changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Decided {
+    /// [`pads::generation`]: F1's OTHER CONTROLLERS and STADIA CONTROLLER.
+    generation: u64,
+    /// Our own reader has a PlayStation pad open.
+    sony_open: bool,
+}
+
+impl Decided {
+    fn now() -> Self {
+        Self { generation: pads::generation(), sony_open: playstation::connected() }
+    }
+}
+
 /// What the thread keeps across ticks.
 struct Thread {
     api: Api,
@@ -556,9 +573,8 @@ struct Thread {
     pads: [Option<Pad>; PADS],
     /// Pads SDL did not open, not tried again while it lists them.
     refused: Vec<u32>,
-    /// The [`pads::generation`] `refused` was decided at: F1's
-    /// OTHER CONTROLLERS and STADIA CONTROLLER decide again when it moves.
-    decided_at: u64,
+    /// What `refused` was decided by.
+    decided: Decided,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
 }
@@ -576,7 +592,7 @@ pub(crate) fn run() -> String {
         shared: &SHARED,
         pads: [const { None }; PADS],
         refused: Vec::new(),
-        decided_at: pads::generation(),
+        decided: Decided::now(),
         rumble_refused: false,
     };
     // The first frame that asks sees the pads there are.
@@ -584,7 +600,7 @@ pub(crate) fn run() -> String {
     SHARED.active.store(true, Release);
     tracing::info!("pads: read by {what}");
     loop {
-        std::thread::sleep(TICK);
+        std::thread::sleep(pads::period(TICK, thread.pads.iter().any(Option::is_some)));
         thread.tick();
     }
 }
@@ -612,10 +628,10 @@ impl Thread {
         let Some(listed) = self.api.gamepads() else {
             return;
         };
-        let now = pads::generation();
-        let redecide = now != self.decided_at;
+        let now = Decided::now();
+        let redecide = now != self.decided;
         if redecide {
-            self.decided_at = now;
+            self.decided = now;
             self.refused.clear();
         }
         for slot in 0..PADS {
@@ -641,7 +657,7 @@ impl Thread {
                     pads::generic(),
                     pads::stadia(),
                     native_playstation(),
-                    vendor == 0 && create_back(kind) && (playstation::connected() || playstation::present()),
+                    self.decided.sony_open,
                 )
             } else {
                 None
@@ -684,7 +700,7 @@ impl Thread {
                 pads::generic(),
                 pads::stadia(),
                 native_playstation(),
-                vendor == 0 && create_back(kind) && (playstation::connected() || playstation::present()),
+                self.decided.sony_open,
             ) {
                 tracing::info!(id, "pads: {vendor:04X}:{product:04X} left out ({why})");
                 self.refused.push(id);
@@ -943,11 +959,15 @@ mod tests {
         // Official DS4 VID/PID yields when native HID is active, allowed when LARP_DS_SDL=1 (playstation=false).
         assert!(left_out_with(SDL_GAMEPAD_TYPE_PS4, 0x054C, 0x09CC, true, true, true, false).is_some());
         assert!(left_out_with(SDL_GAMEPAD_TYPE_PS4, 0x054C, 0x09CC, true, true, false, true).is_none());
-        // DirectInput-stripped vendor=0 PS4 pad yields when a Sony HID pad is present,
+        // DirectInput-stripped vendor=0 PS4 pad yields when our reader has a Sony pad open,
         // while a third-party PS4 pad with its own VID stays available in SDL.
         assert!(left_out_with(SDL_GAMEPAD_TYPE_PS4, 0, 0, true, true, true, true).is_some());
         assert!(left_out_with(SDL_GAMEPAD_TYPE_PS4, 0, 0, true, true, true, false).is_none());
         assert!(left_out_with(SDL_GAMEPAD_TYPE_PS4, 0x1532, 0x1007, true, true, true, true).is_none());
+        // Whether one is open can change while the program runs, and then it is decided again.
+        let asleep = Decided { generation: 3, sony_open: false };
+        assert_ne!(asleep, Decided { sony_open: true, ..asleep });
+        assert_ne!(asleep, Decided { generation: 4, ..asleep });
     }
 
 }

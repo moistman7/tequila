@@ -66,6 +66,7 @@ static DEVICES: Table<160> = Table({
     f[7] = one as Method; // 0x38: cards
     f[8] = queue as Method; // 0x40
     f[9] = memory_of_lists as Method; // 0x48
+    f[12] = desktop_list as Method; // ID3D12Device::CreateCommandList
     f[13] = feature as Method; // 0x68
     f[14] = heap as Method; // 0x70
     f[15] = record_size as Method; // 0x78
@@ -511,9 +512,13 @@ extern "system" fn from_library(_: &Device, _which: usize, _: usize, out: *mut u
 // What it submits its work with.
 // ---------------------------------------------------------------------------
 
-extern "system" fn queue(this: &Device, desc: *const u32, _: usize, out: *mut usize) -> i32 {
+extern "system" fn queue(this: &Device, desc: *const u32, iid: usize, out: *mut usize) -> i32 {
     // SAFETY: the engine's description, which begins with the type of its lists.
     let Some(kind) = (unsafe { words(desc) }) else { return REFUSED };
+    if kind == 3 && !out.is_null() && crate::mods::profiles::desktop_copy()
+        && let Some(q) = objects::uploads::queue(iid) {
+        return answer(out, q);
+    }
     match this.of.objects.queue(kind) {
         Some(q) => answer(out, q),
         None => {
@@ -521,6 +526,13 @@ extern "system" fn queue(this: &Device, desc: *const u32, _: usize, out: *mut us
             NOT_THERE
         }
     }
+}
+
+extern "system" fn desktop_list(_: &Device, node: u32, kind: u32, memory: usize, initial: usize, iid: usize, out: *mut usize) -> i32 {
+    if node > 1 || kind != 3 || initial != 0 || out.is_null() || !crate::mods::profiles::desktop_copy() {
+        return NOT_THERE;
+    }
+    objects::uploads::list(kind, memory, iid).map_or(REFUSED, |l| answer(out, l))
 }
 
 extern "system" fn memory_of_lists(this: &Device, _kind: u32, _: usize, out: *mut usize) -> i32 {

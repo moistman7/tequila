@@ -8,7 +8,7 @@ const ROWS: &[(&str, &str, &str)] = &[
     (
         "enabled",
         "Enable DLSS 5",
-        "Turns on NVIDIA's DLSS 5 neural rendering. After the frame has been upscaled, an AI model works on the finished picture and adjusts its tone and fine detail; the rows below set how much. It costs extra GPU time, so expect fewer frames per second. It needs DLSS as the upscaler, or FSR or DittoSR with frame generation on. If NVIDIA's library refuses (card, driver or model too old), the picture stays as it is without it and the status line says why. Experimental. Default: Off.",
+        "Turns on NVIDIA's DLSS 5 neural rendering. After the frame has been upscaled, an AI model works on the finished picture and adjusts its tone and fine detail; the rows below set how much. It costs extra GPU time, so expect fewer frames per second. It needs DLSS as the upscaler, or FSR or DittoSR with frame generation on. Force on skips VRAM pressure, over-budget, guardrail and backoff pauses (it can overfill VRAM and stutter). If NVIDIA's library refuses (card, driver or model too old), the picture stays as it is without it and the status line says why. Experimental. Default: Off.",
     ),
     (
         "preset",
@@ -63,7 +63,8 @@ pub(super) fn label(k: &str) -> String {
 fn choices(k: &str) -> Vec<String> {
     match k {
         "preset" | "style" => (0..4).map(|i| i.to_string()).collect(),
-        "enabled" | "mask" | "ui" => vec!["Off".into(), "On".into()],
+        "enabled" => vec!["Off".into(), "On".into(), "Force on".into()],
+        "mask" | "ui" => vec!["Off".into(), "On".into()],
         _ => {
             let mut result = Vec::new();
             if k == "skin" {
@@ -91,7 +92,7 @@ fn chosen(key: &str) -> Option<usize> {
 const ENABLED: &str = "neural_rendering";
 fn enabled() -> usize {
     crate::settings::shown().iter().find(|o| o.def.key == ENABLED).map_or(0, |o| match &o.fixed {
-        Some((value, _)) => usize::from(value == "on"),
+        Some((value, _)) => o.def.choices.iter().position(|c| c.text.eq_ignore_ascii_case(value.as_str())).unwrap_or(0),
         None => o.pick.unwrap_or(0),
     })
 }
@@ -231,6 +232,7 @@ fn every_neural_choice_round_trips() {
             }
         }
     }
+    assert_eq!(choices("enabled"), vec!["Off", "On", "Force on"]);
     assert_eq!(
         decode("skin = nan\nintensity = 500%\npreset = 99"),
         DEFAULTS

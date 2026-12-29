@@ -393,7 +393,7 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         unsafe {
             if pad_haptics_group(base) == Some(group) {
                 let feedback = crate::Feedback::current();
-                if ENABLED.load(Ordering::Acquire) && feedback.enabled() && crate::frame::focused() {
+                if ENABLED.load(Ordering::Acquire) && feedback.enabled() && crate::frame::pads_focused() {
                     take(group, feedback);
                 }
             } else if SPEAKER.load(Ordering::Relaxed)
@@ -1008,24 +1008,22 @@ fn ps5_feel_enabled(
     mode != crate::playstation::Mode::Off && crate::feel::wanted(setting, sony_present)
 }
 
-/// Wheelspin can hold the right trigger at 0.55 for the whole burnout. Scale
-/// after the impulse model's motor floor, using the same control as the F1
-/// slider. The player can still adjust it live without compounding the gain.
-fn trigger_gain(setting: Option<&str>, tuned: bool) -> f32 {
+/// Scales after the impulse model's motor floor, by the same control as the F1
+/// slider, which the player can still move live without compounding the gain.
+/// Nothing is taken away unasked: together with everything else that softened
+/// the triggers, a default of 0.6 left a quarter of what they had in 0.7.1.
+fn trigger_gain(setting: Option<&str>) -> f32 {
     setting
         .and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|g| g.is_finite())
-        .map_or(if tuned { 1.0 } else { 0.6 }, |g| g.clamp(0.0, 1.0))
+        .map_or(1.0, |g| g.clamp(0.0, 1.0))
 }
 
 fn start_trigger_rumble() {
-    use crate::vibration::{TRIGGER_KEY, parse, set_strength, trigger_strength};
+    use crate::vibration::{TRIGGER_KEY, set_strength, trigger_strength};
 
-    // Input installation has already loaded controls.ini. Respect even an
-    // explicit 100%, which has the same numeric value as the old default.
-    let tuned = crate::controls_ini::kept(TRIGGER_KEY).as_deref().and_then(parse).is_some()
-        || std::env::var("LARP_IMPULSE_GAIN").is_ok_and(|s| s.trim().parse::<f32>().is_ok_and(f32::is_finite));
-    let gain = trigger_gain(std::env::var("LARP_TRIGGER_RUMBLE_GAIN").ok().as_deref(), tuned);
+    // Input installation has already loaded controls.ini.
+    let gain = trigger_gain(std::env::var("LARP_TRIGGER_RUMBLE_GAIN").ok().as_deref());
     set_strength(TRIGGER_KEY, trigger_strength() * gain);
 }
 
@@ -1591,6 +1589,15 @@ mod player {
             let mut mixed = vec![0f32; size as usize * channels];
             let mut hum = Hum::default();
             let mut band = Band::new();
+            // GIN TONIC AMERICA / VODKA 0.9.2's chain (`crate::gin_feel`), unless LARP_DS_GIN_FEEL=0.
+            let gin = crate::gin_feel::enabled();
+            let boost = crate::gin_feel::boost();
+            let mut gin_band = crate::gin_feel::Band::new();
+            let (mut rise, mut settle) = (crate::gin_feel::Rise::default(), crate::gin_feel::Rise::default());
+            let mut strength = crate::gin_feel::Strength::new(boost);
+            if gin {
+                tracing::info!(boost, "haptics: GIN TONIC feel (felt engine rumble, limit without clipping, motors in the stream; LARP_HAPTICS_BOOST)");
+            }
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
             let mut usb_polls = 0u32;
@@ -1668,7 +1675,9 @@ mod player {
                 };
                 let motors = motors();
                 let humming = motors != (0.0, 0.0);
-                let got = got_haptics.max(got_speaker).max(if humming { want } else { 0 });
+                // GIN: the filter and the limit play out after the last sound.
+                let draining = gin && gin_band.busy([motors.0, motors.1]);
+                let got = got_haptics.max(got_speaker).max(if humming || draining { want } else { 0 });
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
                 if got > 0 {
@@ -1681,8 +1690,18 @@ mod player {
                     };
                     frames[got_haptics..got].fill([0.0; 2]);
                     at_strength(&mut frames[..got_haptics], crate::vibration::haptics_scale());
-                    hum.add(&mut frames[..got], motors, 1.0 / gain);
-                    if BAND.load(Ordering::Relaxed) {
+                    if gin {
+                        let boost = crate::gin_feel::boost();
+                        let asked = [motors.0, motors.1];
+                        for frame in &mut frames[..got] {
+                            let x = rise.push(frame.map(|x| x * gain));
+                            *frame = settle.push(strength.push(gin_band.push(x, asked), boost));
+                        }
+                        gain = 1.0;
+                    } else {
+                        hum.add(&mut frames[..got], motors, 1.0 / gain);
+                    }
+                    if !gin && BAND.load(Ordering::Relaxed) {
                         for frame in &mut frames[..got] {
                             *frame = band.push([frame[0] * gain, frame[1] * gain]);
                         }
@@ -2231,16 +2250,28 @@ mod tests {
     }
 
     #[test]
-    fn trigger_gain_respects_existing_tuning_and_rejects_nonfinite_levels() {
+    fn trigger_gain_takes_nothing_away_unasked_and_rejects_nonfinite_levels() {
         for raw in [None, Some(""), Some("bad"), Some("NaN"), Some("inf"), Some("-inf")] {
-            assert_eq!(trigger_gain(raw, false), 0.6);
-            assert_eq!(trigger_gain(raw, true), 1.0);
+            assert_eq!(trigger_gain(raw), 1.0, "{raw:?}");
         }
-        for tuned in [false, true] {
-            for (value, gain) in [("-1", 0.0), ("0", 0.0), (" 0.25 ", 0.25), ("1", 1.0), ("2", 1.0)] {
-                assert_eq!(trigger_gain(Some(value), tuned), gain);
-            }
+        for (value, gain) in [("-1", 0.0), ("0", 0.0), (" 0.25 ", 0.25), ("1", 1.0), ("2", 1.0)] {
+            assert_eq!(trigger_gain(Some(value)), gain);
         }
+    }
+
+    #[test]
+    fn untouched_triggers_start_at_their_full_strength() {
+        use crate::vibration;
+        if !crate::alone(concat!(module_path!(), "::untouched_triggers_start_at_their_full_strength"), &[]) {
+            return;
+        }
+        start_trigger_rumble();
+        assert_eq!(vibration::trigger_strength(), 100.0);
+        assert_eq!(vibration::vehicle_trigger(0.55), 0.55);
+        // What the player chose is what counts, live and at the next start.
+        vibration::set_strength(vibration::TRIGGER_KEY, 60.0);
+        start_trigger_rumble();
+        assert_eq!(vibration::trigger_strength(), 60.0);
     }
 
     #[test]

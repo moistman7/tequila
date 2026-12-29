@@ -130,6 +130,7 @@ unsafe fn on_the_chosen(
     }
     *lock(&MISSED) = None;
     tracing::info!("sound: plays on {}, which the player chose (worn on the head: {}, another than before: {})", chosen.name, yes(worn), yes(changed));
+    guard((), || say_what(&output));
     FAILED.store(0, Relaxed);
     Some(answer)
 }
@@ -261,6 +262,7 @@ unsafe fn begin_with(
     let mut answer = begin(output, worn);
     if yes(answer) {
         tracing::info!("sound: plays on the output Windows names (worn on the head: {}, another than before: {})", yes(worn), yes(changed));
+        guard((), || named.into_iter().for_each(say_what));
         became(this, guard(Now::Plays, || now_on(named)));
     } else if let (true, say) = others_too(FAILED.fetch_add(1, Relaxed)) {
         answer = guard(0, || {
@@ -522,6 +524,7 @@ fn elsewhere(
             let answer = unsafe { in_stereo(switch, || begin(named.as_raw(), worn)) };
             if yes(answer) {
                 tracing::info!("sound: plays on {} in stereo", output.name());
+                say_what(named);
                 stereo_for(output.id.clone());
                 return (answer, now_on(Some(named)));
             }
@@ -551,6 +554,7 @@ fn elsewhere(
         }
         if yes(answer) {
             tracing::info!("sound: plays on {} instead (form {:?}, worn on the head: {})", output.name(), output.form, yes(worn));
+            say_what(&devices[at]);
             // (Only what is in the way of the right one can go.)
             let right = failed.filter(|_| named.is_some_and(|named| !lets_others(named)));
             return (answer, right.map_or_else(|| now_on(Some(&devices[at])), Now::Elsewhere));
@@ -614,20 +618,75 @@ fn name_and_form(device: &IMMDevice) -> (Option<String>, Option<u32>) {
     (name, form)
 }
 
+/// How Windows mixes for an output.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Mix {
+    channels: u16,
+    /// Which loudspeakers these are, if it says so.
+    mask: Option<u32>,
+    rate: u32,
+    bits: u16,
+}
+
+impl std::fmt::Display for Mix {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} channels", self.channels)?;
+        if let Some(mask) = self.mask {
+            write!(f, " ({mask:#x})")?;
+        }
+        write!(f, ", {} Hz, {} bits", self.rate, self.bits)
+    }
+}
+
 /// How many channels Windows mixes for an output, and which, if it says so.
 fn mix_of(device: &IMMDevice) -> Option<(u16, Option<u32>)> {
+    // SAFETY: Windows' interface.
+    let mix = mix_by(&unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }.ok()?)?;
+    Some((mix.channels, mix.mask))
+}
+
+fn mix_by(client: &IAudioClient) -> Option<Mix> {
     // SAFETY: Windows' interfaces; the format is Windows' own and is freed. No stream is begun. The longer kind of format, which says that it is one,
     // has the mask after the twenty bytes of the shorter.
     unsafe {
-        let format = device.Activate::<IAudioClient>(CLSCTX_ALL, None).ok()?.GetMixFormat().ok()?;
+        let format = client.GetMixFormat().ok()?;
         const LONGER: u16 = 0xFFFE;
         let mix = (!format.is_null()).then(|| {
             let mask = ((*format).wFormatTag == LONGER && (*format).cbSize >= 22).then(|| format.cast::<u8>().add(20).cast::<u32>().read_unaligned());
-            ((*format).nChannels, mask)
+            Mix { channels: (*format).nChannels, mask, rate: (*format).nSamplesPerSec, bits: (*format).wBitsPerSample }
         });
         CoTaskMemFree(Some(format.cast()));
         mix
     }
+}
+
+/// For the log, each time the engine has begun on an output, on the thread it began from: which it is, how Windows mixes for it and how often. The
+/// thread that mixes has no part in it. `LARP_AUDIO_DEVICE_LOG=0`: not. (After VK v0.9.2 `spatial_fallback.rs`, GPL-3.0-or-later.)
+fn say_what(device: &IMMDevice) {
+    static SAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*SAYS.get_or_init(|| says(std::env::var("LARP_AUDIO_DEVICE_LOG").ok().as_deref())) {
+        return;
+    }
+    // SAFETY: Windows' interfaces, and room for the answer. No stream is begun.
+    let (mix, period) = unsafe {
+        device.Activate::<IAudioClient>(CLSCTX_ALL, None).map_or((None, None), |client| {
+            let mut period = 0;
+            let known = client.GetDevicePeriod(Some(&mut period), None).is_ok();
+            (mix_by(&client), known.then_some(period))
+        })
+    };
+    tracing::info!("sound: {}", what(name_and_form(device).0.as_deref(), mix, period));
+}
+
+fn says(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// `period`: in steps of 100 ns.
+fn what(name: Option<&str>, mix: Option<Mix>, period: Option<i64>) -> String {
+    let mix = mix.map_or_else(|| "a format it does not tell".into(), |mix| mix.to_string());
+    let period = period.map_or_else(|| "unknown".into(), |period| format!("{:.1} ms", period as f64 / 1e4));
+    format!("the playback device is {}: Windows mixes {mix}, period {period}", name.unwrap_or("an output without a name"))
 }
 
 /// Which loudspeakers Windows mixes for on an output.
@@ -725,10 +784,25 @@ mod tests {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.unwrap();
         for device in outputs().unwrap() {
             let (output, why) = look_at(&device);
+            say_what(&device);
+            // SAFETY: Windows' interface.
+            println!("{:?}", mix_by(&unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }.unwrap()));
             println!("{}: {:?}, {} formats {why:?}; lets others: {}", output.name(), see(&device), output.formats, lets_others(&device));
             assert_eq!(by_id(output.id.as_deref().unwrap()).and_then(|same| id_of(&same)), output.id);
         }
         assert!(by_id("{no such output}").is_none());
+    }
+
+    #[test]
+    fn the_log_says_what_plays_and_how() {
+        let mix = Mix { channels: 6, mask: Some(0x3f), rate: 96_000, bits: 32 };
+        assert_eq!(
+            what(Some("Receiver"), Some(mix), Some(100_000)),
+            "the playback device is Receiver: Windows mixes 6 channels (0x3f), 96000 Hz, 32 bits, period 10.0 ms"
+        );
+        assert_eq!(Mix { channels: 2, mask: None, rate: 48_000, bits: 16 }.to_string(), "2 channels, 48000 Hz, 16 bits");
+        assert_eq!(what(None, None, None), "the playback device is an output without a name: Windows mixes a format it does not tell, period unknown");
+        assert_eq!([None, Some("1"), Some("0"), Some(" 0 ")].map(says), [true, true, false, false]);
     }
 
     #[test]

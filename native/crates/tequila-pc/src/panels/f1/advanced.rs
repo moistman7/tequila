@@ -56,6 +56,8 @@ pub(super) fn waiting(i: usize) -> bool {
 /// default, its variable and that value (`value` reads the file by key). A
 /// value the row does not offer is left out, as is the default: the code's
 /// own default is the row's.
+// (Darner's start calls it; here `base::begin::rows` hands the rows on.)
+#[allow(dead_code)]
 pub fn start_vars(value: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, &'static str)> {
     WORKING
         .iter()

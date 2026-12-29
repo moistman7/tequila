@@ -17,7 +17,7 @@ zlib-rs.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 larp-loader.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [lints]
 workspace = true

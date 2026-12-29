@@ -6,7 +6,7 @@ use super::{
     live_shaders, probe_timing, reservoir, reuse, scene,
 };
 use crate::render::{
-    passes::{self, Is, Seen, turn},
+    passes::{self, Is, Seen, turn, turn_batch},
     recorder::Renderer,
     views::{Mapped, Views},
 };
@@ -16,6 +16,8 @@ use std::{
     time::Instant,
 };
 use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+#[cfg(test)]
+mod steady_tests;
 const PASSES: usize = 4;
 pub(super) const SHADERS: [(&str, &[u8]); PASSES] = [
     ("sun shadow", include_bytes!("../../../shaders/pt/pt_sun_shadow.dxil")),
@@ -251,7 +253,8 @@ const MAX_FLIGHTS: usize = 24;
 pub(super) struct Slot {
     lane: Lane,
     size: [u32; 2],
-    scratch: ID3D12Resource,
+    /// Made on first use. A pass that writes its output in place never needs it.
+    scratch: Option<ID3D12Resource>,
     stats: ID3D12Resource,
     pub upload: Mapped,
     slots: Option<Mapped>,
@@ -262,6 +265,8 @@ pub(super) struct Slot {
     timestamp: Option<probe_timing::Timestamp>,
     submitted: Option<Instant>,
     epoch: u64,
+    /// `LARP_PC_PT_GPU_OPT` as it was when this flight was made.
+    opt: bool,
 }
 impl Slot {
     fn new(device: &ID3D12Device, lane: Lane, size: [u32; 2]) -> Result<Self, String> {
@@ -272,7 +277,7 @@ impl Slot {
         Ok(Self {
             lane,
             size,
-            scratch: passes::texture(device, size, lane.format())?,
+            scratch: None,
             stats: uav(device, STATS_BYTES)?,
             upload,
             slots: None,
@@ -283,7 +288,28 @@ impl Slot {
             timestamp: probe_timing::Timestamp::new(device, lane as usize)?,
             submitted: None,
             epoch: super::current_epoch(),
+            opt: super::gpu_opt_enabled(),
         })
+    }
+    fn scratch(&mut self, device: &ID3D12Device) -> Result<ID3D12Resource, String> {
+        if let Some(texture) = &self.scratch {
+            return Ok(texture.clone());
+        }
+        let texture = passes::texture(device, self.size, self.lane.format())?;
+        Ok(self.scratch.insert(texture).clone())
+    }
+    /// Where the last program of the pass writes: the output itself where it can be a UAV of
+    /// the lane's format and nothing reads it, else the scratch texture `finish` copies from.
+    fn target(
+        &mut self,
+        device: &ID3D12Device,
+        reads: &[Seen<'_>; 3],
+        out: &ID3D12Resource,
+    ) -> Result<ID3D12Resource, String> {
+        if self.opt && reads.iter().all(|(t, _)| *t != out) && writes_in_place(out, self.lane.format()) {
+            return Ok(out.clone());
+        }
+        self.scratch(device)
     }
     pub fn stats_va(&self) -> u64 {
         unsafe { self.stats.GetGPUVirtualAddress() }
@@ -329,23 +355,52 @@ impl Slot {
         }
         Ok(target.va)
     }
-    fn begin(&self, list: &List, words: &[u32; camera::WORDS]) {
+    fn begin(&self, list: &List, words: &[u32; camera::WORDS], clear_stats: bool) {
         unsafe {
             std::ptr::copy_nonoverlapping(words.as_ptr(), self.upload.cpu as *mut u32, words.len());
             if let Some(ts) = &self.timestamp {
                 ts.mark(list, false);
             }
-            list.CopyBufferRegion(&self.stats, 0, &self.upload.resource, ZERO, STATS_BYTES);
+            // Only the reuse programs ever read this buffer (the split marker). For all
+            // others it holds counters nobody reads back, so there is nothing to clear.
+            if clear_stats || !self.opt {
+                list.CopyBufferRegion(&self.stats, 0, &self.upload.resource, ZERO, STATS_BYTES);
+            }
             memory(list);
         }
     }
-    fn finish(&self, list: &List, out: &ID3D12Resource) {
-        turn(list, &self.scratch, Is::Written, Is::Home);
-        unsafe {
-            list.CopyResource(out, &self.scratch);
+    /// After `target` went home: brings the picture to `out` unless it was written there.
+    fn finish(&self, list: &List, target: &ID3D12Resource, out: &ID3D12Resource) {
+        if target != out {
+            unsafe {
+                list.CopyResource(out, target);
+            }
         }
         if let Some(ts) = &self.timestamp {
             ts.mark(list, true);
+        }
+    }
+}
+
+fn writes_in_place(out: &ID3D12Resource, format: DXGI_FORMAT) -> bool {
+    let desc = unsafe { out.GetDesc() };
+    let typeless = match format {
+        DXGI_FORMAT_R8_UNORM => DXGI_FORMAT_R8_TYPELESS,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => DXGI_FORMAT_R16G16B16A16_TYPELESS,
+        DXGI_FORMAT_R16_FLOAT => DXGI_FORMAT_R16_TYPELESS,
+        _ => return false,
+    };
+    desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        && (desc.Format == format || desc.Format == typeless)
+}
+
+/// Independent transitions at one point of the list, in one barrier call where that is on.
+pub(super) fn turn_all(list: &List, opt: bool, changes: &[(&ID3D12Resource, Is, Is)]) {
+    if opt {
+        turn_batch(list, changes);
+    } else {
+        for &(texture, from, to) in changes {
+            turn(list, texture, from, to);
         }
     }
 }
@@ -381,6 +436,8 @@ struct Pool {
     flights: Vec<Slot>,
     programs: std::collections::HashMap<&'static str, Arc<Pass>>,
     slots: PtSlots,
+    /// The slot that showed the material table last.
+    material: u32,
     halves: [Option<Half>; 2],
     history: [reuse::History; 2],
     split: [Option<Split>; 2],
@@ -610,9 +667,12 @@ fn record_half(
     write_uav(device, curr, format, cpu(5));
     write_srv(device, curr, format, map, cpu(6));
     let ext = slot.upload.va + AO_EXT_BYTE_OFFSET;
-    slot.begin(list, &words);
-    turn(list, prev, Is::Home, Is::Read);
-    turn(list, curr, Is::Home, Is::Written);
+    slot.begin(list, &words, false);
+    turn_all(
+        list,
+        slot.opt,
+        &[(prev, Is::Home, Is::Read), (curr, Is::Home, Is::Written)],
+    );
     start(
         list,
         &trace,
@@ -622,8 +682,11 @@ fn record_half(
         [0, 1, 4, 5].map(card),
     );
     run(list, size);
-    turn(list, curr, Is::Written, Is::Read);
-    turn(list, prev, Is::Read, Is::Home);
+    turn_all(
+        list,
+        slot.opt,
+        &[(curr, Is::Written, Is::Read), (prev, Is::Read, Is::Home)],
+    );
     unsafe {
         list.SetComputeRootSignature(&apply.root);
         list.SetPipelineState(&apply.pso);
@@ -657,6 +720,7 @@ fn material_view(
     meta: &[scene::PtSlotMeta],
     raw: u64,
     spare: u32,
+    hint: Option<&mut u32>,
 ) -> Option<(u32, Option<scene::PtSlotMeta>)> {
     use crate::render::{
         decode::{BufferView, Form},
@@ -664,11 +728,20 @@ fn material_view(
     };
     use scene::PT_SLOT_KIND_RAW_BUFFER as RAW;
     let va = address(r, raw, 256)?;
-    if let Some(index) = meta
-        .iter()
-        .enumerate()
-        .position(|(i, m)| m.kind() == RAW && m.is_resident() && m.byte_length >= 256 && r.views.va(i as u32) == va)
+    let shows = |(i, m): (usize, &scene::PtSlotMeta)| {
+        m.kind() == RAW && m.is_resident() && m.byte_length >= 256 && r.views.va(i as u32) == va
+    };
+    // The table hardly ever moves. Ask the slot that showed it last before all of them.
+    if let Some(&mut last) = hint
+        && let Some(m) = meta.get(last as usize)
+        && shows((last as usize, m))
     {
+        return Some((last, None));
+    }
+    if let Some(index) = meta.iter().enumerate().position(shows) {
+        if let Some(last) = hint {
+            *last = index as u32;
+        }
         return Some((index as u32, None));
     }
     let at = r.space.title_address(raw);
@@ -851,8 +924,9 @@ fn prepare(
                 if meta.is_empty() {
                     return Err("PT slot metadata unavailable".into());
                 }
-                let (material, extra) =
-                    material_view(r, meta, h.material_table_title_va, first + 18).ok_or("PT material SRV missing")?;
+                let hint = slot.opt.then_some(&mut pool.material);
+                let (material, extra) = material_view(r, meta, h.material_table_title_va, first + 18, hint)
+                    .ok_or("PT material SRV missing")?;
                 let slot_count = extra.map_or(meta.len() as u32, |_| material + 1);
                 let mut flags = (scene.flags >> 5) & 3;
                 if super::pt_bounce_full_estimator_enabled() {
@@ -915,7 +989,7 @@ impl Prepared {
     }
     fn stages(&self, list: &List, slot: &Slot, scene: Scene, views: [Handle; 4], stages: std::ops::Range<usize>) {
         if stages.start == 0 {
-            slot.begin(list, &self.words);
+            slot.begin(list, &self.words, self.reuse.is_some());
         } else {
             memory(list);
         }
@@ -948,7 +1022,10 @@ impl Prepared {
                     work.bind(list);
                     let [x, y, z] = work.programs[i].1;
                     list.Dispatch(x, y, z);
-                    reservoir::uav_barrier(list);
+                    // The last program only writes the picture, which has a transition of its own.
+                    if !slot.opt || i + 1 != slot.programs.len() {
+                        reservoir::uav_barrier(list);
+                    }
                 } else {
                     run(list, slot.size);
                 }
@@ -1023,7 +1100,8 @@ pub(super) fn record(
                 pool, r, &frame, &mut slot, first, scene, s, view, hit, exp, live, false,
             )?)
         };
-        write_views(device, reads, (&slot.scratch, frame.lane.format()), |n| {
+        let target = slot.target(device, &reads, out)?;
+        write_views(device, reads, (&target, frame.lane.format()), |n| {
             r.views.place(first + n)
         });
         // RR's own passes may have switched descriptor heaps. Use Native's heap for
@@ -1031,10 +1109,9 @@ pub(super) fn record(
         unsafe {
             list.SetDescriptorHeaps(&r.views.heaps());
         }
-        for (t, _) in reads {
-            turn(list, t, Is::Home, Is::Read);
-        }
-        turn(list, &slot.scratch, Is::Home, Is::Written);
+        let visits = |from, to| reads.map(|(t, _)| (t, from, to));
+        let [a, b, c] = visits(Is::Home, Is::Read);
+        turn_all(list, slot.opt, &[a, b, c, (&target, Is::Home, Is::Written)]);
         let result = if let Some(previous) = previous {
             let n = slot.programs.len();
             previous.stages(
@@ -1061,13 +1138,10 @@ pub(super) fn record(
                 |n| r.views.card(first + n),
             )
         };
-        for (t, _) in reads {
-            turn(list, t, Is::Read, Is::Home);
-        }
+        let [a, b, c] = visits(Is::Read, Is::Home);
+        turn_all(list, slot.opt, &[a, b, c, (&target, Is::Written, Is::Home)]);
         if result.is_ok() {
-            slot.finish(list, out);
-        } else {
-            turn(list, &slot.scratch, Is::Written, Is::Home);
+            slot.finish(list, &target, out);
         }
         slot.submitted = Some(Instant::now());
         pool.flights.push(slot);
@@ -1150,11 +1224,12 @@ pub(super) fn probe(
     })?;
     let work = prepared.reuse.as_ref().ok_or(Step1Error::NoReservoirs)?;
     let n = slot.programs.len();
+    let scratch = slot.scratch(device).map_err(|_| Step1Error::Dispatch)?;
     // No command that can fail after this point. The early kernels never use
     // stock lighting. WriteGi is held for the matching late lighting list.
     let v = &r.views;
     null_srv(device, 4, v.place(first + 13));
-    write_uav(device, &slot.scratch, frame.lane.format(), v.place(first + 14));
+    write_uav(device, &scratch, frame.lane.format(), v.place(first + 14));
     let card = |i| v.card(first + i);
     unsafe {
         (slot.upload.cpu as *mut u8)
@@ -1163,15 +1238,16 @@ pub(super) fn probe(
             .write_unaligned(targets.params);
         list.SetDescriptorHeaps(&v.heaps());
     }
-    for t in &targets.reads {
-        turn(list, &t.resource, Is::Home, Is::Read);
-    }
-    for t in &targets.writes {
-        turn(list, &t.resource, Is::Home, Is::Written);
-    }
-    turn(list, &slot.scratch, Is::Home, Is::Written);
+    let visits = |[before, after]: [Is; 2], [from, to]: [Is; 2]| -> Vec<_> {
+        let reads = targets.reads.iter().map(|t| (&t.resource, before, after));
+        reads
+            .chain(targets.writes.iter().map(|t| (&t.resource, from, to)))
+            .collect()
+    };
+    turn_all(list, slot.opt, &visits([Is::Home, Is::Read], [Is::Home, Is::Written]));
+    turn(list, &scratch, Is::Home, Is::Written);
     prepared.stages(list, &slot, scene, [0, 1, 13, 14].map(card), 0..n - 1);
-    turn(list, &slot.scratch, Is::Written, Is::Home);
+    turn(list, &scratch, Is::Written, Is::Home);
     unsafe {
         list.SetComputeRootSignature(&program.root);
         list.SetPipelineState(&program.pso);
@@ -1188,12 +1264,7 @@ pub(super) fn probe(
         list.SetComputeRootUnorderedAccessView(28, work.addresses[7]);
         run(list, frame.size);
     }
-    for t in &targets.writes {
-        turn(list, &t.resource, Is::Written, Is::Home);
-    }
-    for t in &targets.reads {
-        turn(list, &t.resource, Is::Read, Is::Home);
-    }
+    turn_all(list, slot.opt, &visits([Is::Read, Is::Home], [Is::Written, Is::Home]));
     slot.keep
         .extend(targets.reads.iter().chain(&targets.writes).map(|t| t.resource.clone()));
     // Keep the probe root and pipeline without changing the late kernel index.
@@ -1216,14 +1287,8 @@ mod tests {
     use crate::render::testgpu::{Gpu, committed};
     use windows::core::Interface;
 
-    fn empty_tlas(gpu: &Gpu) -> ID3D12Resource {
+    fn build(gpu: &Gpu, inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> ID3D12Resource {
         let device: ID3D12Device5 = gpu.device.cast().unwrap();
-        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
-            ..Default::default()
-        };
         let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         unsafe {
             device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut sizes);
@@ -1253,6 +1318,143 @@ mod tests {
         out
     }
 
+    // A flat receiver at z=1.96 sees this occluder on some of its two
+    // contact rays. The same surface reflects a bright probe in Full.
+    const WALL: [[f32; 3]; 3] = [[-10., -10., 1.4], [10., -10., 1.4], [0., 10., 1.4]];
+    // Its edge crosses the receiver: every pixel sees both the open side and
+    // the lit side, and those under the edge see part of the sun.
+    const EDGE: [[f32; 3]; 3] = [[0., -20., 1.4], [40., 0., 1.4], [0., 20., 1.4]];
+
+    fn occluder(gpu: &Gpu, vertices: [[f32; 3]; 3]) -> [ID3D12Resource; 2] {
+        let data = Mapped::new(&gpu.device, 256).unwrap();
+        unsafe { (data.cpu as *mut [[f32; 3]; 3]).write(vertices) };
+        let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    VertexCount: 3,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: data.va,
+                        StrideInBytes: 12,
+                    },
+                    ..Default::default()
+                },
+            },
+        };
+        let blas = build(
+            gpu,
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                NumDescs: 1,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                    pGeometryDescs: &geometry,
+                },
+                ..Default::default()
+            },
+        );
+        // build() waits for completion, so the upload can now hold the instance.
+        unsafe {
+            (data.cpu as *mut D3D12_RAYTRACING_INSTANCE_DESC).write(D3D12_RAYTRACING_INSTANCE_DESC {
+                Transform: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
+                _bitfield1: 0xff00_0000,
+                _bitfield2: (D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE.0 as u32) << 24,
+                AccelerationStructure: blas.GetGPUVirtualAddress(),
+            });
+        }
+        let tlas = build(
+            gpu,
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                NumDescs: 1,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: data.va },
+                ..Default::default()
+            },
+        );
+        [tlas, blas]
+    }
+
+    fn bright_probe(device: &ID3D12Device, cpu: impl Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE) -> Mapped {
+        // One cascade, one probe, constant SH, cache-to-stock exposure of 128.
+        let data = Mapped::new(device, 2304).unwrap();
+        let words = unsafe { std::slice::from_raw_parts_mut(data.cpu as *mut u32, 2304 / 4) };
+        words.fill(0);
+        words[1420 / 4..1428 / 4].fill(1);
+        words[1436 / 4] = 5f32.to_bits();
+        words[1840 / 4] = 1;
+        words[2048 / 4] = 0x4c00_4c00; // half(16) in RGB
+        words[2048 / 4 + 1] = 0x4c00;
+        words[2176 / 4 + 1] = 128f32.to_bits();
+        words[2176 / 4 + 2] = 1f32.to_bits();
+        for (i, offset, bytes) in [(0, 0, 1844), (1, 1920, 4), (2, 2048, 56), (5, 2176, 12)] {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: if i == 1 {
+                    DXGI_FORMAT_R32_UINT
+                } else {
+                    DXGI_FORMAT_R32_TYPELESS
+                },
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: offset / 4,
+                        NumElements: bytes / 4,
+                        Flags: if i == 1 {
+                            D3D12_BUFFER_SRV_FLAG_NONE
+                        } else {
+                            D3D12_BUFFER_SRV_FLAG_RAW
+                        },
+                        ..Default::default()
+                    },
+                },
+            };
+            unsafe { device.CreateShaderResourceView(&data.resource, Some(&desc), cpu(8 + i)) };
+        }
+        data
+    }
+
+    /// How much the picture boils: the deviation over time of the mean of each
+    /// 4x4 block, which is the noise Ray Reconstruction cannot tell from light.
+    fn boil(frames: &[Vec<f32>]) -> f32 {
+        let blocks = |frame: &Vec<f32>| -> Vec<f32> {
+            (0..64)
+                .map(|b| {
+                    let (x, y) = (4 * (b % 8), 4 * (b / 8));
+                    (0..16).map(|i| frame[(y + i / 4) * 32 + x + i % 4]).sum::<f32>() / 16.
+                })
+                .collect()
+        };
+        let all: Vec<_> = frames.iter().map(blocks).collect();
+        let n = all.len() as f32;
+        let variance = |b: usize| {
+            let mean = all.iter().map(|f| f[b]).sum::<f32>() / n;
+            all.iter().map(|f| (f[b] - mean).powi(2)).sum::<f32>() / (n - 1.)
+        };
+        ((0..64).map(variance).sum::<f32>() / 64.).sqrt()
+    }
+
+    /// How far pixels stay from the others along the edge, which see the same,
+    /// when all frames are taken together.
+    fn pattern(frames: &[Vec<f32>]) -> f32 {
+        let at = |i: usize| frames.iter().map(|f| f[i]).sum::<f32>() / frames.len() as f32;
+        let column = |x: usize| {
+            let all: Vec<_> = (0..32).map(|y| at(y * 32 + x)).collect();
+            let mean = all.iter().sum::<f32>() / 32.;
+            all.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / 32.
+        };
+        ((0..32).map(column).sum::<f32>() / 32.).sqrt()
+    }
+
+    /// A positive, normal half.
+    fn half(bits: u16) -> f32 {
+        f32::from_bits((u32::from(bits) << 13) + (112 << 23))
+    }
+
+    fn mean(frames: &[Vec<f32>]) -> f32 {
+        frames.iter().flatten().sum::<f32>() / (frames.len() * 32 * 32) as f32
+    }
+
     #[test]
     fn dxr_programs_and_live_dispatch() {
         let debug = std::env::var("TEQUILA_D3D_DEBUG").as_deref() == Ok("1");
@@ -1275,7 +1477,15 @@ mod tests {
         for kernel in [LightCells, GiReuse, Cache] {
             kernel.pipeline(device).unwrap();
         }
-        let tlas = empty_tlas(&gpu);
+        let tlas = build(
+            &gpu,
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+                ..Default::default()
+            },
+        );
         let va = unsafe { tlas.GetGPUVirtualAddress() };
         let scene = Scene {
             roots: [va; 2],
@@ -1330,103 +1540,215 @@ mod tests {
             null_srv(device, i, cpu(i as u32 + 8));
             card(i as u32 + 8)
         });
-        let mut ao = Pool::default();
-        for (shader, index) in [(0, 77), (1, 77), (2, 77), (3, 77), (4, 77), (5, 77), (5, 78)] {
-            let lane = match shader {
-                0 => Lane::Sun,
-                2 => Lane::Guide,
-                _ => Lane::Indirect,
-            };
-            let format = lane.format();
-            let pixel: &[u8] = match lane {
-                Lane::Sun => &[255],
-                Lane::Guide => &[0, 60],
-                Lane::Indirect => &white,
-            };
-            let stock = make(format, pixel);
-            let reads = [
-                (&depth, DXGI_FORMAT_R32_FLOAT),
-                (&normal, DXGI_FORMAT_R8G8B8A8_UNORM),
-                (&stock, format),
-            ];
-            let out = passes::texture(device, size, format).unwrap();
-            let mut slot = Slot::new(device, lane, size).unwrap();
-            write_views(device, reads, (&slot.scratch, format), cpu);
-            let params = super::super::config::Params::default();
-            let frame = Frame {
-                lane,
-                lens: camera::Lens {
-                    rays: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
-                    depth: [1., 1., 0.01],
-                    inv_size: [1. / 32.; 2],
-                    jitter: [0.; 2],
-                    depth_inverted: true,
-                },
-                size,
-                to_sun: [0., 0., 1.],
-                sun_color: [0.; 3],
-                bound: camera::FAR_BOUND | camera::STOCK_HITS,
-                index,
-                seconds: 0.,
-                params: &params,
-                shifts: Default::default(),
-                near_radius: 250.,
-                eye: None,
-                standalone: (shader >= 4).then(|| camera::NearSphere::of_live(Some(250.))),
-            };
-            let prepared = Prepared {
-                words: frame.words(),
-                sun: [slot.upload.va; 6],
-                bindless: [0; 4],
-                bounce,
-                reuse: None,
-                shader,
-            };
-            if shader != 5 {
-                slot.programs = vec![Arc::new(make_pass(device, LIVE_SHADERS[shader].1).unwrap())];
-            }
-            gpu.run(|list| {
-                unsafe {
-                    list.SetDescriptorHeaps(&[Some(heap.clone())]);
-                }
-                for (t, _) in reads {
-                    turn(list, t, Is::Home, Is::Read);
-                }
-                turn(list, &slot.scratch, Is::Home, Is::Written);
-                if shader == 5 {
-                    record_half(&mut ao, device, list, &frame, &mut slot, 0, scene, cpu, card).unwrap();
+        let wall = occluder(&gpu, WALL);
+        let edge = occluder(&gpu, EDGE);
+        let facing = make(DXGI_FORMAT_R8G8B8A8_UNORM, &[128, 255, 255, 255]);
+        let atlas = make(DXGI_FORMAT_R32_FLOAT, &100f32.to_le_bytes());
+        let dark = [0u8, 36, 0, 36, 0, 36, 0, 60]; // RGB = 1/64
+        const BOIL: std::ops::Range<u32> = 100..116;
+        let mut seen: [Vec<Vec<f32>>; 4] = Default::default();
+        let empty = [(0, 77), (1, 77), (2, 77), (3, 77), (4, 77), (5, 77), (5, 78)];
+        let occluded = [(1, 79), (1, 80), (3, 81)];
+        let steady: Vec<_> = BOIL.flat_map(|i| [(0, i), (3, i)]).collect();
+        let mut pictures = [Vec::<u8>::new(), Vec::new()];
+        for opt in [false, true] {
+            let mut ao = Pool::default();
+            let mut last_contact: Option<Vec<u16>> = None;
+            let cases = empty
+                .into_iter()
+                .map(|s| (false, s))
+                .chain(occluded.into_iter().map(|s| (true, s)))
+                .chain(opt.then_some(steady.iter().copied().map(|s| (true, s))).into_iter().flatten());
+            for (lit, (shader, index)) in cases {
+                let boiling = BOIL.contains(&index);
+                let scene = if lit {
+                    Scene {
+                        roots: [unsafe { (if boiling { &edge } else { &wall })[0].GetGPUVirtualAddress() }, va],
+                        ..scene
+                    }
                 } else {
-                    prepared.encode(list, &slot, scene, [0, 1, 2, 3].map(card));
+                    scene
+                };
+                let probe = (lit && shader == 3).then(|| {
+                    write_srv(
+                        device,
+                        &atlas,
+                        DXGI_FORMAT_R32_FLOAT,
+                        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        cpu(11),
+                    );
+                    bright_probe(device, cpu)
+                });
+                let lane = match shader {
+                    0 => Lane::Sun,
+                    2 => Lane::Guide,
+                    _ => Lane::Indirect,
+                };
+                let format = lane.format();
+                let pixel: &[u8] = match lane {
+                    Lane::Sun => &[255],
+                    Lane::Guide => &[0, 60],
+                    Lane::Indirect if probe.is_some() => &dark,
+                    Lane::Indirect => &white,
+                };
+                let stock = make(format, pixel);
+                let reads = [
+                    (&depth, DXGI_FORMAT_R32_FLOAT),
+                    (if lit { &facing } else { &normal }, DXGI_FORMAT_R8G8B8A8_UNORM),
+                    (&stock, format),
+                ];
+                let out = passes::texture(device, size, format).unwrap();
+                let mut slot = Slot::new(device, lane, size).unwrap();
+                slot.opt = opt;
+                let target = slot.target(device, &reads, &out).unwrap();
+                assert_eq!(opt, target == out, "written in place");
+                write_views(device, reads, (&target, format), cpu);
+                let mut params = super::super::config::Params::default();
+                if probe.is_some() {
+                    params.gi_bounce_strength = 0.75;
                 }
-                for (t, _) in reads {
-                    turn(list, t, Is::Read, Is::Home);
+                let sun = boiling && lane == Lane::Sun;
+                // A narrow view of a wide sun: the edge's penumbra fills most of it.
+                let zoom = if sun { 0.02 } else { 1. };
+                if sun {
+                    params.sun_radius_deg = 3.;
                 }
-                slot.finish(list, &out);
-            });
-            let read = committed(device, D3D12_HEAP_TYPE_READBACK, 8192, D3D12_RESOURCE_FLAG_NONE);
-            gpu.copy_rows(&out, &read, format, size, 256, false);
-            let mut p = std::ptr::null_mut();
-            unsafe {
-                read.Map(0, None, Some(&mut p)).unwrap();
-                let rows = std::slice::from_raw_parts(p.cast::<u8>(), 8192).chunks_exact(256);
-                for row in rows {
-                    assert!(
-                        row[..32 * pixel.len()].chunks_exact(pixel.len()).all(|v| v == pixel),
-                        "empty scene must preserve the stock pixels ({shader})"
+                let frame = Frame {
+                    lane,
+                    lens: camera::Lens {
+                        rays: [[zoom, 0., 0.], [0., zoom, 0.], [0., 0., 1.]],
+                        depth: [1., 1., 0.01],
+                        inv_size: [1. / 32.; 2],
+                        jitter: [0.; 2],
+                        depth_inverted: true,
+                    },
+                    size,
+                    to_sun: [0., 0., if sun { -1. } else { 1. }],
+                    sun_color: [0.; 3],
+                    bound: camera::FAR_BOUND
+                        | camera::STOCK_HITS
+                        | if probe.is_some() { camera::IC_BOUND } else { 0 }
+                        | if lane == Lane::Indirect && shader < 4 { camera::STEADY_SAMPLES } else { 0 },
+                    index,
+                    seconds: 0.,
+                    params: &params,
+                    shifts: Default::default(),
+                    near_radius: 250.,
+                    eye: None,
+                    standalone: (shader >= 4).then(|| camera::NearSphere::of_live(Some(250.))),
+                };
+                let prepared = Prepared {
+                    words: frame.words(),
+                    sun: [slot.upload.va; 6],
+                    bindless: [0; 4],
+                    bounce,
+                    reuse: None,
+                    shader,
+                };
+                if shader != 5 {
+                    slot.programs = vec![Arc::new(make_pass(device, LIVE_SHADERS[shader].1).unwrap())];
+                }
+                gpu.run(|list| {
+                    unsafe {
+                        list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                    }
+                    for (t, _) in reads {
+                        turn(list, t, Is::Home, Is::Read);
+                    }
+                    if probe.is_some() {
+                        turn(list, &atlas, Is::Home, Is::Read);
+                    }
+                    turn(list, &target, Is::Home, Is::Written);
+                    if shader == 5 {
+                        record_half(&mut ao, device, list, &frame, &mut slot, 0, scene, cpu, card).unwrap();
+                    } else {
+                        prepared.encode(list, &slot, scene, [0, 1, 2, 3].map(card));
+                    }
+                    for (t, _) in reads {
+                        turn(list, t, Is::Read, Is::Home);
+                    }
+                    if probe.is_some() {
+                        turn(list, &atlas, Is::Read, Is::Home);
+                    }
+                    turn(list, &target, Is::Written, Is::Home);
+                    slot.finish(list, &target, &out);
+                });
+                let read = committed(device, D3D12_HEAP_TYPE_READBACK, 8192, D3D12_RESOURCE_FLAG_NONE);
+                gpu.copy_rows(&out, &read, format, size, 256, false);
+                let mut p = std::ptr::null_mut();
+                unsafe {
+                    read.Map(0, None, Some(&mut p)).unwrap();
+                    let rows = std::slice::from_raw_parts(p.cast::<u8>(), 8192).chunks_exact(256);
+                    if !boiling {
+                        pictures[usize::from(opt)].extend(rows.clone().flat_map(|row| row[..32 * pixel.len()].to_vec()));
+                    }
+                    if sun {
+                        let mask = rows.flat_map(|row| &row[..32]).map(|&v| f32::from(v) / 255.);
+                        // The mask is a square root of the light that arrives.
+                        seen[shader].push(mask.map(|v| v * v).collect());
+                    } else if boiling {
+                        let red = rows.flat_map(|row| row.chunks_exact(8));
+                        seen[shader].push(red.map(|v| half(u16::from_le_bytes([v[0], v[1]]))).collect());
+                    } else if lit {
+                        let red: Vec<_> = rows
+                            .flat_map(|row| row.chunks_exact(8))
+                            .map(|v| u16::from_le_bytes([v[0], v[1]]))
+                            .collect();
+                        if probe.is_some() {
+                            assert!(red.iter().any(|&v| v > 0x2400), "probe must contribute");
+                            assert!(red.iter().all(|&v| v <= 0x3100), "bounce exceeded 5/32");
+                        } else {
+                            // In [0.5, 1] consecutive half values differ by 1/2048.
+                            assert!(red.iter().all(|&v| (0x3800..=0x3c00).contains(&v)));
+                            assert!(red.iter().any(|&v| v < 0x3b00), "occluder must cast a shadow");
+                            if let Some(previous) = last_contact.as_ref() {
+                                let delta = red
+                                    .iter()
+                                    .zip(previous)
+                                    .map(|(a, &b)| f32::from(a.abs_diff(b)) / 2048.)
+                                    .sum::<f32>();
+                                let mean = delta / red.len() as f32;
+                                // Independent two-ray frames averaged ~0.099 on this plane.
+                                assert!(mean < 0.085, "contact flicker: {mean}");
+                            }
+                            last_contact = Some(red);
+                        }
+                    } else {
+                        for row in rows {
+                            assert!(
+                                row[..32 * pixel.len()].chunks_exact(pixel.len()).all(|v| v == pixel),
+                                "empty scene must preserve the stock pixels ({shader})"
+                            );
+                        }
+                    }
+                    read.Unmap(0, Some(&D3D12_RANGE::default()));
+                }
+                if lane == Lane::Indirect {
+                    let counts = gpu.read_buffer(&slot.stats, 0, 64);
+                    assert_eq!(
+                        u32::from_le_bytes(counts[60..64].try_into().unwrap()),
+                        index,
+                        "shader {shader} completed"
                     );
                 }
-                read.Unmap(0, Some(&D3D12_RANGE::default()));
+                assert_eq!(gpu.complaints(), Vec::<String>::new());
             }
-            if lane == Lane::Indirect {
-                let counts = gpu.read_buffer(&slot.stats, 0, 64);
-                assert_eq!(
-                    u32::from_le_bytes(counts[60..64].try_into().unwrap()),
-                    index,
-                    "shader {shader} completed"
-                );
-            }
-            assert_eq!(gpu.complaints(), Vec::<String>::new());
+            assert_eq!(ao.halves[0].as_ref().unwrap().prior, 2);
         }
-        assert_eq!(ao.halves[0].as_ref().unwrap().prior, 2);
+        assert!(
+            !pictures[0].is_empty() && pictures[0] == pictures[1],
+            "the same pictures either way"
+        );
+        // Pixels and frames that each drew two rays on their own gave 0.058 and
+        // 0.0048, and left a pattern of 0.058 and 0.0026. The light is the same.
+        for (name, frames, light, boils, stays) in [
+            ("sun", &seen[0], 0.5, 0.036, 0.035),
+            ("bounce", &seen[3], 0.065, 0.003, 0.0032),
+        ] {
+            let (is, boil, pattern) = (mean(frames), boil(frames), pattern(frames));
+            assert!((is - light).abs() < 0.02 * light, "{name}: light {is}");
+            assert!(boil < boils, "{name} boils: {boil}");
+            assert!(pattern < stays, "{name} keeps a pattern: {pattern}");
+        }
     }
 }
